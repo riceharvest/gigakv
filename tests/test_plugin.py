@@ -539,3 +539,164 @@ def test_package_is_the_root_package():
     with pytest.raises(ValueError):
         manifold_kv.preset("manifold_9b9b")
     assert callable(manifold_kv.register)
+
+
+def test_real_vllm_class_decorator_and_runtime_hooks(monkeypatch):
+    """Simulate real upstream vLLM's `@register_kv_cache_dtype(name)` class-decorator
+    (`inst = cls(); inst.torch_dtype(); inst.quant_mode()`), `AttentionBackendEnum.register`,
+    platform routing, and post-load QK-norm attachment (including zero-centered 1+w norms)."""
+    import types
+
+    from manifold_kv.vllm_ops import compute_postrope_cs_precond
+
+    registered_handlers = {}
+    str_map = {"auto": torch.bfloat16}
+
+    class _FakeKVQuantMode:
+        CUSTOM = 15
+
+    def real_style_register_kv_cache_dtype(name: str):
+        def _decorate(cls):
+            inst = cls()
+            str_map[name] = inst.torch_dtype()
+            registered_handlers[name] = inst
+            return cls
+
+        return _decorate
+
+    class _FakeEnumMember:
+        def __init__(self, name: str, path: str) -> None:
+            self._name_ = name
+            self._value_ = path
+
+        def get_path(self) -> str:
+            return self._value_
+
+    class _FakeAttentionBackendEnum:
+        _members = {}
+
+        @classmethod
+        def register(cls, name: str, path: str):
+            m = _FakeEnumMember(name, path)
+            cls._members[name] = m
+            setattr(cls, name, m)
+            return m
+
+    class _FakeCudaPlatformBase:
+        @classmethod
+        def get_attn_backend_cls(cls, selected_backend, attn_selector_config, num_heads=None):
+            return selected_backend.get_path() if selected_backend is not None else "FLASH_ATTN"
+
+    class _FakeXPUPlatformBase:
+        @classmethod
+        def get_attn_backend_cls(cls, selected_backend, attn_selector_config, num_heads=None):
+            return "FLASH_ATTN_XPU"
+
+    class _ZeroCenteredNorm(torch.nn.Module):
+        def __init__(self, dim: int) -> None:
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.zeros(dim))
+            self.variance_epsilon = 1e-6
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            rms = torch.rsqrt(x.float().pow(2).mean(dim=-1, keepdim=True) + self.variance_epsilon)
+            return (x.float() * rms * (1.0 + self.weight.float())).to(x.dtype)
+
+    class _FakeModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.block = torch.nn.Module()
+            self.block.attn = torch.nn.Module()
+            self.block.attn.head_size = 64
+            self.block.k_norm = _ZeroCenteredNorm(64)
+            self.block.q_norm = _ZeroCenteredNorm(64)
+            with torch.no_grad():
+                self.block.k_norm.weight.zero_()
+                self.block.q_norm.weight.fill_(1.0)
+            self.block.rotary_emb = types.SimpleNamespace(rotary_dim=64, is_neox_style=True)
+
+    class _FakeBaseModelLoader:
+        def load_model(self, vllm_config, model_config):
+            return _FakeModel()
+
+    # Build fake vllm module hierarchy
+    vllm_pkg = types.ModuleType("vllm")
+    vllm_pkg.__path__ = []
+    cfg_pkg = types.ModuleType("vllm.config")
+    cfg_pkg.__path__ = []
+    cache_mod = types.ModuleType("vllm.config.cache")
+    cache_mod.register_kv_cache_dtype = real_style_register_kv_cache_dtype
+    cache_mod.KVQuantMode = _FakeKVQuantMode
+    cache_mod.STR_DTYPE_TO_TORCH_DTYPE = str_map
+
+    v1_pkg = types.ModuleType("vllm.v1")
+    v1_pkg.__path__ = []
+    attn_pkg = types.ModuleType("vllm.v1.attention")
+    attn_pkg.__path__ = []
+    backends_pkg = types.ModuleType("vllm.v1.attention.backends")
+    backends_pkg.__path__ = []
+    reg_mod = types.ModuleType("vllm.v1.attention.backends.registry")
+    reg_mod.AttentionBackendEnum = _FakeAttentionBackendEnum
+
+    plat_pkg = types.ModuleType("vllm.platforms")
+    plat_pkg.__path__ = []
+    cuda_mod = types.ModuleType("vllm.platforms.cuda")
+    cuda_mod.CudaPlatformBase = _FakeCudaPlatformBase
+    xpu_mod = types.ModuleType("vllm.platforms.xpu")
+    xpu_mod.XPUPlatformBase = _FakeXPUPlatformBase
+
+    me_pkg = types.ModuleType("vllm.model_executor")
+    me_pkg.__path__ = []
+    ml_pkg = types.ModuleType("vllm.model_executor.model_loader")
+    ml_pkg.__path__ = []
+    bl_mod = types.ModuleType("vllm.model_executor.model_loader.base_loader")
+    bl_mod.BaseModelLoader = _FakeBaseModelLoader
+
+    for name, mod in {
+        "vllm": vllm_pkg,
+        "vllm.config": cfg_pkg,
+        "vllm.config.cache": cache_mod,
+        "vllm.v1": v1_pkg,
+        "vllm.v1.attention": attn_pkg,
+        "vllm.v1.attention.backends": backends_pkg,
+        "vllm.v1.attention.backends.registry": reg_mod,
+        "vllm.platforms": plat_pkg,
+        "vllm.platforms.cuda": cuda_mod,
+        "vllm.platforms.xpu": xpu_mod,
+        "vllm.model_executor": me_pkg,
+        "vllm.model_executor.model_loader": ml_pkg,
+        "vllm.model_executor.model_loader.base_loader": bl_mod,
+    }.items():
+        monkeypatch.setitem(sys.modules, name, mod)
+    monkeypatch.setattr(plugin, "have_vllm", lambda: True)
+
+    res = plugin.register(force=True)
+    assert res.ok
+    assert "manifold_4b4b" in registered_handlers
+    assert "manifold_s4d_2b2b" in registered_handlers
+    assert registered_handlers["manifold_4b4b"].quant_mode() == _FakeKVQuantMode.CUSTOM
+    assert str_map["manifold_4b4b"] is torch.uint8
+
+    # Backend enums registered
+    assert hasattr(_FakeAttentionBackendEnum, "MANIFOLD_4B4B")
+    assert hasattr(_FakeAttentionBackendEnum, "MANIFOLD_S4D_2B2B")
+
+    # Platform routing routes manifold_4b4b to Manifold4B4BBackend, leaves auto untouched
+    sel_4b = types.SimpleNamespace(kv_cache_dtype="manifold_4b4b")
+    sel_auto = types.SimpleNamespace(kv_cache_dtype="auto")
+    assert _FakeCudaPlatformBase.get_attn_backend_cls(None, sel_4b).endswith("Manifold4B4BBackend")
+    assert _FakeCudaPlatformBase.get_attn_backend_cls(None, sel_auto) == "FLASH_ATTN"
+    assert _FakeXPUPlatformBase.get_attn_backend_cls(None, sel_4b).endswith("Manifold4B4BBackend")
+    assert _FakeXPUPlatformBase.get_attn_backend_cls(None, sel_auto) == "FLASH_ATTN_XPU"
+
+    # Model loader hook attaches effective 1 + w weights on zero-centered norm
+    loader = _FakeBaseModelLoader()
+    vllm_cfg = types.SimpleNamespace(cache_config=types.SimpleNamespace(cache_dtype="manifold_4b4b"))
+    m = loader.load_model(vllm_cfg, None)
+    kw, qw, rot_dim = m.block.attn._mkv_qk_norm
+    assert rot_dim == 64
+    assert torch.allclose(kw, torch.ones(64), atol=1e-5)
+    assert torch.allclose(qw, torch.full((64,), 2.0), atol=1e-5)
+    dq, dk_inv = compute_postrope_cs_precond(kw, qw, rot_dim)
+    assert (dk_inv > 0.5).all()
+    assert torch.allclose(dq * dk_inv, torch.ones(64), atol=1e-5)

@@ -370,10 +370,12 @@ def register(force: bool = False) -> RegistrationResult:
             hook_errors.append("%s: %s" % (name, exc))
 
     if registered:
-        reason = "registered %d ManifoldKV kv_cache_dtype(s) via %s.register_kv_cache_dtype%s" % (
+        backend_notes = _install_vllm_backend_and_hooks()
+        reason = "registered %d ManifoldKV kv_cache_dtype(s) via %s.register_kv_cache_dtype%s%s" % (
             len(registered),
             hook_path,
             " with KVQuantMode.CUSTOM" if custom_mode is not None else "",
+            ("; " + "; ".join(backend_notes)) if backend_notes else "",
         )
         _LOG.info("ManifoldKV: %s", reason)
     else:
@@ -391,6 +393,155 @@ def register(force: bool = False) -> RegistrationResult:
     )
     _REGISTRATION = result
     return result
+
+
+#: Out-of-tree vLLM backend enum names per production ManifoldKV preset.
+_BACKEND_ENUM_MAP: Mapping[str, Tuple[str, str]] = {
+    "manifold_2b2b": (
+        "MANIFOLD_2B2B",
+        "manifold_kv.vllm_attn_backend.Manifold2B2BBackend",
+    ),
+    "manifold_s4d_2b2b": (
+        "MANIFOLD_S4D_2B2B",
+        "manifold_kv.vllm_attn_backend.ManifoldS4D2B2BBackend",
+    ),
+    "manifold_4b4b": (
+        "MANIFOLD_4B4B",
+        "manifold_kv.vllm_attn_backend.Manifold4B4BBackend",
+    ),
+    "manifold_5b5b_fp16": (
+        "MANIFOLD_5B5B_FP16",
+        "manifold_kv.vllm_attn_backend.Manifold5B5BFP16Backend",
+    ),
+}
+
+
+def _install_vllm_backend_and_hooks() -> List[str]:
+    """Register the out-of-tree ManifoldKV attention backends and lightweight
+    platform / model-loader hooks on stock (unpatched) vLLM.
+
+    No-op when vLLM's attention backend registry is unavailable (e.g. in
+    lightweight mock tests) or when in-tree PR #72859 already provides
+    `AttentionBackendEnum.MANIFOLD_KV`.
+    """
+    notes: List[str] = []
+    try:
+        reg_mod = importlib.import_module("vllm.v1.attention.backends.registry")
+    except Exception:  # noqa: BLE001
+        return notes
+    enum_cls = getattr(reg_mod, "AttentionBackendEnum", None)
+    if enum_cls is None or not hasattr(enum_cls, "register"):
+        return notes
+
+    # If in-tree PR #72859 is already present, do not shadow its routing.
+    if hasattr(enum_cls, "MANIFOLD_KV"):
+        return notes
+
+    registered_enums: Dict[str, Any] = {}
+    for dtype, (enum_name, cls_path) in _BACKEND_ENUM_MAP.items():
+        if hasattr(enum_cls, enum_name):
+            registered_enums[dtype] = getattr(enum_cls, enum_name)
+        else:
+            try:
+                registered_enums[dtype] = enum_cls.register(enum_name, cls_path)
+            except Exception as exc:  # noqa: BLE001
+                _LOG.debug("ManifoldKV: skipped backend enum %s (%s)", enum_name, exc)
+
+    if not registered_enums:
+        return notes
+    notes.append("registered %d out-of-tree attention backends" % len(registered_enums))
+
+    # 1. CUDA platform backend routing for manifold_* dtypes
+    try:
+        cuda_mod = importlib.import_module("vllm.platforms.cuda")
+        cuda_cls = getattr(cuda_mod, "CudaPlatformBase", None) or getattr(
+            cuda_mod, "CudaPlatform", None
+        )
+        if cuda_cls is not None and not getattr(
+            cuda_cls, "_mkv_plugin_patched", False
+        ):
+            orig_cuda_get = cuda_cls.get_attn_backend_cls.__func__
+
+            @classmethod  # type: ignore[misc]
+            def _mkv_cuda_get_attn_backend_cls(
+                cls, selected_backend, attn_selector_config, num_heads=None
+            ):
+                kv_dtype = getattr(attn_selector_config, "kv_cache_dtype", None)
+                if selected_backend is None and kv_dtype in registered_enums:
+                    selected_backend = registered_enums[kv_dtype]
+                return orig_cuda_get(
+                    cls, selected_backend, attn_selector_config, num_heads
+                )
+
+            cuda_cls.get_attn_backend_cls = _mkv_cuda_get_attn_backend_cls
+            cuda_cls._mkv_plugin_patched = True
+            notes.append("hooked %s" % cuda_cls.__name__)
+    except Exception:  # noqa: BLE001
+        pass
+
+    # 2. Intel XPU platform backend routing for manifold_* dtypes
+    try:
+        xpu_mod = importlib.import_module("vllm.platforms.xpu")
+        xpu_cls = getattr(xpu_mod, "XPUPlatformBase", None) or getattr(
+            xpu_mod, "XPUPlatform", None
+        )
+        if xpu_cls is not None and not getattr(xpu_cls, "_mkv_plugin_patched", False):
+            orig_xpu_get = xpu_cls.get_attn_backend_cls.__func__
+
+            @classmethod  # type: ignore[misc]
+            def _mkv_xpu_get_attn_backend_cls(
+                cls, selected_backend, attn_selector_config, num_heads=None
+            ):
+                kv_dtype = getattr(attn_selector_config, "kv_cache_dtype", None)
+                if selected_backend is None and kv_dtype in registered_enums:
+                    return registered_enums[kv_dtype].get_path()
+                return orig_xpu_get(
+                    cls, selected_backend, attn_selector_config, num_heads
+                )
+
+            xpu_cls.get_attn_backend_cls = _mkv_xpu_get_attn_backend_cls
+            xpu_cls._mkv_plugin_patched = True
+            notes.append("hooked %s" % xpu_cls.__name__)
+    except Exception:  # noqa: BLE001
+        pass
+
+    # 3. Post-load QK-norm Cauchy-Schwarz preconditioning attachment
+    try:
+        loader_mod = importlib.import_module(
+            "vllm.model_executor.model_loader.base_loader"
+        )
+        loader_cls = getattr(loader_mod, "BaseModelLoader", None)
+        if loader_cls is not None and not getattr(
+            loader_cls, "_mkv_plugin_patched", False
+        ):
+            orig_load_model = loader_cls.load_model
+
+            def _mkv_load_model(self, vllm_config, model_config, *args, **kwargs):
+                model = orig_load_model(
+                    self, vllm_config, model_config, *args, **kwargs
+                )
+                cache_dtype = getattr(
+                    getattr(vllm_config, "cache_config", None), "cache_dtype", ""
+                )
+                if isinstance(cache_dtype, str) and cache_dtype.startswith("manifold_"):
+                    from manifold_kv.vllm_ops import attach_manifold_qk_norm_weights
+
+                    n_qk = attach_manifold_qk_norm_weights(model)
+                    if n_qk > 0:
+                        _LOG.info(
+                            "ManifoldKV plugin attached post-RoPE Cauchy-Schwarz "
+                            "preconditioning to %d QK-norm attention layers.",
+                            n_qk,
+                        )
+                return model
+
+            loader_cls.load_model = _mkv_load_model
+            loader_cls._mkv_plugin_patched = True
+            notes.append("hooked BaseModelLoader")
+    except Exception:  # noqa: BLE001
+        pass
+
+    return notes
 
 
 def registered_dtypes() -> Tuple[str, ...]:

@@ -268,6 +268,7 @@ PRESETS: Dict[str, ManifoldKVConfig] = {
     "manifold_1b1b": ManifoldKVConfig("manifold_1b1b", 1, 1),
     "manifold_2b1b": ManifoldKVConfig("manifold_2b1b", 2, 1),
     "manifold_2b2b": ManifoldKVConfig("manifold_2b2b", 2, 2),
+    "manifold_s4d_2b2b": ManifoldKVConfig("manifold_s4d_2b2b", 2, 2),
     "manifold_3b2b": ManifoldKVConfig("manifold_3b2b", 3, 2),
     "manifold_3b3b": ManifoldKVConfig("manifold_3b3b", 3, 3),
     "manifold_4b2b": ManifoldKVConfig("manifold_4b2b", 4, 2),

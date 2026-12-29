@@ -193,14 +193,28 @@ class ManifoldKVDTypeHandler:
     cfg: ManifoldKVConfig
 
     @property
+    def name(self) -> str:
+        """Upstream `KVCacheDTypeHandler.name` attribute."""
+        return self.dtype
+
+    @property
     def preset(self) -> str:
         """Canonical preset name (`manifold_4b2b`)."""
         return self.dtype
+
+    def __call__(self) -> "ManifoldKVDTypeHandler":
+        """Support upstream `@register_kv_cache_dtype(name)` class-decorator hooks
+        that instantiate `cls()` on the registered handler."""
+        return self
 
     # -- what vLLM asks of a custom KV cache dtype -------------------------
     def torch_dtype(self) -> torch.dtype:
         """Physical dtype of the KV cache allocation (opaque packed bytes)."""
         return PACKED_TORCH_DTYPE
+
+    def quant_mode(self) -> Any:
+        """Upstream `KVCacheDTypeHandler.quant_mode()` (returns `KVQuantMode.CUSTOM`)."""
+        return getattr(self, "kv_quant_mode", None)
 
     def is_quantized(self) -> bool:
         return True
