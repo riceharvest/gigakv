@@ -847,3 +847,164 @@ def test_plugin_does_not_import_xpu_on_cuda_and_filters_presets(monkeypatch):
     m = loader.load_model(vllm_cfg, None)
     assert hasattr(m.block.attn, "_mkv_qk_norm")
     assert m.block.attn._mkv_qk_norm_neox is False
+
+
+def test_gemma4_triton_attn_override_and_explicit_backend_preserved(monkeypatch):
+    """Regression for Gemma-4 TRITON_ATTN forced-backend override:
+    - When Gemma-4 forces `TRITON_ATTN` on non-FA4 GPUs, `manifold_*` KV dtypes MUST
+      cleanly route to `Manifold*Backend` (both via `Gemma4Config.verify_and_update_config`
+      AND via `CudaPlatformBase` / `XPUPlatformBase.get_attn_backend_cls`).
+    - Non-manifold dtypes (`auto` / `fp8`) with `TRITON_ATTN` remain untouched.
+    - Explicit non-conflicting user `--attention-backend` overrides (e.g. `MANIFOLD_4B4B`,
+      or explicit `FLASH_ATTN` / `TRITON_ATTN` for `auto`) are preserved!
+    """
+    class _FakeEnumMember:
+        def __init__(self, name: str, path: str) -> None:
+            self.name = name
+            self._value_ = path
+
+        def get_path(self) -> str:
+            return self._value_
+
+    class _FakeEnum:
+        TRITON_ATTN = _FakeEnumMember("TRITON_ATTN", "vllm.TritonAttentionBackend")
+        FLASH_ATTN = _FakeEnumMember("FLASH_ATTN", "vllm.FlashAttentionBackend")
+
+        @classmethod
+        def register(cls, name: str, path: str):
+            m = _FakeEnumMember(name, path)
+            setattr(cls, name, m)
+            return m
+
+    class _FakeCudaPlatformBase:
+        @classmethod
+        def get_attn_backend_cls(cls, selected_backend, attn_selector_config, *args, **kwargs):
+            return selected_backend.get_path() if selected_backend is not None else "FLASH_ATTN"
+
+    class _FakeXPUPlatformBase:
+        @classmethod
+        def get_attn_backend_cls(cls, selected_backend, attn_selector_config, *args, **kwargs):
+            return selected_backend.get_path() if selected_backend is not None else "FLASH_ATTN_XPU"
+
+    class _FakeGemma4Config:
+        @staticmethod
+        def verify_and_update_config(vllm_config):
+            if vllm_config.attention_config.backend is None:
+                vllm_config.attention_config.backend = _FakeEnum.TRITON_ATTN
+
+    class _FakeEmbeddingGemma2ModelConfig(_FakeGemma4Config):
+        @staticmethod
+        def verify_and_update_config(vllm_config):
+            _FakeGemma4Config.verify_and_update_config(vllm_config)
+            if vllm_config.attention_config.backend is None:
+                vllm_config.attention_config.backend = _FakeEnum.TRITON_ATTN
+            if vllm_config.model_config.max_model_len > 8192:
+                vllm_config.model_config.max_model_len = 8192
+
+    vllm_pkg = types.ModuleType("vllm")
+    vllm_pkg.__path__ = []
+    cfg_pkg = types.ModuleType("vllm.config")
+    cfg_pkg.__path__ = []
+    cache_mod = types.ModuleType("vllm.config.cache")
+    cache_mod.register_kv_cache_dtype = lambda name, handler: None
+    cache_mod.KVQuantMode = types.SimpleNamespace(CUSTOM=15)
+    v1_pkg = types.ModuleType("vllm.v1")
+    v1_pkg.__path__ = []
+    attn_pkg = types.ModuleType("vllm.v1.attention")
+    attn_pkg.__path__ = []
+    backends_pkg = types.ModuleType("vllm.v1.attention.backends")
+    backends_pkg.__path__ = []
+    reg_mod = types.ModuleType("vllm.v1.attention.backends.registry")
+    reg_mod.AttentionBackendEnum = _FakeEnum
+    plat_pkg = types.ModuleType("vllm.platforms")
+    plat_pkg.__path__ = []
+    cuda_mod = types.ModuleType("vllm.platforms.cuda")
+    cuda_mod.CudaPlatformBase = _FakeCudaPlatformBase
+    xpu_mod = types.ModuleType("vllm.platforms.xpu")
+    xpu_mod.XPUPlatformBase = _FakeXPUPlatformBase
+    me_pkg = types.ModuleType("vllm.model_executor")
+    me_pkg.__path__ = []
+    models_pkg = types.ModuleType("vllm.model_executor.models")
+    models_pkg.__path__ = []
+    mcfg_mod = types.ModuleType("vllm.model_executor.models.config")
+    mcfg_mod.Gemma4Config = _FakeGemma4Config
+    mcfg_mod.EmbeddingGemma2ModelConfig = _FakeEmbeddingGemma2ModelConfig
+
+    for name, mod in {
+        "vllm": vllm_pkg,
+        "vllm.config": cfg_pkg,
+        "vllm.config.cache": cache_mod,
+        "vllm.v1": v1_pkg,
+        "vllm.v1.attention": attn_pkg,
+        "vllm.v1.attention.backends": backends_pkg,
+        "vllm.v1.attention.backends.registry": reg_mod,
+        "vllm.platforms": plat_pkg,
+        "vllm.platforms.cuda": cuda_mod,
+        "vllm.platforms.xpu": xpu_mod,
+        "vllm.model_executor": me_pkg,
+        "vllm.model_executor.models": models_pkg,
+        "vllm.model_executor.models.config": mcfg_mod,
+    }.items():
+        monkeypatch.setitem(sys.modules, name, mod)
+    monkeypatch.setattr(plugin, "have_vllm", lambda: True)
+
+    res = plugin.register(force=True)
+    assert res.ok
+
+    # 1. Selector / Platform routing: forced TRITON_ATTN + manifold_4b4b -> Manifold4B4BBackend!
+    sel_4b = types.SimpleNamespace(kv_cache_dtype="manifold_4b4b", use_mla=False)
+    sel_auto = types.SimpleNamespace(kv_cache_dtype="auto", use_mla=False)
+    sel_mla = types.SimpleNamespace(kv_cache_dtype="manifold_4b4b", use_mla=True)
+    assert _FakeCudaPlatformBase.get_attn_backend_cls(
+        _FakeEnum.TRITON_ATTN, sel_4b
+    ).endswith("Manifold4B4BBackend")
+    assert _FakeXPUPlatformBase.get_attn_backend_cls(
+        _FakeEnum.TRITON_ATTN, sel_4b
+    ).endswith("Manifold4B4BBackend")
+
+    # 2. Non-manifold dtypes and MLA layers preserve TRITON_ATTN untouched!
+    assert _FakeCudaPlatformBase.get_attn_backend_cls(
+        _FakeEnum.TRITON_ATTN, sel_auto
+    ) == "vllm.TritonAttentionBackend"
+    assert _FakeXPUPlatformBase.get_attn_backend_cls(
+        _FakeEnum.TRITON_ATTN, sel_auto
+    ) == "vllm.TritonAttentionBackend"
+    assert _FakeCudaPlatformBase.get_attn_backend_cls(
+        _FakeEnum.TRITON_ATTN, sel_mla
+    ) == "vllm.TritonAttentionBackend"
+
+    # 3. Explicit non-conflicting user `--attention-backend` override preserved!
+    assert _FakeCudaPlatformBase.get_attn_backend_cls(
+        _FakeEnum.MANIFOLD_4B4B, sel_4b
+    ).endswith("Manifold4B4BBackend")
+    assert _FakeCudaPlatformBase.get_attn_backend_cls(
+        _FakeEnum.FLASH_ATTN, sel_4b
+    ) == "vllm.FlashAttentionBackend"
+
+    # 4. Gemma4Config & EmbeddingGemma2ModelConfig hooks route manifold_4b4b directly
+    #    without forcing TRITON_ATTN, while still running non-backend config updates!
+    g4_cfg = types.SimpleNamespace(
+        cache_config=types.SimpleNamespace(cache_dtype="manifold_4b4b"),
+        attention_config=types.SimpleNamespace(backend=None),
+        model_config=types.SimpleNamespace(use_mla=False, max_model_len=32768),
+    )
+    _FakeGemma4Config.verify_and_update_config(g4_cfg)
+    assert g4_cfg.attention_config.backend is _FakeEnum.MANIFOLD_4B4B
+
+    eg2_cfg = types.SimpleNamespace(
+        cache_config=types.SimpleNamespace(cache_dtype="manifold_4b4b"),
+        attention_config=types.SimpleNamespace(backend=None),
+        model_config=types.SimpleNamespace(use_mla=False, max_model_len=32768),
+    )
+    _FakeEmbeddingGemma2ModelConfig.verify_and_update_config(eg2_cfg)
+    assert eg2_cfg.attention_config.backend is _FakeEnum.MANIFOLD_4B4B
+    assert eg2_cfg.model_config.max_model_len == 8192
+
+    # Non-manifold Gemma-4 config still selects TRITON_ATTN as stock vLLM expects
+    g4_auto = types.SimpleNamespace(
+        cache_config=types.SimpleNamespace(cache_dtype="auto"),
+        attention_config=types.SimpleNamespace(backend=None),
+        model_config=types.SimpleNamespace(use_mla=False, max_model_len=32768),
+    )
+    _FakeGemma4Config.verify_and_update_config(g4_auto)
+    assert g4_auto.attention_config.backend is _FakeEnum.TRITON_ATTN

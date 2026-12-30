@@ -62,8 +62,10 @@ from manifold_kv.vllm_ops import (
     HAVE_TRITON as _HAVE_MANIFOLD_TRITON,
 )
 from manifold_kv.vllm_ops import (
+    DEFAULT_DEQUANT_SLAB_BYTES as _DEFAULT_DEQUANT_SLAB_BYTES,
     DEFAULT_DEQUANT_SLAB_TOKENS as _DEFAULT_DEQUANT_SLAB_TOKENS,
     MANIFOLD_PRESETS,
+    MAX_DEQUANT_SLAB_BYTES as _MAX_DEQUANT_SLAB_BYTES,
     MAX_DEQUANT_SLAB_TOKENS as _MAX_DEQUANT_SLAB_TOKENS,
     NUM_EXACT_SINKS,
     TIER_K2V2,
@@ -74,6 +76,7 @@ from manifold_kv.vllm_ops import (
     _cast_r_t,
     _is_dual_band_active,
     _is_graph_capturing,
+    _rotate_kv_pair,
     _strip_dual_band_keys,
     anchor_page_slot_size,
     bp_tail_read_slice,
@@ -104,6 +107,7 @@ from manifold_kv.vllm_ops import (
     manifold_nested_decode_attention,
     manifold_nested_encode_page,
     manifold_nested_encode_rotated_block,
+    manifold_online_softmax_merge,
     manifold_paged_batched_verify_attention,
     manifold_paged_compressed_prefill_attention,
     manifold_paged_decode_attention,
@@ -115,6 +119,7 @@ from manifold_kv.vllm_ops import (
     manifold_unpack_paged_to_bf16,
     prewarm_dual_band_carrier,
     prewarm_manifold_device_caches,
+    resolve_dequant_slab_bytes,
     resolve_dequant_slab_tokens,
     should_skip_layer0_keys,
     slot_size,
@@ -169,27 +174,116 @@ class ManifoldMetadata(TurboQuantMetadata):
     dequant_slab_tokens: int = _DEFAULT_DEQUANT_SLAB_TOKENS
 
 
-_SCRATCH_KV: dict[tuple[str, int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+# Single shared flat BF16 scratch slab per device (reused across ALL layers & ALL (Hk, D) shapes!).
+# Strictly bounded <= 16 MiB default / <= 32 MiB hard ceiling (NEVER O(max_model_len)!).
+_SCRATCH_KV: dict[str, torch.Tensor] = {}
+_CU_SEQLENS_2_CACHE: dict[tuple[str, int], torch.Tensor] = {}
+
+
+def _scratch_device_key(device: torch.device | str) -> str:
+    """Canonicalize `cuda` -> `cuda:<current_idx>` so all callers share one slab per GPU."""
+    dev = torch.device(device)
+    if dev.type == "cuda" and dev.index is None and torch.cuda.is_available():
+        return f"cuda:{torch.cuda.current_device()}"
+    if (
+        dev.type == "xpu"
+        and dev.index is None
+        and hasattr(torch, "xpu")
+        and torch.xpu.is_available()
+    ):
+        return f"xpu:{torch.xpu.current_device()}"
+    return str(dev)
+
+
+def _is_scratch_prefill_enabled() -> bool:
+    """True when fast bounded-slab chunk-and-merge FlashAttention prefill is active.
+
+    Default is ON (`<= 16 MiB` single shared flat slab per device, pre-reserved during
+    `profile_run()` so `gpu_memory_utilization=0.95..1.0` never OOMs). Set
+    `VLLM_MANIFOLD_USE_SCRATCH_PREFILL=0` to force zero-scratch direct Triton prefill.
+    """
+    raw = os.environ.get("VLLM_MANIFOLD_USE_SCRATCH_PREFILL", "").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+def _get_cu_seqlens_2(device: torch.device, n: int) -> torch.Tensor:
+    key = (_scratch_device_key(device), int(n))
+    t = _CU_SEQLENS_2_CACHE.get(key)
+    if t is None:
+        t = torch.tensor([0, int(n)], device=device, dtype=torch.int32)
+        if not _is_graph_capturing(device):
+            if len(_CU_SEQLENS_2_CACHE) >= 256:
+                _CU_SEQLENS_2_CACHE.clear()
+            _CU_SEQLENS_2_CACHE[key] = t
+    return t
 
 
 def clear_scratch_kv() -> None:
-    """Release all cached fallback dequant scratch slabs."""
+    """Release the cached shared prefill dequant scratch slab(s)."""
     _SCRATCH_KV.clear()
+    _CU_SEQLENS_2_CACHE.clear()
 
 
 def scratch_kv_bytes(device: torch.device | str | None = None) -> int:
-    """Total BF16 bytes currently allocated across `_SCRATCH_KV` fallback slabs."""
+    """Total BF16 bytes currently allocated across the shared `_SCRATCH_KV` slab(s)."""
     target = torch.device(device) if device is not None else None
     total = 0
-    for (k_dev, _, _), (k_buf, v_buf) in _SCRATCH_KV.items():
+    for k_dev, buf in _SCRATCH_KV.items():
         kd = torch.device(k_dev)
         if target is None or (
             kd.type == target.type
             and (target.index is None or kd.index == target.index)
         ):
-            total += k_buf.numel() * k_buf.element_size()
-            total += v_buf.numel() * v_buf.element_size()
+            total += buf.numel() * buf.element_size()
     return total
+
+
+def _reserve_scratch_kv(
+    device: torch.device,
+    Hk: int,
+    D: int,
+    *,
+    max_num_batched_tokens: int | None = None,
+    block_size: int = 64,
+    max_model_len: int = 0,
+    max_slab_bytes: int | None = None,
+) -> int:
+    """Pre-allocate (or verify) the single shared bounded flat BF16 slab on `device`.
+
+    Called during `profile_run()` (BEFORE vLLM computes available KV cache memory) and
+    idempotently in `_reserve_workspace()`, guaranteeing 0 extra post-profiling allocations
+    and 0 OOM even at `gpu_memory_utilization=1.0`, across all layers and heterogeneous
+    `(Hk, D)` shapes (e.g. Gemma-4 D=256/512). Returns the reserved token capacity.
+    """
+    if Hk <= 0 or D <= 0:
+        return 0
+    dev = torch.device(device)
+    slab_cap = resolve_dequant_slab_tokens(
+        max_num_batched_tokens=max_num_batched_tokens,
+        block_size=block_size,
+        num_kv_heads=Hk,
+        head_size=D,
+        max_slab_bytes=max_slab_bytes,
+    )
+    bs = max(1, int(block_size))
+    if max_model_len > 0:
+        alloc_len = min(((int(max_model_len) + bs - 1) // bs) * bs, slab_cap)
+    else:
+        alloc_len = slab_cap
+    byte_cap = resolve_dequant_slab_bytes(max_slab_bytes)
+    max_elems = byte_cap // 2  # BF16 = 2 bytes/elem
+    need_elems = min(max_elems, 2 * alloc_len * int(Hk) * int(D))
+    if need_elems <= 0:
+        return 0
+    key = _scratch_device_key(dev)
+    buf = _SCRATCH_KV.get(key)
+    if buf is None or buf.numel() < need_elems or buf.numel() > max_elems:
+        if _is_graph_capturing(dev):
+            return slab_cap
+        _SCRATCH_KV[key] = torch.empty(
+            (need_elems,), device=dev, dtype=torch.bfloat16
+        )
+    return alloc_len
 
 
 def _get_scratch_kv(
@@ -199,29 +293,47 @@ def _get_scratch_kv(
     D: int,
     *,
     max_slab_tokens: int | None = None,
+    max_slab_bytes: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return a strictly bounded BF16 `(k_slab, v_slab)` buffer for fallback unpack.
+    """Return strictly bounded BF16 `(k_slab, v_slab)` views from the single shared device slab.
 
     NEVER sizes to `max_model_len`: capped strictly to
-    `resolve_dequant_slab_tokens(max_slab_tokens)` (`<= 4096` tokens, e.g. `<= 8-16 MiB`).
-    Callers with `kv_len > cap` MUST chunk-and-merge over compressed history slabs.
+    `resolve_dequant_slab_tokens(..., num_kv_heads=Hk, head_size=D)` (`<= 4096` tokens AND
+    `<= 16 MiB` default / `<= 32 MiB` hard ceiling). Callers with `kv_len > cap` MUST
+    chunk-and-merge over bounded slabs.
     """
-    cap = resolve_dequant_slab_tokens(max_slab_tokens)
+    cap = resolve_dequant_slab_tokens(
+        max_num_batched_tokens=max_slab_tokens,
+        block_size=1,
+        num_kv_heads=Hk,
+        head_size=D,
+        max_slab_bytes=max_slab_bytes,
+    )
     if kv_len > cap:
         raise ValueError(
             f"ManifoldKV scratch slab request kv_len={kv_len} exceeds bounded slab cap={cap}; "
-            "chunk-and-merge over bounded slabs <= max_num_batched_tokens (<= 4096)."
+            "chunk-and-merge over bounded slabs <= min(max_num_batched_tokens, 4096) and <= 32 MiB."
         )
-    key = (str(device), Hk, D)
-    pair = _SCRATCH_KV.get(key)
-    if pair is None or pair[0].shape[0] < kv_len or pair[0].shape[0] > cap:
+    dev = torch.device(device)
+    byte_cap = resolve_dequant_slab_bytes(max_slab_bytes)
+    max_elems = byte_cap // 2
+    side_elems = int(kv_len) * int(Hk) * int(D)
+    need_elems = 2 * side_elems
+    if need_elems > max_elems:
+        raise ValueError(
+            f"ManifoldKV scratch slab request ({need_elems * 2} B) exceeds bounded byte cap ({byte_cap} B)."
+        )
+    key = _scratch_device_key(dev)
+    buf = _SCRATCH_KV.get(key)
+    if buf is None or buf.numel() < need_elems or buf.numel() > max_elems:
         alloc_len = min(cap, max(kv_len, ((max(kv_len, 256) + 255) // 256) * 256))
-        pair = (
-            torch.empty((alloc_len, Hk, D), device=device, dtype=torch.bfloat16),
-            torch.empty((alloc_len, Hk, D), device=device, dtype=torch.bfloat16),
-        )
-        _SCRATCH_KV[key] = pair
-    return pair[0][:kv_len], pair[1][:kv_len]
+        alloc_elems = min(max_elems, max(need_elems, 2 * alloc_len * int(Hk) * int(D)))
+        buf = torch.empty((alloc_elems,), device=dev, dtype=torch.bfloat16)
+        if not _is_graph_capturing(dev):
+            _SCRATCH_KV[key] = buf
+    k_view = buf[:side_elems].view(kv_len, Hk, D)
+    v_view = buf[side_elems : 2 * side_elems].view(kv_len, Hk, D)
+    return k_view, v_view
 
 
 class ManifoldAttentionBackend(TurboQuantAttentionBackend):
@@ -369,6 +481,8 @@ class ManifoldAttentionMetadataBuilder(TurboQuantMetadataBuilder):
         self._dequant_slab_tokens = resolve_dequant_slab_tokens(
             max_num_batched_tokens=raw_batched if raw_batched > 0 else None,
             block_size=self.kv_cache_spec.block_size,
+            num_kv_heads=self.kv_cache_spec.num_kv_heads,
+            head_size=self.kv_cache_spec.head_size,
         )
         self._has_spec_decode = (
             getattr(self.vllm_config, "speculative_config", None) is not None
@@ -849,15 +963,11 @@ class ManifoldAttentionMetadataBuilder(TurboQuantMetadataBuilder):
         )
 
     def _reserve_workspace(self) -> None:
-        # v4 uses direct compressed-history prefill (`manifold_paged_compressed_prefill_attention`),
-        # which allocates 0 B of BF16 history scratch (even during profile_run() at 1M context!).
-        # Even if legacy scratch mode is explicitly requested, cap the slab strictly to
-        # `min(max_num_batched_tokens, 4096)` — NEVER `max_model_len` (which would allocate 2+ GiB)!
-        if os.environ.get("VLLM_MANIFOLD_USE_SCRATCH_PREFILL", "").strip().lower() not in (
-            "1",
-            "true",
-            "yes",
-        ):
+        # Reserve the single shared bounded BF16 prefill slab (<= 16 MiB default, <= 32 MiB
+        # hard cap — NEVER O(max_model_len) / 2+ GiB!). Idempotent if already reserved during
+        # `profile_run()` before KV-pool sizing; skipped only when explicitly disabled via
+        # `VLLM_MANIFOLD_USE_SCRATCH_PREFILL=0`.
+        if not _is_scratch_prefill_enabled():
             return
         sched_cfg = getattr(self.vllm_config, "scheduler_config", None)
         cache_cfg = getattr(self.vllm_config, "cache_config", None)
@@ -870,22 +980,19 @@ class ManifoldAttentionMetadataBuilder(TurboQuantMetadataBuilder):
         max_model_len = int(getattr(model_cfg, "max_model_len", 0) or 0)
         if (
             can_continuation
+            and self.kv_cache_spec.head_size <= 256
             and is_flash_attn_varlen_func_available()
             and max_model_len > 0
         ):
             bs = self.kv_cache_spec.block_size
             raw_batched = int(getattr(sched_cfg, "max_num_batched_tokens", 0) or 0)
-            slab_cap = resolve_dequant_slab_tokens(
-                max_num_batched_tokens=raw_batched if raw_batched > 0 else None,
-                block_size=bs,
-            )
-            alloc_len = min(((max_model_len + bs - 1) // bs) * bs, slab_cap)
-            _get_scratch_kv(
+            _reserve_scratch_kv(
                 self.device,
-                alloc_len,
                 self.kv_cache_spec.num_kv_heads,
                 self.kv_cache_spec.head_size,
-                max_slab_tokens=slab_cap,
+                max_num_batched_tokens=(raw_batched if raw_batched > 0 else None),
+                block_size=bs,
+                max_model_len=max_model_len,
             )
 
 
@@ -3038,6 +3145,61 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                     tail_kv_buf=tail_kv_buf,
                 )
 
+    def _reserve_prefill_scratch_for_profile(self, device: torch.device) -> None:
+        """Pre-allocate the single shared bounded prefill slab during `profile_run()`.
+
+        Runs when `forward(..., attn_metadata=None)` is invoked inside vLLM's
+        `determine_available_memory()` profiling pass, BEFORE KV cache blocks are sized.
+        This guarantees vLLM subtracts the exact single shared slab (`<= 16 MiB` default,
+        `<= 32 MiB` hard ceiling) from available KV cache memory, preventing startup or
+        first-prefill OOM even at `gpu_memory_utilization=0.95..1.0`.
+        """
+        if (
+            not _is_scratch_prefill_enabled()
+            or self.head_size > 256
+            or self.sinks is not None
+            or _is_graph_capturing(device)
+        ):
+            return
+        if device.type == "cuda" and not is_flash_attn_varlen_func_available():
+            return
+        cfg = None
+        try:
+            from vllm.config import get_current_vllm_config
+
+            cfg = get_current_vllm_config()
+        except Exception:
+            cfg = None
+        if cfg is not None:
+            sched_cfg = getattr(cfg, "scheduler_config", None)
+            cache_cfg = getattr(cfg, "cache_config", None)
+            model_cfg = getattr(cfg, "model_config", None)
+            if sched_cfg is not None or cache_cfg is not None:
+                can_continuation = bool(
+                    getattr(sched_cfg, "enable_chunked_prefill", False)
+                    or getattr(cache_cfg, "enable_prefix_caching", False)
+                    or getattr(cfg, "speculative_config", None) is not None
+                )
+                if not can_continuation:
+                    return
+            bs = int(getattr(cache_cfg, "block_size", 64) or 64)
+            raw_batched = int(getattr(sched_cfg, "max_num_batched_tokens", 0) or 0)
+            max_model_len = int(getattr(model_cfg, "max_model_len", 0) or 0)
+            _reserve_scratch_kv(
+                device,
+                self.num_kv_heads,
+                self.head_size,
+                max_num_batched_tokens=(raw_batched if raw_batched > 0 else None),
+                block_size=bs,
+                max_model_len=max_model_len,
+            )
+        else:
+            _reserve_scratch_kv(
+                device,
+                self.num_kv_heads,
+                self.head_size,
+            )
+
     def forward(
         self,
         layer: Any,
@@ -3059,6 +3221,7 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                 device=query.device,
             )
         if attn_metadata is None:
+            self._reserve_prefill_scratch_for_profile(query.device)
             return output.fill_(0)
 
         kv_cache = kv_cache.transpose(1, 2)
@@ -4196,12 +4359,11 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
         output = torch.zeros(N, Hq, D, device=query.device, dtype=query.dtype)
         has_fa_varlen = (
             self.fa_version is not None
+            and D <= 256
             and is_flash_attn_varlen_func_available()
             and flash_attn_varlen_func is not None
         )
-        use_legacy_scratch = os.environ.get(
-            "VLLM_MANIFOLD_USE_SCRATCH_PREFILL", ""
-        ).strip().lower() in ("1", "true", "yes")
+        use_slab_fa_prefill = _is_scratch_prefill_enabled()
         R_k = getattr(layer, "_mkv_R_k", R) if layer is not None else R
 
         tail_updated: set[int] = set()
@@ -4211,6 +4373,17 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             if q_len == 0:
                 continue
             kv_len = seq_lens_list[r]
+            cached_len_r = kv_len - q_len
+            meta_slab_r = int(getattr(attn_metadata, "dequant_slab_tokens", 0) or 0)
+            slab_cap_r = resolve_dequant_slab_tokens(
+                max_num_batched_tokens=(meta_slab_r if meta_slab_r > 0 else None),
+                block_size=kv_cache.shape[1],
+                num_kv_heads=Hk,
+                head_size=D,
+            )
+            sw_fa_ok = (sw is None or sw <= 0) or (
+                (kv_len - max(0, cached_len_r - int(sw) + 1)) <= slab_cap_r
+            )
 
             if self.sinks is None and (sw is None or sw <= 0) and q_len == kv_len:
                 out_r = (
@@ -4272,10 +4445,310 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                 )
             elif (
                 can_triton
-                and not use_legacy_scratch
+                and use_slab_fa_prefill
+                and not _is_dual_band_active(carrier)
+                and has_fa_varlen
+                and self.sinks is None
+                and sw_fa_ok
                 and q_len < kv_len
             ):
-                # v4 Direct compressed-history prefill/append (zero BF16 HBM scratch unpack!)
+                # Default fast Tensor-Core FlashAttention-2 bounded-slab chunk-and-merge!
+                # Reuses ONE single shared flat slab (<= 16 MiB default, <= 32 MiB hard cap)
+                # pre-reserved during `profile_run()`, with fused Triton online-softmax merge.
+                slab_cap = slab_cap_r
+                cached_len = cached_len_r
+                win_start = (
+                    max(0, cached_len - int(sw) + 1)
+                    if (sw is not None and sw > 0)
+                    else 0
+                )
+                eff_cached = cached_len - win_start
+                eff_kv = eff_cached + q_len
+                fa_win_kw: dict[str, Any] = (
+                    {"window_size": (int(sw) - 1, 0)}
+                    if (sw is not None and sw > 0)
+                    else {}
+                )
+                r_sink_slot: int | None = None
+                if sink_k is not None and sink_v is not None:
+                    if sink_map is not None and blk0_list is not None:
+                        r_sink_slot = sink_map.get(int(blk0_list[r]), -1)
+                    elif blk_to_sink is None:
+                        r_sink_slot = -1
+
+                if prefill_rot is not None:
+                    k_cur_bf16 = prefill_rot[0][s:e].to(torch.bfloat16)
+                    v_cur_bf16 = prefill_rot[1][s:e].to(torch.bfloat16)
+                else:
+                    k_cur_bf16, v_cur_bf16 = _rotate_kv_pair(
+                        key[s:e],
+                        value[s:e],
+                        R_k,
+                        R,
+                        torch.bfloat16,
+                        absorbed_rv=absorbed_rv,
+                    )
+
+                R_q_bf16 = (
+                    getattr(layer, "_mkv_R_q_bf16", None) if layer is not None else None
+                )
+                if R_q_bf16 is None:
+                    R_q_bf16 = R_q.to(device=query.device, dtype=torch.bfloat16)
+                q_rot = torch.matmul(query[s:e].to(torch.bfloat16), R_q_bf16)
+                assert self.fa_version is not None
+                cu_q_1 = _get_cu_seqlens_2(query.device, q_len)
+                adc_for_unpack = anchor_dc_slab if is_anchor_cache else None
+
+                if eff_kv <= slab_cap:
+                    k_rot, v_rot = _get_scratch_kv(
+                        query.device, eff_kv, Hk, D, max_slab_tokens=slab_cap
+                    )
+                    if eff_cached > 0:
+                        manifold_unpack_paged_to_bf16(
+                            kv_cache=kv_cache,
+                            block_table_row=attn_metadata.block_table[r],
+                            kv_len=eff_cached,
+                            head_dim=D,
+                            preset=self.preset,
+                            k_out=k_rot[:eff_cached],
+                            v_out=v_rot[:eff_cached],
+                            sink_k=sink_k,
+                            sink_v=sink_v,
+                            blk_to_sink=blk_to_sink,
+                            sink_slot=r_sink_slot,
+                            start_pos=win_start,
+                            anchor_dc_slab=adc_for_unpack,
+                        )
+                        if not is_anchor_cache:
+                            self._overlay_bp_tail(
+                                kv_cache,
+                                attn_metadata,
+                                r,
+                                cached_len,
+                                k_rot,
+                                v_rot,
+                                layer=layer,
+                                slab_start=win_start,
+                            )
+                    k_rot[eff_cached:eff_kv].copy_(k_cur_bf16)
+                    v_rot[eff_cached:eff_kv].copy_(v_cur_bf16)
+                    cu_k_1 = _get_cu_seqlens_2(query.device, eff_kv)
+                    out_rot = flash_attn_varlen_func(
+                        q_rot,
+                        k_rot,
+                        v_rot,
+                        max_seqlen_q=q_len,
+                        cu_seqlens_q=cu_q_1,
+                        max_seqlen_k=eff_kv,
+                        cu_seqlens_k=cu_k_1,
+                        softmax_scale=self.scale,
+                        causal=True,
+                        fa_version=self.fa_version,
+                        **fa_win_kw,
+                    )
+                    if absorbed_rv:
+                        out_r = out_rot.to(query.dtype)
+                    else:
+                        R_vT_bf16 = (
+                            getattr(layer, "_mkv_R_vT_bf16", None)
+                            if layer is not None
+                            else None
+                        )
+                        if R_vT_bf16 is None:
+                            R_vT_bf16 = R.to(
+                                device=query.device, dtype=torch.bfloat16
+                            ).T.contiguous()
+                        out_r = torch.matmul(out_rot, R_vT_bf16).to(query.dtype)
+                else:
+                    # Multi-slab online-softmax chunk-and-merge with fused Triton LSE merge
+                    # and last-remainder + current-chunk fusion!
+                    out_rot_merged: torch.Tensor | None = None
+                    try:
+                        out_acc = torch.empty(
+                            (q_len, Hq, D), device=query.device, dtype=torch.float32
+                        )
+                        lse_acc = torch.empty(
+                            (q_len, Hq), device=query.device, dtype=torch.float32
+                        )
+                        first_slab = True
+                        cur_merged = False
+
+                        # 1. History slabs [s0, s1) strictly before query positions -> causal=False
+                        #    When remaining history + current chunk fits in one slab, fuse them
+                        #    into a single causal=True FlashAttention call!
+                        for s0 in range(0, cached_len, slab_cap):
+                            rem = cached_len - s0
+                            if rem + q_len <= slab_cap:
+                                tot_len = rem + q_len
+                                k_slab, v_slab = _get_scratch_kv(
+                                    query.device, tot_len, Hk, D, max_slab_tokens=slab_cap
+                                )
+                                manifold_unpack_paged_to_bf16(
+                                    kv_cache=kv_cache,
+                                    block_table_row=attn_metadata.block_table[r],
+                                    kv_len=rem,
+                                    head_dim=D,
+                                    preset=self.preset,
+                                    k_out=k_slab[:rem],
+                                    v_out=v_slab[:rem],
+                                    sink_k=sink_k,
+                                    sink_v=sink_v,
+                                    blk_to_sink=blk_to_sink,
+                                    sink_slot=r_sink_slot,
+                                    start_pos=s0,
+                                    anchor_dc_slab=adc_for_unpack,
+                                )
+                                if not is_anchor_cache:
+                                    self._overlay_bp_tail(
+                                        kv_cache,
+                                        attn_metadata,
+                                        r,
+                                        cached_len,
+                                        k_slab[:rem],
+                                        v_slab[:rem],
+                                        layer=layer,
+                                        slab_start=s0,
+                                    )
+                                k_slab[rem:tot_len].copy_(k_cur_bf16)
+                                v_slab[rem:tot_len].copy_(v_cur_bf16)
+                                fa_res = flash_attn_varlen_func(
+                                    q_rot,
+                                    k_slab,
+                                    v_slab,
+                                    max_seqlen_q=q_len,
+                                    cu_seqlens_q=cu_q_1,
+                                    max_seqlen_k=tot_len,
+                                    cu_seqlens_k=_get_cu_seqlens_2(query.device, tot_len),
+                                    softmax_scale=self.scale,
+                                    causal=True,
+                                    return_softmax_lse=True,
+                                    fa_version=self.fa_version,
+                                )
+                                if not isinstance(fa_res, tuple) or len(fa_res) < 2:
+                                    raise TypeError("flash_attn_varlen_func did not return LSE")
+                                manifold_online_softmax_merge(
+                                    out_acc, lse_acc, fa_res[0], fa_res[1], is_first=first_slab
+                                )
+                                first_slab = False
+                                cur_merged = True
+                                break
+
+                            s1 = min(s0 + slab_cap, cached_len)
+                            slen = s1 - s0
+                            k_slab, v_slab = _get_scratch_kv(
+                                query.device, slen, Hk, D, max_slab_tokens=slab_cap
+                            )
+                            manifold_unpack_paged_to_bf16(
+                                kv_cache=kv_cache,
+                                block_table_row=attn_metadata.block_table[r],
+                                kv_len=slen,
+                                head_dim=D,
+                                preset=self.preset,
+                                k_out=k_slab,
+                                v_out=v_slab,
+                                sink_k=sink_k,
+                                sink_v=sink_v,
+                                blk_to_sink=blk_to_sink,
+                                sink_slot=r_sink_slot,
+                                start_pos=s0,
+                                anchor_dc_slab=adc_for_unpack,
+                            )
+                            if not is_anchor_cache:
+                                self._overlay_bp_tail(
+                                    kv_cache,
+                                    attn_metadata,
+                                    r,
+                                    cached_len,
+                                    k_slab,
+                                    v_slab,
+                                    layer=layer,
+                                    slab_start=s0,
+                                )
+                            fa_res = flash_attn_varlen_func(
+                                q_rot,
+                                k_slab,
+                                v_slab,
+                                max_seqlen_q=q_len,
+                                cu_seqlens_q=cu_q_1,
+                                max_seqlen_k=slen,
+                                cu_seqlens_k=_get_cu_seqlens_2(query.device, slen),
+                                softmax_scale=self.scale,
+                                causal=False,
+                                return_softmax_lse=True,
+                                fa_version=self.fa_version,
+                            )
+                            if not isinstance(fa_res, tuple) or len(fa_res) < 2:
+                                raise TypeError("flash_attn_varlen_func did not return LSE")
+                            manifold_online_softmax_merge(
+                                out_acc, lse_acc, fa_res[0], fa_res[1], is_first=first_slab
+                            )
+                            first_slab = False
+
+                        # 2. Current chunk [cached_len, kv_len) -> causal=True (unless already fused)
+                        if not cur_merged:
+                            fa_cur = flash_attn_varlen_func(
+                                q_rot,
+                                k_cur_bf16,
+                                v_cur_bf16,
+                                max_seqlen_q=q_len,
+                                cu_seqlens_q=cu_q_1,
+                                max_seqlen_k=q_len,
+                                cu_seqlens_k=cu_q_1,
+                                softmax_scale=self.scale,
+                                causal=True,
+                                return_softmax_lse=True,
+                                fa_version=self.fa_version,
+                            )
+                            if not isinstance(fa_cur, tuple) or len(fa_cur) < 2:
+                                raise TypeError("flash_attn_varlen_func did not return LSE")
+                            manifold_online_softmax_merge(
+                                out_acc, lse_acc, fa_cur[0], fa_cur[1], is_first=first_slab
+                            )
+                        out_rot_merged = out_acc
+                    except (TypeError, RuntimeError):
+                        out_rot_merged = None
+
+                    if out_rot_merged is not None:
+                        if absorbed_rv:
+                            out_r = out_rot_merged.to(query.dtype)
+                        else:
+                            R_vT_bf16 = (
+                                getattr(layer, "_mkv_R_vT_bf16", None)
+                                if layer is not None
+                                else None
+                            )
+                            if R_vT_bf16 is None:
+                                R_vT_bf16 = R.to(
+                                    device=query.device, dtype=torch.bfloat16
+                                ).T.contiguous()
+                            out_r = torch.matmul(
+                                out_rot_merged.to(torch.bfloat16), R_vT_bf16
+                            ).to(query.dtype)
+                    else:
+                        out_r = self._streaming_tiled_attention(
+                            qr=query[s:e].float(),
+                            kv_len=kv_len,
+                            q_len=q_len,
+                            k_source=None,
+                            v_source=None,
+                            kv_cache=kv_cache,
+                            block_table_row=attn_metadata.block_table[r],
+                            R=R,
+                            kv_chunk_tokens=slab_cap,
+                            layer=layer,
+                            attn_metadata=attn_metadata,
+                            req_idx=r,
+                            cur_k=key[s:e],
+                            cur_v=value[s:e],
+                            cur_rot=(k_cur_bf16, v_cur_bf16),
+                        ).to(query.dtype)
+            elif (
+                can_triton
+                and q_len < kv_len
+            ):
+                # Direct compressed-history prefill/append (zero BF16 HBM scratch unpack:
+                # used when VLLM_MANIFOLD_USE_SCRATCH_PREFILL=0, D>256 e.g. Gemma-4 D=512,
+                # Dual-Band DC, attention sinks, or wide sliding windows).
                 r_tbr = (
                     t_bpt_pre[r]
                     if (
@@ -4319,258 +4792,6 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                     pos_offset=pos_off,
                     absorbed_rv=absorbed_rv,
                 )
-            elif (
-                can_triton
-                and use_legacy_scratch
-                and not is_anchor_cache
-                and not _is_dual_band_active(carrier)
-                and has_fa_varlen
-                and self.sinks is None
-                and (sw is None or sw <= 0)
-                and q_len < kv_len
-            ):
-                # Bounded-slab online-softmax chunk-and-merge legacy FlashAttn fallback:
-                # NEVER allocates > slab_cap (<= min(max_num_batched_tokens, 4096)) tokens!
-                meta_slab = int(getattr(attn_metadata, "dequant_slab_tokens", 0) or 0)
-                slab_cap = resolve_dequant_slab_tokens(
-                    max_num_batched_tokens=(meta_slab if meta_slab > 0 else None),
-                    block_size=kv_cache.shape[1],
-                )
-                cached_len = kv_len - q_len
-                r_sink_slot: int | None = None
-                if sink_k is not None and sink_v is not None:
-                    if sink_map is not None and blk0_list is not None:
-                        r_sink_slot = sink_map.get(int(blk0_list[r]), -1)
-                    elif blk_to_sink is None:
-                        r_sink_slot = -1
-
-                if prefill_rot is not None:
-                    k_cur_bf16 = prefill_rot[0][s:e].to(torch.bfloat16)
-                    v_cur_bf16 = prefill_rot[1][s:e].to(torch.bfloat16)
-                else:
-                    R_v_bf16 = (
-                        getattr(layer, "_mkv_R_v_bf16", None)
-                        if layer is not None
-                        else None
-                    )
-                    if R_v_bf16 is None:
-                        R_v_bf16 = R.to(device=query.device, dtype=torch.bfloat16)
-                    R_k_bf16 = (
-                        getattr(layer, "_mkv_R_k_bf16", None)
-                        if layer is not None
-                        else None
-                    )
-                    if R_k_bf16 is None:
-                        R_k_bf16 = (
-                            getattr(layer, "_mkv_R_k", R) if layer is not None else R
-                        ).to(device=query.device, dtype=torch.bfloat16)
-                    k_cur_bf16 = torch.matmul(key[s:e].to(torch.bfloat16), R_k_bf16)
-                    v_cur_bf16 = (
-                        value[s:e].to(torch.bfloat16)
-                        if absorbed_rv
-                        else torch.matmul(value[s:e].to(torch.bfloat16), R_v_bf16)
-                    )
-
-                R_q_bf16 = (
-                    getattr(layer, "_mkv_R_q_bf16", None) if layer is not None else None
-                )
-                if R_q_bf16 is None:
-                    R_q_bf16 = R_q.to(device=query.device, dtype=torch.bfloat16)
-                q_rot = torch.matmul(query[s:e].to(torch.bfloat16), R_q_bf16)
-                assert self.fa_version is not None
-                cu_q_1 = torch.tensor([0, q_len], device=query.device, dtype=torch.int32)
-
-                if kv_len <= slab_cap:
-                    k_rot, v_rot = _get_scratch_kv(
-                        query.device, kv_len, Hk, D, max_slab_tokens=slab_cap
-                    )
-                    if cached_len > 0:
-                        manifold_unpack_paged_to_bf16(
-                            kv_cache=kv_cache,
-                            block_table_row=attn_metadata.block_table[r],
-                            kv_len=cached_len,
-                            head_dim=D,
-                            preset=self.preset,
-                            k_out=k_rot[:cached_len],
-                            v_out=v_rot[:cached_len],
-                            sink_k=sink_k,
-                            sink_v=sink_v,
-                            blk_to_sink=blk_to_sink,
-                            sink_slot=r_sink_slot,
-                            start_pos=0,
-                        )
-                        self._overlay_bp_tail(
-                            kv_cache, attn_metadata, r, cached_len, k_rot, v_rot, layer=layer
-                        )
-                    k_rot[cached_len:kv_len].copy_(k_cur_bf16)
-                    v_rot[cached_len:kv_len].copy_(v_cur_bf16)
-                    cu_k_1 = torch.tensor([0, kv_len], device=query.device, dtype=torch.int32)
-                    out_rot = flash_attn_varlen_func(
-                        q_rot,
-                        k_rot,
-                        v_rot,
-                        max_seqlen_q=q_len,
-                        cu_seqlens_q=cu_q_1,
-                        max_seqlen_k=kv_len,
-                        cu_seqlens_k=cu_k_1,
-                        softmax_scale=self.scale,
-                        causal=True,
-                        fa_version=self.fa_version,
-                    )
-                    if absorbed_rv:
-                        out_r = out_rot.to(query.dtype)
-                    else:
-                        R_vT_bf16 = (
-                            getattr(layer, "_mkv_R_vT_bf16", None)
-                            if layer is not None
-                            else None
-                        )
-                        if R_vT_bf16 is None:
-                            R_vT_bf16 = R.to(
-                                device=query.device, dtype=torch.bfloat16
-                            ).T.contiguous()
-                        out_r = torch.matmul(out_rot, R_vT_bf16).to(query.dtype)
-                else:
-                    # Multi-slab online-softmax chunk-and-merge over compressed history slabs!
-                    out_rot_merged: torch.Tensor | None = None
-                    try:
-                        out_acc = torch.zeros(
-                            (q_len, Hq, D), device=query.device, dtype=torch.float32
-                        )
-                        lse_acc = torch.full(
-                            (q_len, Hq), float("-inf"), device=query.device, dtype=torch.float32
-                        )
-
-                        def _merge_lse(o_j: torch.Tensor, lse_j: torch.Tensor) -> None:
-                            nonlocal out_acc, lse_acc
-                            # FlashAttn returns head-major softmax_lse [Hq, q_len] (or [1, Hq, q_len]);
-                            # normalize strictly to [q_len, Hq] FP32 (including when q_len == Hq!).
-                            lj = lse_j.float()
-                            if lj.ndim == 3:
-                                lj = lj.squeeze(0)
-                            if lj.shape == (Hq, q_len):
-                                lj = lj.transpose(0, 1)
-                            elif lj.shape != (q_len, Hq):
-                                raise RuntimeError(f"Unexpected LSE shape {tuple(lse_j.shape)}")
-                            oj = o_j.float()
-                            m_new = torch.maximum(lse_acc, lj)
-                            fin = torch.isfinite(m_new)
-                            w_old = torch.where(
-                                fin, torch.exp(lse_acc - m_new), torch.zeros_like(m_new)
-                            )
-                            w_new = torch.where(
-                                fin, torch.exp(lj - m_new), torch.zeros_like(m_new)
-                            )
-                            denom = w_old + w_new
-                            out_acc = (
-                                out_acc * w_old.unsqueeze(-1)
-                                + oj * w_new.unsqueeze(-1)
-                            ) / denom.clamp_min(1e-12).unsqueeze(-1)
-                            lse_acc = torch.where(
-                                fin, m_new + torch.log(denom.clamp_min(1e-38)), m_new
-                            )
-
-                        # 1. History slabs [s0, s1) strictly before query positions -> causal=False
-                        for s0 in range(0, cached_len, slab_cap):
-                            s1 = min(s0 + slab_cap, cached_len)
-                            slen = s1 - s0
-                            k_slab, v_slab = _get_scratch_kv(
-                                query.device, slen, Hk, D, max_slab_tokens=slab_cap
-                            )
-                            manifold_unpack_paged_to_bf16(
-                                kv_cache=kv_cache,
-                                block_table_row=attn_metadata.block_table[r],
-                                kv_len=slen,
-                                head_dim=D,
-                                preset=self.preset,
-                                k_out=k_slab,
-                                v_out=v_slab,
-                                sink_k=sink_k,
-                                sink_v=sink_v,
-                                blk_to_sink=blk_to_sink,
-                                sink_slot=r_sink_slot,
-                                start_pos=s0,
-                            )
-                            self._overlay_bp_tail(
-                                kv_cache,
-                                attn_metadata,
-                                r,
-                                cached_len,
-                                k_slab,
-                                v_slab,
-                                layer=layer,
-                                slab_start=s0,
-                            )
-                            cu_k_s = torch.tensor(
-                                [0, slen], device=query.device, dtype=torch.int32
-                            )
-                            fa_res = flash_attn_varlen_func(
-                                q_rot,
-                                k_slab,
-                                v_slab,
-                                max_seqlen_q=q_len,
-                                cu_seqlens_q=cu_q_1,
-                                max_seqlen_k=slen,
-                                cu_seqlens_k=cu_k_s,
-                                softmax_scale=self.scale,
-                                causal=False,
-                                return_softmax_lse=True,
-                                fa_version=self.fa_version,
-                            )
-                            if not isinstance(fa_res, tuple) or len(fa_res) < 2:
-                                raise TypeError("flash_attn_varlen_func did not return LSE")
-                            _merge_lse(fa_res[0], fa_res[1])
-
-                        # 2. Current chunk [cached_len, kv_len) -> causal=True
-                        cu_k_c = torch.tensor(
-                            [0, q_len], device=query.device, dtype=torch.int32
-                        )
-                        fa_cur = flash_attn_varlen_func(
-                            q_rot,
-                            k_cur_bf16,
-                            v_cur_bf16,
-                            max_seqlen_q=q_len,
-                            cu_seqlens_q=cu_q_1,
-                            max_seqlen_k=q_len,
-                            cu_seqlens_k=cu_k_c,
-                            softmax_scale=self.scale,
-                            causal=True,
-                            return_softmax_lse=True,
-                            fa_version=self.fa_version,
-                        )
-                        if not isinstance(fa_cur, tuple) or len(fa_cur) < 2:
-                            raise TypeError("flash_attn_varlen_func did not return LSE")
-                        _merge_lse(fa_cur[0], fa_cur[1])
-                        out_rot_merged = out_acc
-                    except (TypeError, RuntimeError):
-                        out_rot_merged = None
-
-                    if out_rot_merged is not None:
-                        if absorbed_rv:
-                            out_r = out_rot_merged.to(query.dtype)
-                        else:
-                            R_vT_f32 = R.to(
-                                device=query.device, dtype=torch.float32
-                            ).T.contiguous()
-                            out_r = torch.matmul(out_rot_merged, R_vT_f32).to(query.dtype)
-                    else:
-                        out_r = self._streaming_tiled_attention(
-                            qr=query[s:e].float(),
-                            kv_len=kv_len,
-                            q_len=q_len,
-                            k_source=None,
-                            v_source=None,
-                            kv_cache=kv_cache,
-                            block_table_row=attn_metadata.block_table[r],
-                            R=R,
-                            kv_chunk_tokens=slab_cap,
-                            layer=layer,
-                            attn_metadata=attn_metadata,
-                            req_idx=r,
-                            cur_k=key[s:e],
-                            cur_v=value[s:e],
-                            cur_rot=(k_cur_bf16, v_cur_bf16),
-                        ).to(query.dtype)
             else:
                 out_r = self._streaming_tiled_attention(
                     qr=query[s:e].float(),

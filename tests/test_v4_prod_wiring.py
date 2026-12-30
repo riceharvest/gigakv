@@ -2241,14 +2241,17 @@ def test_v5_nope_high_gain_guard_and_demotion_active_signal(monkeypatch):
 # 6. 1M-Context Bounded Dequant Scratch & Online-Softmax Chunk-and-Merge Fallback
 # ---------------------------------------------------------------------------
 def test_1m_context_scratch_bounded_and_profile_run_density(monkeypatch):
-    """Regression for Yeasah's Laguna-S-2.1 1M-context 2 GiB scratch report:
-    At max_model_len = 1_048_576 and max_num_batched_tokens = 2048 (Hk=8, D=128):
-      - Default direct compressed-prefill allocates 0 B of BF16 history scratch (incl. profile_run)
-      - Even with VLLM_MANIFOLD_USE_SCRATCH_PREFILL=1, _reserve_workspace() caps slab strictly to
-        max_num_batched_tokens (8 MiB < 32 MiB, NEVER 2-4 GiB!)
-      - Adversarial VLLM_MANIFOLD_DEQUANT_SLAB_TOKENS=1048576 is clamped <= min(max_num_batched_tokens, 4096)
-      - Direct _get_scratch_kv(dev, 1_048_576, ...) refuses allocation with ValueError
-      - Any parent TurboQuantMetadataBuilder _dequant_k/_dequant_v is defensively cleared
+    """Regression for Yeasah's 1M-context scratch cap AND startup OOM at gpu_memory_utilization=0.95..1.0:
+    At max_model_len = 1_048_576 and max_num_batched_tokens = 2048/65536 (Hk=8, D=128):
+      - Default bounded-slab FA2 pre-reserves ONE single shared flat slab during `profile_run()`
+        (forward(..., attn_metadata=None)) BEFORE KV-pool sizing, capped <= 16 MiB default / <= 32 MiB hard cap
+      - Multiple layers AND heterogeneous (Hk, D) shapes (e.g. Gemma-4 D=256/512) share ONE single buffer
+      - Subsequent `_reserve_workspace()` allocates 0 extra bytes (prevents startup OOM at util=1.0!)
+      - Explicit `VLLM_MANIFOLD_USE_SCRATCH_PREFILL=0` allocates 0 B during `profile_run()` and `_reserve_workspace()`
+      - Hostile `VLLM_MANIFOLD_DEQUANT_SLAB_TOKENS=1048576` & `VLLM_MANIFOLD_DEQUANT_SLAB_MIB=1024` are clamped
+        strictly to <= min(max_num_batched_tokens, 4096) and <= 32 MiB!
+      - Direct `_get_scratch_kv(dev, 1_048_576, ...)` refuses allocation with ValueError
+      - Any parent TurboQuantMetadataBuilder `_dequant_k`/`_dequant_v` is defensively cleared
     """
     dev = _device()
     vab, _ = _load_stubbed_vllm_attn_backend(monkeypatch)
@@ -2257,6 +2260,7 @@ def test_1m_context_scratch_bounded_and_profile_run_density(monkeypatch):
     monkeypatch.setattr(vab, "is_flash_attn_varlen_func_available", lambda: True)
     monkeypatch.delenv("VLLM_MANIFOLD_USE_SCRATCH_PREFILL", raising=False)
     monkeypatch.delenv("VLLM_MANIFOLD_DEQUANT_SLAB_TOKENS", raising=False)
+    monkeypatch.delenv("VLLM_MANIFOLD_DEQUANT_SLAB_MIB", raising=False)
     monkeypatch.delenv("VLLM_MANIFOLD_LOCAL_TAIL", raising=False)
     monkeypatch.delenv("VLLM_MANIFOLD_AUTO_DEMOTE", raising=False)
 
@@ -2297,26 +2301,80 @@ def test_1m_context_scratch_bounded_and_profile_run_density(monkeypatch):
         block_size=64, num_kv_heads=8, head_size=128, extra_blocks_per_req=0
     )
 
-    # 1. Default mode: 0 B scratch allocated during builder init & profile_run!
+    # Wire vllm.config.get_current_vllm_config so profile_run() sees vllm_cfg_1m
+    vllm_cfg_mod = sys.modules["vllm.config"]
+    monkeypatch.setattr(vllm_cfg_mod, "get_current_vllm_config", lambda: vllm_cfg_1m)
+
+    # 1. Default mode during profile_run() (attn_metadata=None): pre-reserves ONE shared
+    #    bounded slab (8 MiB for batched=2048, Hk=8, D=128) across ALL layers!
+    impl_l0 = vab.ManifoldAttentionImpl(
+        num_heads=32, head_size=128, scale=128**-0.5, num_kv_heads=8, kv_cache_dtype="manifold_4b4b"
+    )
+    impl_l1 = vab.ManifoldAttentionImpl(
+        num_heads=32, head_size=128, scale=128**-0.5, num_kv_heads=8, kv_cache_dtype="manifold_4b4b"
+    )
+    impl_gemma_d256 = vab.ManifoldAttentionImpl(
+        num_heads=16, head_size=256, scale=256**-0.5, num_kv_heads=4, kv_cache_dtype="manifold_4b4b"
+    )
+    impl_gemma_d512 = vab.ManifoldAttentionImpl(
+        num_heads=8, head_size=512, scale=512**-0.5, num_kv_heads=4, kv_cache_dtype="manifold_4b4b"
+    )
+    dummy_q = torch.zeros((4, 32 * 128), device=dev, dtype=torch.bfloat16)
+    dummy_kv = torch.zeros((4, 8 * 128), device=dev, dtype=torch.bfloat16)
+    dummy_cache = torch.empty((0,), device=dev, dtype=torch.uint8)
+    _ = impl_l0.forward(nn.Module(), dummy_q, dummy_kv, dummy_kv, dummy_cache, None)
+    expected_2048_bytes = 2 * 2048 * 8 * 128 * 2  # 8 MiB (vs 4 GiB naive at 1M ctx!)
+    assert vab.scratch_kv_bytes(dev) == expected_2048_bytes
+    dev_key = vab._scratch_device_key(dev)
+    slab_ptr_after_l0 = vab._SCRATCH_KV[dev_key].data_ptr()
+
+    # Layer 1, Gemma D=256 (Hk=4, D=256 => same 8 MiB), and Gemma D=512 (skipped for FA2)
+    # MUST reuse the EXACT SAME single buffer (0 extra bytes allocated!)
+    _ = impl_l1.forward(nn.Module(), dummy_q, dummy_kv, dummy_kv, dummy_cache, None)
+    _ = impl_gemma_d256.forward(
+        nn.Module(),
+        torch.zeros((4, 16 * 256), device=dev, dtype=torch.bfloat16),
+        torch.zeros((4, 4 * 256), device=dev, dtype=torch.bfloat16),
+        torch.zeros((4, 4 * 256), device=dev, dtype=torch.bfloat16),
+        dummy_cache,
+        None,
+    )
+    _ = impl_gemma_d512.forward(
+        nn.Module(),
+        torch.zeros((4, 8 * 512), device=dev, dtype=torch.bfloat16),
+        torch.zeros((4, 4 * 512), device=dev, dtype=torch.bfloat16),
+        torch.zeros((4, 4 * 512), device=dev, dtype=torch.bfloat16),
+        dummy_cache,
+        None,
+    )
+    assert len(vab._SCRATCH_KV) == 1
+    assert vab.scratch_kv_bytes(dev) == expected_2048_bytes
+    assert vab._SCRATCH_KV[dev_key].data_ptr() == slab_ptr_after_l0
+
+    # Subsequent builder init + _reserve_workspace() after KV-pool sizing MUST be a zero-alloc no-op!
     builder_default = vab.ManifoldAttentionMetadataBuilder(kv_spec, ["l0"], vllm_cfg_1m, dev)
     assert builder_default._dequant_slab_tokens == 2048
     assert builder_default._dequant_k is None and builder_default._dequant_v is None
-    assert vab.scratch_kv_bytes() == 0
+    builder_default._reserve_workspace()
+    assert vab.scratch_kv_bytes(dev) == expected_2048_bytes
+    assert vab._SCRATCH_KV[dev_key].data_ptr() == slab_ptr_after_l0
     # Preserves KV-budget fix: 4b4b still has local tail OFF under VLLM_MANIFOLD_LOCAL_TAIL=auto
     assert builder_default._use_local_tail is False
 
-    # 2. Legacy scratch mode enabled at 1M ctx: strictly capped to max_num_batched_tokens = 2048!
-    monkeypatch.setenv("VLLM_MANIFOLD_USE_SCRATCH_PREFILL", "1")
-    builder_legacy = vab.ManifoldAttentionMetadataBuilder(kv_spec, ["l0"], vllm_cfg_1m, dev)
-    builder_legacy._reserve_workspace()
-    legacy_bytes = vab.scratch_kv_bytes(dev)
-    expected_2048_bytes = 2 * 2048 * 8 * 128 * 2  # 8 MiB (vs 4 GiB naive at 1M ctx!)
-    assert legacy_bytes == expected_2048_bytes
-    assert legacy_bytes < 32 * 1024 * 1024
-
-    # 3. Even with huge max_num_batched_tokens=65536 and hostile env=1_048_576, strictly <= 4096 tokens!
+    # 2. Explicit opt-out (`VLLM_MANIFOLD_USE_SCRATCH_PREFILL=0`): 0 B allocated during profile_run & init!
     vab.clear_scratch_kv()
+    monkeypatch.setenv("VLLM_MANIFOLD_USE_SCRATCH_PREFILL", "0")
+    _ = impl_l0.forward(nn.Module(), dummy_q, dummy_kv, dummy_kv, dummy_cache, None)
+    builder_optout = vab.ManifoldAttentionMetadataBuilder(kv_spec, ["l0"], vllm_cfg_1m, dev)
+    builder_optout._reserve_workspace()
+    assert vab.scratch_kv_bytes() == 0
+
+    # 3. Even with huge max_num_batched_tokens=65536 and hostile env vars (1M tokens, 1024 MiB),
+    #    strictly capped to <= 4096 tokens AND <= 32 MiB hard byte ceiling!
+    vab.clear_scratch_kv()
+    monkeypatch.delenv("VLLM_MANIFOLD_USE_SCRATCH_PREFILL", raising=False)
     monkeypatch.setenv("VLLM_MANIFOLD_DEQUANT_SLAB_TOKENS", "1048576")
+    monkeypatch.setenv("VLLM_MANIFOLD_DEQUANT_SLAB_MIB", "1024")
     vllm_cfg_big_batch = types.SimpleNamespace(
         scheduler_config=types.SimpleNamespace(
             max_num_seqs=16,
@@ -2332,7 +2390,19 @@ def test_1m_context_scratch_bounded_and_profile_run_density(monkeypatch):
     builder_big = vab.ManifoldAttentionMetadataBuilder(kv_spec, ["l0"], vllm_cfg_big_batch, dev)
     assert builder_big._dequant_slab_tokens == 4096
     builder_big._reserve_workspace()
-    assert vab.scratch_kv_bytes(dev) == 2 * 4096 * 8 * 128 * 2  # 16 MiB < 32 MiB
+    assert vab.scratch_kv_bytes(dev) == 2 * 4096 * 8 * 128 * 2  # 16 MiB <= 32 MiB
+
+    # Also test wide head shape (Hk=16, D=256): 4096 tokens would be 64 MiB, MUST clamp <= 32 MiB (and <= 16 MiB default)!
+    vab.clear_scratch_kv()
+    monkeypatch.delenv("VLLM_MANIFOLD_DEQUANT_SLAB_MIB", raising=False)
+    kv_spec_wide = types.SimpleNamespace(
+        block_size=64, num_kv_heads=16, head_size=256, extra_blocks_per_req=0
+    )
+    builder_wide = vab.ManifoldAttentionMetadataBuilder(kv_spec_wide, ["l0"], vllm_cfg_big_batch, dev)
+    assert builder_wide._dequant_slab_tokens == 1024  # 2 * 1024 * 16 * 256 * 2 = 16 MiB!
+    builder_wide._reserve_workspace()
+    assert vab.scratch_kv_bytes(dev) == 16 * 1024 * 1024
+    assert vab.scratch_kv_bytes(dev) <= 32 * 1024 * 1024
 
     # 4. Direct oversized request to _get_scratch_kv MUST fail fast (never silently allocate 2 GiB!)
     with pytest.raises(ValueError, match="exceeds bounded slab cap"):
@@ -2461,9 +2531,9 @@ def test_chunk_and_merge_fallback_multi_slab_exact_causal_parity(monkeypatch, q_
         dequant_slab_tokens=slab_cap,
     )
 
-    # 1. Direct compressed-prefill path (default): 0 B in _SCRATCH_KV!
+    # 1. Explicit opt-out direct compressed-prefill path (`VLLM_MANIFOLD_USE_SCRATCH_PREFILL=0`): 0 B in _SCRATCH_KV!
     vab.clear_scratch_kv()
-    monkeypatch.delenv("VLLM_MANIFOLD_USE_SCRATCH_PREFILL", raising=False)
+    monkeypatch.setenv("VLLM_MANIFOLD_USE_SCRATCH_PREFILL", "0")
     out_direct = impl._prefill_attention(
         q_cur,
         k_all[cached_len:],
@@ -2499,7 +2569,8 @@ def test_chunk_and_merge_fallback_multi_slab_exact_causal_parity(monkeypatch, q_
     assert torch.allclose(out_tiled.float(), out_ref.float(), atol=3e-2, rtol=3e-2)
     assert vab.scratch_kv_bytes() <= 2 * slab_cap * Hk * D * 2
 
-    # 3. Legacy FlashAttn chunk-and-merge path (with mock FA returning head-major [Hq, q_len] LSE!)
+    # 3. Default bounded-slab FlashAttn chunk-and-merge path (with mock FA returning head-major
+    #    [Hq, q_len] LSE, fused Triton online-softmax merge, and tail-remainder+cur fusion!)
     if dev.type == "cuda":
         fa_calls: list[tuple[int, bool]] = []
 
@@ -2525,7 +2596,9 @@ def test_chunk_and_merge_fallback_multi_slab_exact_causal_parity(monkeypatch, q_
             qh = q_in.float().transpose(0, 1)
             logits = torch.bmm(qh, kh.transpose(1, 2)) * softmax_scale
             if causal:
-                qp = torch.arange(q_in.shape[0], device=q_in.device)[:, None]
+                # Bottom-right causal mask matching FlashAttention when k_len >= q_len!
+                q_off = k_in.shape[0] - q_in.shape[0]
+                qp = torch.arange(q_in.shape[0], device=q_in.device)[:, None] + q_off
                 kp = torch.arange(k_in.shape[0], device=q_in.device)[None, :]
                 logits = logits.masked_fill(~(kp <= qp).unsqueeze(0), float("-inf"))
             lse = torch.logsumexp(logits, dim=-1)  # Head-major [Hq, q_len]!
@@ -2534,11 +2607,10 @@ def test_chunk_and_merge_fallback_multi_slab_exact_causal_parity(monkeypatch, q_
             return (out_fa, lse) if return_softmax_lse else out_fa
 
         vab.clear_scratch_kv()
-        monkeypatch.setenv("VLLM_MANIFOLD_USE_SCRATCH_PREFILL", "1")
+        monkeypatch.delenv("VLLM_MANIFOLD_USE_SCRATCH_PREFILL", raising=False)
         monkeypatch.setattr(vab, "is_flash_attn_varlen_func_available", lambda: True)
         monkeypatch.setattr(vab, "flash_attn_varlen_func", _mock_fa_varlen)
         impl.fa_version = 2
-        # Use q_len=24 (or force legacy branch directly for q_len=8 via >16 check bypass if needed)
         if q_len > 16:
             out_fa_chunked = impl._prefill_attention(
                 q_cur,
@@ -2551,9 +2623,10 @@ def test_chunk_and_merge_fallback_multi_slab_exact_causal_parity(monkeypatch, q_
                 layer._tq_PiT,
                 layer=layer,
             )
-            # 667 history tokens / 128 = 6 history slabs (causal=False) + 1 current slab (causal=True)
-            assert len(fa_calls) == 7
-            assert all(not c for _, c in fa_calls[:-1]) and fa_calls[-1][1] is True
+            # 667 history tokens / 128 = 5 full history slabs (causal=False) + 1 fused
+            # (27 remainder + 24 cur = 51 <= 128) causal=True slab = 6 FA calls!
+            assert len(fa_calls) == 6
+            assert all(not c for _, c in fa_calls[:-1]) and fa_calls[-1] == (51, True)
             assert torch.allclose(out_fa_chunked.float(), out_ref.float(), atol=3e-2, rtol=3e-2)
             assert vab.scratch_kv_bytes(dev) == 2 * slab_cap * Hk * D * 2
             # Also verify graceful fallback when FA does NOT support return_softmax_lse!
@@ -2575,3 +2648,63 @@ def test_chunk_and_merge_fallback_multi_slab_exact_causal_parity(monkeypatch, q_
             )
             assert torch.allclose(out_fa_fb.float(), out_ref.float(), atol=3e-2, rtol=3e-2)
         vab.clear_scratch_kv()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Anchor-Page unpack parity")
+def test_anchor_page_16_unpack_and_fused_lse_merge_parity():
+    """Verify P=16 Anchor-Page Triton unpack (`anchor_dc_slab`) and fused Triton
+    `manifold_online_softmax_merge` (including square q_len == Hq head-major LSE!)."""
+    from manifold_kv.vllm_ops import (
+        ANCHOR_PAGE_SIZE,
+        anchor_page_slot_size,
+        manifold_anchor_page_dequant_slice,
+        manifold_anchor_page_store,
+        manifold_online_softmax_merge,
+        manifold_unpack_paged_to_bf16,
+    )
+
+    dev = torch.device("cuda")
+    torch.manual_seed(202613)
+    preset = get_manifold_preset("manifold_4b4b")
+    Hq, Hk, D = 16, 4, 128
+    L = 160  # 10 P=16 anchor pages (2.5 macro-blocks of M=4)
+    n_blks = L // ANCHOR_PAGE_SIZE
+    ss = anchor_page_slot_size(D, preset, page_size=ANCHOR_PAGE_SIZE)
+    kv = torch.zeros((n_blks, ANCHOR_PAGE_SIZE, Hk, ss), device=dev, dtype=torch.uint8)
+    adc = torch.zeros((n_blks, Hk, 2, D), device=dev, dtype=torch.float16)
+    R = build_rht_matrix(D, dev)
+    k = torch.randn((L, Hk, D), device=dev, dtype=torch.bfloat16) + 0.25
+    v = torch.randn((L, Hk, D), device=dev, dtype=torch.bfloat16) - 0.15
+    bt = torch.arange(n_blks, device=dev, dtype=torch.int32)
+    manifold_anchor_page_store(k, v, kv, bt, 0, R, preset, adc)
+    k_ref, v_ref = manifold_anchor_page_dequant_slice(
+        kv, bt, 20, 145, D, R, preset, adc, out_dtype=torch.bfloat16, rotated_space=True
+    )
+    k_tri = torch.empty_like(k_ref)
+    v_tri = torch.empty_like(v_ref)
+    manifold_unpack_paged_to_bf16(
+        kv, bt, 125, D, preset, k_tri, v_tri, start_pos=20, anchor_dc_slab=adc
+    )
+    assert torch.allclose(k_tri.float(), k_ref.float(), atol=2e-2, rtol=2e-2)
+    assert torch.allclose(v_tri.float(), v_ref.float(), atol=2e-2, rtol=2e-2)
+
+    # Fused Triton online-softmax merge parity on square q_len == Hq = 16!
+    q_len = Hq
+    o1 = torch.randn((q_len, Hq, D), device=dev, dtype=torch.bfloat16)
+    o2 = torch.randn((q_len, Hq, D), device=dev, dtype=torch.bfloat16)
+    l1 = torch.randn((Hq, q_len), device=dev, dtype=torch.float32) * 3.0
+    l2 = torch.randn((Hq, q_len), device=dev, dtype=torch.float32) * 3.0
+    l1[0, 3] = float("-inf")  # Adversarial -inf lane
+    out_acc = torch.empty((q_len, Hq, D), device=dev, dtype=torch.float32)
+    lse_acc = torch.empty((q_len, Hq), device=dev, dtype=torch.float32)
+    manifold_online_softmax_merge(out_acc, lse_acc, o1, l1, is_first=True)
+    manifold_online_softmax_merge(out_acc, lse_acc, o2, l2, is_first=False)
+
+    l1_qh, l2_qh = l1.transpose(0, 1), l2.transpose(0, 1)
+    m = torch.maximum(l1_qh, l2_qh)
+    w1 = torch.exp(l1_qh - m)
+    w2 = torch.exp(l2_qh - m)
+    ref_o = (o1.float() * w1.unsqueeze(-1) + o2.float() * w2.unsqueeze(-1)) / (w1 + w2).unsqueeze(-1)
+    ref_l = m + torch.log(w1 + w2)
+    assert torch.allclose(out_acc, ref_o, atol=1e-4, rtol=1e-4)
+    assert torch.allclose(lse_acc, ref_l, atol=1e-4, rtol=1e-4)

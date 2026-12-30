@@ -756,6 +756,42 @@ def _install_vllm_backend_and_hooks() -> List[str]:
         return notes
     notes.append("registered %d out-of-tree attention backends" % len(registered_enums))
 
+    def _should_route_to_manifold(
+        selected_backend: Any,
+        kv_dtype: Any,
+        attn_selector_config: Any,
+    ) -> bool:
+        """True when a `manifold_*` KV dtype should route to its ManifoldAttentionBackend.
+
+        Routes when `selected_backend is None` OR when a model config (e.g. Gemma-4 /
+        EmbeddingGemma2 / DiffusionGemma on non-FA4 GPUs) auto-forced `TRITON_ATTN`,
+        which never supports `manifold_*` KV dtypes. Preserves explicit user
+        `--attention-backend` overrides that are compatible (e.g. `MANIFOLD_*`) or
+        explicit non-TRITON backend choices.
+        """
+        if kv_dtype not in registered_enums:
+            return False
+        if getattr(attn_selector_config, "use_mla", False):
+            return False
+        if selected_backend is None:
+            return True
+        if selected_backend in registered_enums.values():
+            return False
+        bname = getattr(selected_backend, "name", None)
+        if not isinstance(bname, str):
+            bname = str(selected_backend)
+        bname_u = bname.upper()
+        if bname_u.startswith("MANIFOLD_"):
+            return False
+        if bname_u == "TRITON_ATTN" or bname_u.endswith(".TRITON_ATTN"):
+            _LOG.info(
+                "ManifoldKV: overriding forced TRITON_ATTN backend with %s for kv_cache_dtype=%s",
+                registered_enums[kv_dtype],
+                kv_dtype,
+            )
+            return True
+        return False
+
     # 1. CUDA platform backend routing for manifold_* dtypes (only if CUDA is
     # active or already imported, so we never drag in unnecessary platforms).
     want_cuda = "vllm.platforms.cuda" in sys.modules or torch.cuda.is_available()
@@ -775,7 +811,9 @@ def _install_vllm_backend_and_hooks() -> List[str]:
                     cls, selected_backend, attn_selector_config, *args, **kwargs
                 ):
                     kv_dtype = getattr(attn_selector_config, "kv_cache_dtype", None)
-                    if selected_backend is None and kv_dtype in registered_enums:
+                    if _should_route_to_manifold(
+                        selected_backend, kv_dtype, attn_selector_config
+                    ):
                         selected_backend = registered_enums[kv_dtype]
                     return orig_cuda_get(
                         cls, selected_backend, attn_selector_config, *args, **kwargs
@@ -808,7 +846,9 @@ def _install_vllm_backend_and_hooks() -> List[str]:
                     cls, selected_backend, attn_selector_config, *args, **kwargs
                 ):
                     kv_dtype = getattr(attn_selector_config, "kv_cache_dtype", None)
-                    if selected_backend is None and kv_dtype in registered_enums:
+                    if _should_route_to_manifold(
+                        selected_backend, kv_dtype, attn_selector_config
+                    ):
                         return registered_enums[kv_dtype].get_path()
                     return orig_xpu_get(
                         cls, selected_backend, attn_selector_config, *args, **kwargs
@@ -819,6 +859,61 @@ def _install_vllm_backend_and_hooks() -> List[str]:
                 notes.append("hooked %s" % xpu_cls.__name__)
         except Exception:  # noqa: BLE001
             pass
+
+    # 2b. Model-config hooks (Gemma-4 / EmbeddingGemma2): prevent heterogeneous head-dim
+    # model configs from forcing TRITON_ATTN or FA4 when user selected `manifold_*` KV
+    # dtype without an explicit `--attention-backend` override.
+    try:
+        mcfg_mod = importlib.import_module("vllm.model_executor.models.config")
+        for cfg_cls_name in ("Gemma4Config", "EmbeddingGemma2ModelConfig"):
+            cfg_cls = getattr(mcfg_mod, cfg_cls_name, None)
+            if (
+                cfg_cls is not None
+                and hasattr(cfg_cls, "verify_and_update_config")
+                and not getattr(cfg_cls, "_mkv_plugin_patched", False)
+            ):
+                orig_verify = cfg_cls.verify_and_update_config
+
+                def _make_mkv_verify(fn, cls_name: str):
+                    def _mkv_verify_and_update_config(vllm_config):
+                        cache_dtype = getattr(
+                            getattr(vllm_config, "cache_config", None),
+                            "cache_dtype",
+                            None,
+                        )
+                        attn_cfg = getattr(vllm_config, "attention_config", None)
+                        use_mla = bool(
+                            getattr(
+                                getattr(vllm_config, "model_config", None),
+                                "use_mla",
+                                False,
+                            )
+                        )
+                        if (
+                            attn_cfg is not None
+                            and getattr(attn_cfg, "backend", None) is None
+                            and cache_dtype in registered_enums
+                            and not use_mla
+                        ):
+                            attn_cfg.backend = registered_enums[cache_dtype]
+                            _LOG.info(
+                                "ManifoldKV: routing %s with kv_cache_dtype=%s to %s "
+                                "(skipping TRITON_ATTN/FA4 override).",
+                                cls_name,
+                                cache_dtype,
+                                registered_enums[cache_dtype],
+                            )
+                        return fn(vllm_config)
+
+                    return staticmethod(_mkv_verify_and_update_config)
+
+                cfg_cls.verify_and_update_config = _make_mkv_verify(
+                    orig_verify, cfg_cls_name
+                )
+                cfg_cls._mkv_plugin_patched = True
+                notes.append("hooked %s" % cfg_cls_name)
+    except Exception:  # noqa: BLE001
+        pass
 
     # 3. Hybrid + skip-layers block-size alignment hook on stock vLLM
     try:

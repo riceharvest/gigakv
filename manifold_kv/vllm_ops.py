@@ -35,6 +35,28 @@ MAX_BP_TAIL_BLOCKS = 8
 MAX_BP_SPEC_TAIL_BLOCKS = 16
 DEFAULT_DEQUANT_SLAB_TOKENS = 2048
 MAX_DEQUANT_SLAB_TOKENS = 4096
+DEFAULT_DEQUANT_SLAB_BYTES = 16 * 1024 * 1024  # 16 MiB K+V BF16 combined
+MAX_DEQUANT_SLAB_BYTES = 32 * 1024 * 1024      # 32 MiB absolute hard ceiling
+
+
+def resolve_dequant_slab_bytes(max_slab_bytes: int | None = None) -> int:
+    """Return the strictly bounded byte budget for the single shared BF16 prefill slab.
+
+    Defaults to 16 MiB (4096 tokens for Hk=8, D=128) and is strictly capped at <= 32 MiB
+    regardless of `max_model_len` or hostile env values.
+    """
+    cap = MAX_DEQUANT_SLAB_BYTES
+    if max_slab_bytes is not None and int(max_slab_bytes) > 0:
+        cap = min(cap, int(max_slab_bytes))
+    env_mib = os.environ.get("VLLM_MANIFOLD_DEQUANT_SLAB_MIB", "").strip()
+    if env_mib:
+        try:
+            mib = int(float(env_mib))
+            if mib > 0:
+                return max(1024 * 1024, min(mib * 1024 * 1024, cap))
+        except ValueError:
+            pass
+    return min(DEFAULT_DEQUANT_SLAB_BYTES, cap)
 
 
 def resolve_dequant_slab_tokens(
@@ -42,12 +64,30 @@ def resolve_dequant_slab_tokens(
     *,
     block_size: int = 64,
     requested: int | None = None,
+    num_kv_heads: int | None = None,
+    head_size: int | None = None,
+    max_slab_bytes: int | None = None,
 ) -> int:
-    """Return a strictly bounded dequant slab size (in tokens), ALWAYS <= 4096
-    and capped to `max_num_batched_tokens` when provided. Never scales with `max_model_len`."""
+    """Return a strictly bounded dequant slab size (in tokens), ALWAYS <= 4096,
+    capped to `max_num_batched_tokens` when provided, and capped to <= 16-32 MiB
+    total BF16 K+V bytes when `(num_kv_heads, head_size)` are provided.
+    Never scales with `max_model_len`."""
     cap = MAX_DEQUANT_SLAB_TOKENS
     if max_num_batched_tokens is not None and int(max_num_batched_tokens) > 0:
         cap = min(cap, int(max_num_batched_tokens))
+    bs = max(1, int(block_size))
+    if (
+        num_kv_heads is not None
+        and head_size is not None
+        and int(num_kv_heads) > 0
+        and int(head_size) > 0
+    ):
+        byte_cap = resolve_dequant_slab_bytes(max_slab_bytes)
+        bytes_per_tok = 2 * int(num_kv_heads) * int(head_size) * 2  # K + V BF16
+        tok_by_bytes = max(1, byte_cap // max(1, bytes_per_tok))
+        if tok_by_bytes >= bs:
+            tok_by_bytes = (tok_by_bytes // bs) * bs
+        cap = min(cap, tok_by_bytes)
     env_raw = os.environ.get("VLLM_MANIFOLD_DEQUANT_SLAB_TOKENS", "").strip()
     if env_raw.isdigit() and int(env_raw) > 0:
         target = min(int(env_raw), cap)
@@ -55,9 +95,10 @@ def resolve_dequant_slab_tokens(
         target = min(int(requested), cap)
     elif max_num_batched_tokens is not None and int(max_num_batched_tokens) > 0:
         target = cap
+    elif num_kv_heads is not None and head_size is not None:
+        target = cap
     else:
         target = min(DEFAULT_DEQUANT_SLAB_TOKENS, cap)
-    bs = max(1, int(block_size))
     if target >= bs:
         target = (target // bs) * bs
     return max(1, min(target, cap, MAX_DEQUANT_SLAB_TOKENS))
@@ -3308,6 +3349,8 @@ if HAVE_TRITON:
         sub_base,
         cb_ptr,
         out_ptr,
+        mu_ptr,
+        mu_valid,
         pos0,
         start_pos,
         end_pos,
@@ -3316,16 +3359,17 @@ if HAVE_TRITON:
         stride_oh,
         CODES_OFF: tl.constexpr,
         SC_OFF: tl.constexpr,
-        MU_OFF: tl.constexpr,
         SUB_BLK: tl.constexpr,
         HEAD_DIM: tl.constexpr,
         BITS: tl.constexpr,
         IS_S4D: tl.constexpr = False,
     ):
         offs_d = tl.arange(0, HEAD_DIM)
-        mu = tl.load((sub_base + MU_OFF).to(tl.pointer_type(tl.float16)) + offs_d).to(
-            tl.float32
-        )
+        mu = tl.load(
+            mu_ptr.to(tl.pointer_type(tl.float16)) + offs_d,
+            mask=mu_valid,
+            other=0.0,
+        ).to(tl.float32)
         TILE_T: tl.constexpr = (
             16
             if (HEAD_DIM >= 512 and SUB_BLK >= 16)
@@ -3371,14 +3415,19 @@ if HAVE_TRITON:
         block_table_ptr,
         cb_k_ptr,
         cb_v_ptr,
+        anchor_dc_ptr,
         k_out_ptr,
         v_out_ptr,
         start_pos,
         end_pos,
         first_sub,
+        num_kv_blks,
         stride_cb,
         stride_cs,
         stride_ch,
+        stride_adb,
+        stride_adh,
+        stride_ads,
         stride_ot,
         stride_oh,
         BLOCK_SIZE: tl.constexpr,
@@ -3388,6 +3437,8 @@ if HAVE_TRITON:
         V_BITS: tl.constexpr,
         IS_S4D_K: tl.constexpr = False,
         IS_S4D_V: tl.constexpr = False,
+        HAS_ANCHOR_DC: tl.constexpr = False,
+        ANCHOR_MACRO_MASK: tl.constexpr = 3,
     ):
         K_PACK: tl.constexpr = (HEAD_DIM * K_BITS) // 8
         V_PACK: tl.constexpr = (HEAD_DIM * V_BITS) // 8
@@ -3401,7 +3452,7 @@ if HAVE_TRITON:
         blk_idx = pos0 // BLOCK_SIZE
         sub_in_blk = (pos0 - blk_idx * BLOCK_SIZE) // SUB_BLK
         phys_blk = tl.load(block_table_ptr + blk_idx).to(tl.int64)
-        if phys_blk < 0:
+        if phys_blk < 0 or phys_blk >= num_kv_blks:
             return
         sub_base = (
             kv_sub_ptr
@@ -3409,10 +3460,25 @@ if HAVE_TRITON:
             + sub_in_blk * stride_cs
             + pid_h * stride_ch
         )
+        if HAS_ANCHOR_DC:
+            anc_blk_idx = blk_idx & (~ANCHOR_MACRO_MASK)
+            phys_anc = tl.load(block_table_ptr + anc_blk_idx).to(tl.int64)
+            mu_valid = (phys_anc >= 0) & (phys_anc < num_kv_blks)
+            phys_anc_safe = tl.where(mu_valid, phys_anc, 0)
+            k_mu_ptr = (
+                anchor_dc_ptr + phys_anc_safe * stride_adb + pid_h * stride_adh
+            )
+            v_mu_ptr = k_mu_ptr + stride_ads
+        else:
+            mu_valid = True
+            k_mu_ptr = sub_base + KMU_OFF
+            v_mu_ptr = sub_base + VMU_OFF
         _unpack_side_to_bf16(
             sub_base,
             cb_k_ptr,
             k_out_ptr,
+            k_mu_ptr,
+            mu_valid,
             pos0,
             start_pos,
             end_pos,
@@ -3421,7 +3487,6 @@ if HAVE_TRITON:
             stride_oh,
             0,
             KSC_OFF,
-            KMU_OFF,
             SUB_BLK,
             HEAD_DIM,
             K_BITS,
@@ -3431,6 +3496,8 @@ if HAVE_TRITON:
             sub_base,
             cb_v_ptr,
             v_out_ptr,
+            v_mu_ptr,
+            mu_valid,
             pos0,
             start_pos,
             end_pos,
@@ -3439,12 +3506,71 @@ if HAVE_TRITON:
             stride_oh,
             V_OFF,
             VSC_OFF,
-            VMU_OFF,
             SUB_BLK,
             HEAD_DIM,
             V_BITS,
             IS_S4D=IS_S4D_V,
         )
+
+    @triton.jit
+    def _online_softmax_merge_kernel(
+        out_acc_ptr,
+        lse_acc_ptr,
+        o_j_ptr,
+        lse_j_ptr,
+        stride_oa_q,
+        stride_oa_h,
+        stride_la_q,
+        stride_la_h,
+        stride_oj_q,
+        stride_oj_h,
+        stride_lj_q,
+        stride_lj_h,
+        q_len,
+        HEAD_DIM: tl.constexpr,
+        Q_BLK: tl.constexpr,
+        IS_FIRST: tl.constexpr,
+    ):
+        """Fused in-place online-softmax LSE merge across bounded FlashAttention slabs."""
+        pid_q = tl.program_id(0)
+        pid_h = tl.program_id(1)
+        offs_q = pid_q * Q_BLK + tl.arange(0, Q_BLK)
+        q_mask = offs_q < q_len
+        offs_d = tl.arange(0, HEAD_DIM)
+        oj_ptrs = (
+            o_j_ptr
+            + offs_q[:, None] * stride_oj_q
+            + pid_h * stride_oj_h
+            + offs_d[None, :]
+        )
+        oa_ptrs = (
+            out_acc_ptr
+            + offs_q[:, None] * stride_oa_q
+            + pid_h * stride_oa_h
+            + offs_d[None, :]
+        )
+        lj_ptrs = lse_j_ptr + offs_q * stride_lj_q + pid_h * stride_lj_h
+        la_ptrs = lse_acc_ptr + offs_q * stride_la_q + pid_h * stride_la_h
+
+        oj = tl.load(oj_ptrs, mask=q_mask[:, None], other=0.0).to(tl.float32)
+        lj = tl.load(lj_ptrs, mask=q_mask, other=-float("inf")).to(tl.float32)
+        if IS_FIRST:
+            tl.store(oa_ptrs, oj, mask=q_mask[:, None])
+            tl.store(la_ptrs, lj, mask=q_mask)
+            return
+
+        oa = tl.load(oa_ptrs, mask=q_mask[:, None], other=0.0).to(tl.float32)
+        la = tl.load(la_ptrs, mask=q_mask, other=-float("inf")).to(tl.float32)
+        m_new = tl.maximum(la, lj)
+        fin = m_new > -1e30
+        w_old = tl.where(fin, tl.exp(la - m_new), 0.0)
+        w_new = tl.where(fin, tl.exp(lj - m_new), 0.0)
+        denom = w_old + w_new
+        inv_d = 1.0 / tl.maximum(denom, 1e-12)
+        o_merged = (oa * w_old[:, None] + oj * w_new[:, None]) * inv_d[:, None]
+        l_merged = tl.where(fin, m_new + tl.log(tl.maximum(denom, 1e-38)), m_new)
+        tl.store(oa_ptrs, o_merged, mask=q_mask[:, None])
+        tl.store(la_ptrs, l_merged, mask=q_mask)
 
     @triton.jit
     def _manifold_tail_write_verify_kernel(
@@ -6996,13 +7122,16 @@ def manifold_unpack_paged_to_bf16(
     blk_to_sink: torch.Tensor | None = None,
     sink_slot: int | None = None,
     start_pos: int = 0,
+    anchor_dc_slab: torch.Tensor | None = None,
+    anchor_macro_period: int = ANCHOR_MACRO_PERIOD,
 ) -> None:
     if kv_len <= 0:
         return
     start_pos = max(0, int(start_pos))
     end_pos = start_pos + int(kv_len)
-    _, block_size, Hk, _ = kv_cache.shape
-    sub_blk = dc_subblock_size(block_size)
+    num_kv_blks, block_size, Hk, _ = kv_cache.shape
+    has_anchor_dc = anchor_dc_slab is not None
+    sub_blk = block_size if has_anchor_dc else dc_subblock_size(block_size)
     kv_sub4d = as_planar_subblocks(kv_cache, sub_blk)
     bt = (
         block_table_row
@@ -7015,6 +7144,11 @@ def manifold_unpack_paged_to_bf16(
     cb_v_unpack = _get_unpack_cb_f32_side(
         preset.v_bits, preset.is_s4d_v, kv_cache.device
     )
+    adc_p = (
+        anchor_dc_slab.contiguous()
+        if (has_anchor_dc and anchor_dc_slab is not None)
+        else k_out
+    )
     first_sub = start_pos // sub_blk
     last_sub = (end_pos + sub_blk - 1) // sub_blk
     _manifold_unpack_paged_planar_kernel[(last_sub - first_sub, Hk)](
@@ -7022,14 +7156,19 @@ def manifold_unpack_paged_to_bf16(
         bt,
         cb_k_unpack,
         cb_v_unpack,
+        adc_p,
         k_out,
         v_out,
         start_pos,
         end_pos,
         first_sub,
+        num_kv_blks,
         kv_sub4d.stride(0),
         kv_sub4d.stride(1),
         kv_sub4d.stride(2),
+        adc_p.stride(0) if has_anchor_dc else 0,
+        adc_p.stride(1) if has_anchor_dc else 0,
+        adc_p.stride(2) if has_anchor_dc else 0,
         k_out.stride(0),
         k_out.stride(1),
         BLOCK_SIZE=block_size,
@@ -7039,6 +7178,8 @@ def manifold_unpack_paged_to_bf16(
         V_BITS=preset.v_bits,
         IS_S4D_K=preset.is_s4d_k,
         IS_S4D_V=preset.is_s4d_v,
+        HAS_ANCHOR_DC=has_anchor_dc,
+        ANCHOR_MACRO_MASK=max(0, int(anchor_macro_period) - 1),
         num_warps=4,
     )
     if start_pos < NUM_EXACT_SINKS and sink_k is not None and sink_v is not None and kv_len > 0:
@@ -7059,6 +7200,81 @@ def manifold_unpack_paged_to_bf16(
             if ns > 0:
                 k_out[:ns].copy_(sink_k[s_slot, start_pos:s_hi].to(k_out.dtype))
                 v_out[:ns].copy_(sink_v[s_slot, start_pos:s_hi].to(v_out.dtype))
+
+
+def manifold_online_softmax_merge(
+    out_acc: torch.Tensor,
+    lse_acc: torch.Tensor,
+    o_j: torch.Tensor,
+    lse_j: torch.Tensor,
+    *,
+    is_first: bool = False,
+) -> None:
+    """In-place online-softmax LSE merge of `(o_j, lse_j)` into `(out_acc, lse_acc)`.
+
+    FlashAttention returns head-major `lse_j` shaped `[Hq, q_len]` (or `[1, Hq, q_len]`);
+    we check `(Hq, q_len)` FIRST so square `q_len == Hq` never transposes incorrectly.
+    """
+    q_len, Hq, D = o_j.shape
+    lj = lse_j.squeeze(0) if lse_j.ndim == 3 else lse_j
+    if lj.shape == (Hq, q_len):
+        s_lj_q, s_lj_h = lj.stride(1), lj.stride(0)
+        lj_qh_transpose = True
+    elif lj.shape == (q_len, Hq):
+        s_lj_q, s_lj_h = lj.stride(0), lj.stride(1)
+        lj_qh_transpose = False
+    else:
+        raise RuntimeError(
+            f"Unexpected LSE shape {tuple(lse_j.shape)} for q_len={q_len}, Hq={Hq}"
+        )
+
+    on_gpu = o_j.is_cuda or getattr(o_j, "is_xpu", False)
+    if (
+        HAVE_TRITON
+        and on_gpu
+        and (D & (D - 1)) == 0
+        and out_acc.stride(-1) == 1
+        and o_j.stride(-1) == 1
+    ):
+        q_blk = 16 if D <= 128 else 8
+        grid = (triton.cdiv(q_len, q_blk), Hq)
+        _online_softmax_merge_kernel[grid](
+            out_acc,
+            lse_acc,
+            o_j,
+            lj,
+            out_acc.stride(0),
+            out_acc.stride(1),
+            lse_acc.stride(0),
+            lse_acc.stride(1),
+            o_j.stride(0),
+            o_j.stride(1),
+            s_lj_q,
+            s_lj_h,
+            q_len,
+            HEAD_DIM=D,
+            Q_BLK=q_blk,
+            IS_FIRST=is_first,
+            num_warps=4,
+        )
+        return
+
+    lj_f = lj.float().transpose(0, 1) if lj_qh_transpose else lj.float()
+    oj_f = o_j.float()
+    if is_first:
+        out_acc.copy_(oj_f)
+        lse_acc.copy_(lj_f)
+        return
+    m_new = torch.maximum(lse_acc, lj_f)
+    fin = torch.isfinite(m_new)
+    w_old = torch.where(fin, torch.exp(lse_acc - m_new), torch.zeros_like(m_new))
+    w_new = torch.where(fin, torch.exp(lj_f - m_new), torch.zeros_like(m_new))
+    denom = w_old + w_new
+    out_acc.copy_(
+        (out_acc * w_old.unsqueeze(-1) + oj_f * w_new.unsqueeze(-1))
+        / denom.clamp_min(1e-12).unsqueeze(-1)
+    )
+    lse_acc.copy_(torch.where(fin, m_new + torch.log(denom.clamp_min(1e-38)), m_new))
 
 
 def _launch_tail_op(
