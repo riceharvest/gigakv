@@ -668,12 +668,17 @@ def _bp_tail_copy(
     v_buf: torch.Tensor,
     toks_per_blk: int,
     write: bool,
+    tail_kv_buf: torch.Tensor | None = None,
 ) -> bool:
     if n <= 0 or toks_per_blk <= 0:
         return False
-    num_blocks = kv_cache.shape[0]
     Hk, D = k_buf.shape[1], k_buf.shape[2]
-    kv_flat = _kv_as_bf16_blocks(kv_cache)
+    if tail_kv_buf is not None:
+        kv_flat = tail_kv_buf
+        num_blocks = tail_kv_buf.shape[0]
+    else:
+        num_blocks = kv_cache.shape[0]
+        kv_flat = _kv_as_bf16_blocks(kv_cache)
     blks = tail_blk_row.tolist()
     tok_elems = 2 * Hk * D
     cur = 0
@@ -706,6 +711,7 @@ def bp_tail_write_slice(
     k_slice: torch.Tensor,
     v_slice: torch.Tensor,
     toks_per_blk: int,
+    tail_kv_buf: torch.Tensor | None = None,
 ) -> None:
     _bp_tail_copy(
         kv_cache,
@@ -716,6 +722,7 @@ def bp_tail_write_slice(
         v_slice,
         toks_per_blk,
         True,
+        tail_kv_buf=tail_kv_buf,
     )
 
 
@@ -727,6 +734,7 @@ def bp_tail_read_slice(
     k_dst: torch.Tensor,
     v_dst: torch.Tensor,
     toks_per_blk: int,
+    tail_kv_buf: torch.Tensor | None = None,
 ) -> bool:
     return _bp_tail_copy(
         kv_cache,
@@ -737,6 +745,7 @@ def bp_tail_read_slice(
         v_dst,
         toks_per_blk,
         False,
+        tail_kv_buf=tail_kv_buf,
     )
 
 
@@ -1567,6 +1576,8 @@ if HAVE_TRITON:
         V_OFF: tl.constexpr = SUB_BLK * PACK_D
         KSC_OFF: tl.constexpr = 2 * V_OFF
         VSC_OFF: tl.constexpr = KSC_OFF + SUB_BLK * 2
+        KMU_OFF: tl.constexpr = VSC_OFF + SUB_BLK * 2
+        VMU_OFF: tl.constexpr = KMU_OFF + HEAD_DIM * 2
         pid_n, pid_h = tl.program_id(0), tl.program_id(1)
         slot = tl.load(slot_mapping_ptr + pid_n).to(tl.int64)
         if slot < 0:
@@ -1581,6 +1592,11 @@ if HAVE_TRITON:
             + sub_in_blk * stride_cs
             + pid_h * stride_ch
         )
+        if (not HAS_GATES) and (off_t == 0):
+            offs_d = tl.arange(0, HEAD_DIM)
+            z = tl.zeros((HEAD_DIM,), dtype=tl.float16)
+            tl.store((sub_base + KMU_OFF).to(tl.pointer_type(tl.float16)) + offs_d, z)
+            tl.store((sub_base + VMU_OFF).to(tl.pointer_type(tl.float16)) + offs_d, z)
         gk = (
             tl.load(k_gate_ptr + pid_n * stride_gn + pid_h * stride_gh)
             if HAS_GATES
@@ -2642,7 +2658,11 @@ if HAVE_TRITON:
                     dz = tl.dot(q2, tl.trans(kv2), dz)
                     dz = tl.dot(q3, tl.trans(kv3), dz)
                 p, alpha, m_i, l_i = _online_softmax_step(
-                    scale * (dz * k_sc[None, :] + q_dot_kmu[:, None] * g_k[None, :]),
+                    scale
+                    * (
+                        dz * k_sc[None, :]
+                        + tl.where(g_k[None, :] > 0.0, q_dot_kmu[:, None], 0.0)
+                    ),
                     valid,
                     pos,
                     past_len,
@@ -2698,10 +2718,10 @@ if HAVE_TRITON:
                     acc3 = tl.dot(pv, vv3, acc3 * a2)
                 pgs = tl.sum(p * g_v[None, :], axis=1)[:, None]
                 vmu_p = (sub_base + VMU_OFF).to(tl.pointer_type(tl.float16))
-                acc0 += pgs * _ld32(vmu_p, op, 4, 0)
-                acc1 += pgs * _ld32(vmu_p, op, 4, 1)
-                acc2 += pgs * _ld32(vmu_p, op, 4, 2)
-                acc3 += pgs * _ld32(vmu_p, op, 4, 3)
+                acc0 += tl.where(pgs > 0.0, pgs * _ld32(vmu_p, op, 4, 0), 0.0)
+                acc1 += tl.where(pgs > 0.0, pgs * _ld32(vmu_p, op, 4, 1), 0.0)
+                acc2 += tl.where(pgs > 0.0, pgs * _ld32(vmu_p, op, 4, 2), 0.0)
+                acc3 += tl.where(pgs > 0.0, pgs * _ld32(vmu_p, op, 4, 3), 0.0)
 
             inv_l = (1.0 / tl.maximum(l_i, 1e-12))[:, None]
             tl.store(mo_base + op[None, :] * 4 + 0, acc0 * inv_l, mask=mv2)
@@ -2829,7 +2849,11 @@ if HAVE_TRITON:
                 )
                 dz = tl.dot(q1, tl.trans(kv1), tl.dot(q0, tl.trans(kv0)))
                 p, alpha, m_i, l_i = _online_softmax_step(
-                    scale * (dz * k_sc[None, :] + q_dot_kmu[:, None] * g_k[None, :]),
+                    scale
+                    * (
+                        dz * k_sc[None, :]
+                        + tl.where(g_k[None, :] > 0.0, q_dot_kmu[:, None], 0.0)
+                    ),
                     valid,
                     pos,
                     past_len,
@@ -2854,8 +2878,12 @@ if HAVE_TRITON:
                 pv, a2 = (p * v_sc[None, :]).to(tl.float16), alpha[:, None]
                 pgs = tl.sum(p * g_v[None, :], axis=1)[:, None]
                 vmu_p = (sub_base + VMU_OFF).to(tl.pointer_type(tl.float16))
-                acc0 = tl.dot(pv, vv0, acc0 * a2) + pgs * _ld32(vmu_p, op, 2, 0)
-                acc1 = tl.dot(pv, vv1, acc1 * a2) + pgs * _ld32(vmu_p, op, 2, 1)
+                acc0 = tl.dot(pv, vv0, acc0 * a2) + tl.where(
+                    pgs > 0.0, pgs * _ld32(vmu_p, op, 2, 0), 0.0
+                )
+                acc1 = tl.dot(pv, vv1, acc1 * a2) + tl.where(
+                    pgs > 0.0, pgs * _ld32(vmu_p, op, 2, 1), 0.0
+                )
 
             inv_l = (1.0 / tl.maximum(l_i, 1e-12))[:, None]
             tl.store(mo_base + op[None, :] * 2 + 0, acc0 * inv_l, mask=mv2)
@@ -3155,7 +3183,11 @@ if HAVE_TRITON:
                 )
             dz = tl.dot(q_fp8, tl.trans(k_fp8), out_dtype=tl.float32) * q_sc[:, None]
             p, alpha, m_i, l_i = _online_softmax_exp2_step(
-                scale * (dz * k_sc[None, :] + q_dot_kmu[:, None] * g_k[None, :]),
+                scale
+                * (
+                    dz * k_sc[None, :]
+                    + tl.where(g_k[None, :] > 0.0, q_dot_kmu[:, None], 0.0)
+                ),
                 valid,
                 pos,
                 past_len,
@@ -3212,7 +3244,7 @@ if HAVE_TRITON:
             v_mu = tl.load(
                 (sub_base + VMU_OFF).to(tl.pointer_type(tl.float16)) + offs_d
             ).to(tl.float32)
-            acc += pgs * v_mu[None, :]
+            acc += tl.where(pgs > 0.0, pgs * v_mu[None, :], 0.0)
 
         inv_l = (1.0 / tl.maximum(l_i, 1e-12))[:, None]
         mo_base = (
@@ -3868,6 +3900,7 @@ def _launch_tail_op(
     blk_to_sink: torch.Tensor | None = None,
     sink_k: torch.Tensor | None = None,
     sink_v: torch.Tensor | None = None,
+    tail_kv_buf: torch.Tensor | None = None,
 ) -> None:
     _, block_size, Hk, ss = kv_cache.shape
     kv_sub4d = as_planar_subblocks(kv_cache, TAIL_SUB_BLK)
@@ -3890,7 +3923,9 @@ def _launch_tail_op(
     b2s_p = blk_to_sink if blk_to_sink is not None and has_sinks else sl
     sk_p = sink_k if sink_k is not None and has_sinks else kr
     sv_p = sink_v if sink_v is not None and has_sinks else vr
-    kv_bf16 = _kv_as_bf16_blocks(kv_cache)
+    kv_bf16 = (
+        tail_kv_buf if tail_kv_buf is not None else _kv_as_bf16_blocks(kv_cache)
+    )
     _manifold_tail_update_and_flush_kernel[(bt.shape[0], Hk)](
         kr,
         vr,
@@ -3944,12 +3979,16 @@ def manifold_tail_update_and_flush(
     blk_to_sink: torch.Tensor | None = None,
     sink_k: torch.Tensor | None = None,
     sink_v: torch.Tensor | None = None,
+    tail_kv_buf: torch.Tensor | None = None,
 ) -> None:
     B, _, D = key.shape
     block_size, ss = kv_cache.shape[1], kv_cache.shape[3]
     if tail_blk_table is None or B == 0 or dc_subblock_size(block_size) != TAIL_SUB_BLK:
         return
-    k_tail, toks_per_blk = compute_bp_tail_layout(block_size, ss, D)
+    if tail_kv_buf is not None:
+        k_tail, toks_per_blk = 1, TAIL_SUB_BLK
+    else:
+        k_tail, toks_per_blk = compute_bp_tail_layout(block_size, ss, D)
     on_gpu = key.is_cuda or getattr(key, "is_xpu", False)
     if (
         k_tail <= 0
@@ -4001,6 +4040,7 @@ def manifold_tail_update_and_flush(
         blk_to_sink=blk_to_sink,
         sink_k=sink_k,
         sink_v=sink_v,
+        tail_kv_buf=tail_kv_buf,
     )
 
 
@@ -4011,6 +4051,7 @@ def manifold_tail_flush_subblock(
     preset: ManifoldPreset,
     head_dim: int,
     tail_blk_row: torch.Tensor | None = None,
+    tail_kv_buf: torch.Tensor | None = None,
 ) -> None:
     block_size, ss = kv_cache.shape[1], kv_cache.shape[3]
     if (
@@ -4024,7 +4065,10 @@ def manifold_tail_flush_subblock(
         or preset.k_bits != preset.v_bits
     ):
         return
-    k_tail, toks_per_blk = compute_bp_tail_layout(block_size, ss, head_dim)
+    if tail_kv_buf is not None:
+        k_tail, toks_per_blk = 1, TAIL_SUB_BLK
+    else:
+        k_tail, toks_per_blk = compute_bp_tail_layout(block_size, ss, head_dim)
     if k_tail <= 0 or toks_per_blk <= 0:
         return
     _launch_tail_op(
@@ -4035,6 +4079,7 @@ def manifold_tail_flush_subblock(
         head_dim,
         preset,
         toks_per_blk,
+        tail_kv_buf=tail_kv_buf,
     )
 
 
@@ -4055,6 +4100,7 @@ def _launch_splitk(
     exact_sink_v: torch.Tensor | None = None,
     blk_to_sink: torch.Tensor | None = None,
     tail_blk_table: torch.Tensor | None = None,
+    tail_kv_buf: torch.Tensor | None = None,
 ) -> torch.Tensor:
     B, q_len, Hq, D = q_rot.shape
     _, block_size, Hk, ss = kv_cache.shape
@@ -4135,14 +4181,18 @@ def _launch_splitk(
     sv_p = exact_sink_v if has_sinks and exact_sink_v is not None else q_rot
     b2s_p = blk_to_sink if has_sinks and blk_to_sink is not None else sl
 
-    k_tail, toks_per_blk = (
-        compute_bp_tail_layout(block_size, ss, D)
-        if (tail_blk_table is not None and sub_blk == 64)
-        else (0, 1)
-    )
+    if tail_blk_table is not None and sub_blk == 64:
+        if tail_kv_buf is not None:
+            k_tail, toks_per_blk = 1, TAIL_SUB_BLK
+        else:
+            k_tail, toks_per_blk = compute_bp_tail_layout(block_size, ss, D)
+    else:
+        k_tail, toks_per_blk = (0, 1)
     has_tail = k_tail > 0 and toks_per_blk > 0 and tail_blk_table is not None
     if has_tail and tail_blk_table is not None:
-        kv_bf16 = _kv_as_bf16_blocks(kv_cache)
+        kv_bf16 = (
+            tail_kv_buf if tail_kv_buf is not None else _kv_as_bf16_blocks(kv_cache)
+        )
         tbt = (
             tail_blk_table
             if tail_blk_table.dtype == torch.int32 and tail_blk_table.is_contiguous()
@@ -4267,6 +4317,7 @@ def manifold_paged_verify_attention(
     exact_sink_v: torch.Tensor | None = None,
     blk_to_sink: torch.Tensor | None = None,
     tail_blk_table: torch.Tensor | None = None,
+    tail_kv_buf: torch.Tensor | None = None,
 ) -> torch.Tensor:
     sw = (
         int(sliding_window)
@@ -4298,6 +4349,7 @@ def manifold_paged_verify_attention(
         exact_sink_v=exact_sink_v,
         blk_to_sink=blk_to_sink,
         tail_blk_table=tail_blk_table,
+        tail_kv_buf=tail_kv_buf,
     ).squeeze(0)
 
 
@@ -4319,6 +4371,7 @@ def manifold_paged_decode_attention(
     exact_sink_v: torch.Tensor | None = None,
     blk_to_sink: torch.Tensor | None = None,
     tail_blk_table: torch.Tensor | None = None,
+    tail_kv_buf: torch.Tensor | None = None,
 ) -> torch.Tensor:
     B, Hq, D = query.shape
     _, block_size, Hk, ss = kv_cache.shape
@@ -4357,6 +4410,7 @@ def manifold_paged_decode_attention(
             exact_sink_v=exact_sink_v,
             blk_to_sink=blk_to_sink,
             tail_blk_table=tail_blk_table,
+            tail_kv_buf=tail_kv_buf,
         ).squeeze(1)
     else:
         R_v = _cast_r(R_mat, query.device, torch.float32)

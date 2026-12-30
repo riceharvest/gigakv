@@ -14,6 +14,8 @@ Implements:
 from __future__ import annotations
 
 import contextlib
+import os
+from collections import OrderedDict
 from dataclasses import dataclass, replace
 from typing import Any, ClassVar
 
@@ -88,11 +90,12 @@ _DEFAULT_TAIL_SLOTS = 32
 
 @dataclass
 class ManifoldMetadata(TurboQuantMetadata):
-    """Per-step attention metadata for ManifoldKV-v2 with BlockPool tail blocks."""
+    """Per-step attention metadata for ManifoldKV-v2 with BlockPool or local tail blocks."""
 
     tail_slots: int = _DEFAULT_TAIL_SLOTS
     tail_blk_table: torch.Tensor | None = None
     has_spec_decode: bool = False
+    use_local_tail: bool = False
 
 
 _SCRATCH_KV: dict[tuple[str, int, int], tuple[torch.Tensor, torch.Tensor]] = {}
@@ -207,7 +210,6 @@ class ManifoldAttentionMetadataBuilder(TurboQuantMetadataBuilder):
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         max_num_seqs = max(1, int(self.vllm_config.scheduler_config.max_num_seqs))
-        self._tail_slots = max_num_seqs + 4
         self._has_spec_decode = (
             getattr(self.vllm_config, "speculative_config", None) is not None
         )
@@ -215,10 +217,26 @@ class ManifoldAttentionMetadataBuilder(TurboQuantMetadataBuilder):
             self.kv_cache_spec.block_size >= _TAIL_SUB_BLK
             and getattr(self.kv_cache_spec, "extra_blocks_per_req", 0) > 0
         )
+        local_tail_env = os.environ.get("VLLM_MANIFOLD_LOCAL_TAIL", "1").strip().lower()
+        self._use_local_tail = (
+            (not self._use_bp_tail)
+            and self.kv_cache_spec.block_size >= _TAIL_SUB_BLK
+            and local_tail_env not in ("0", "false", "no")
+            and not self._has_spec_decode
+        )
+        slots_override = os.environ.get("VLLM_MANIFOLD_LOCAL_TAIL_SLOTS", "").strip()
+        if slots_override.isdigit() and int(slots_override) > 0:
+            self._local_tail_cap = int(slots_override)
+        else:
+            self._local_tail_cap = max(16, min(256, max_num_seqs + 8))
+        self._tail_slots = max(max_num_seqs + 4, self._local_tail_cap)
+        self._local_tail_lru: OrderedDict[int, int] = OrderedDict()
+        self._local_tail_free: list[int] = list(range(self._local_tail_cap, 0, -1))
         buf_cap = max(self._tail_slots + 64, 256)
         self._bp_tail_blk_table = torch.zeros(
             (buf_cap, _MAX_BP_TAIL_BLOCKS), device=self.device, dtype=torch.int32
         )
+        self._local_tail_cpu = torch.zeros((buf_cap, 2), dtype=torch.int32)
 
     @classmethod
     def get_cudagraph_support(
@@ -230,11 +248,27 @@ class ManifoldAttentionMetadataBuilder(TurboQuantMetadataBuilder):
 
     def _ensure_tail_buf(self, num_reqs: int) -> None:
         if num_reqs > self._bp_tail_blk_table.shape[0]:
+            cap = num_reqs + 64
             self._bp_tail_blk_table = torch.zeros(
-                (num_reqs + 64, _MAX_BP_TAIL_BLOCKS),
+                (cap, _MAX_BP_TAIL_BLOCKS),
                 device=self.device,
                 dtype=torch.int32,
             )
+            self._local_tail_cpu = torch.zeros((cap, 2), dtype=torch.int32)
+
+    def _alloc_local_tail_slot(self, phys_blk: int) -> int:
+        if phys_blk <= 0:
+            return 0
+        slot = self._local_tail_lru.get(phys_blk)
+        if slot is not None:
+            self._local_tail_lru.move_to_end(phys_blk)
+            return slot
+        if self._local_tail_free:
+            slot = self._local_tail_free.pop()
+        else:
+            _, slot = self._local_tail_lru.popitem(last=False)
+        self._local_tail_lru[phys_blk] = slot
+        return slot
 
     def _make_metadata(
         self,
@@ -259,6 +293,7 @@ class ManifoldAttentionMetadataBuilder(TurboQuantMetadataBuilder):
             tail_slots=self._tail_slots,
             tail_blk_table=tail_blk_table,
             has_spec_decode=self._has_spec_decode,
+            use_local_tail=self._use_local_tail,
         )
 
     def build_for_cudagraph_capture(
@@ -273,7 +308,11 @@ class ManifoldAttentionMetadataBuilder(TurboQuantMetadataBuilder):
         self._ensure_tail_buf(num_reqs)
         self._bp_tail_blk_table[:num_reqs].zero_()
         cam.seq_lens.fill_(1)
-        bp_view = self._bp_tail_blk_table[:num_reqs] if self._use_bp_tail else None
+        bp_view = (
+            self._bp_tail_blk_table[:num_reqs]
+            if (self._use_bp_tail or self._use_local_tail)
+            else None
+        )
         return self._make_metadata(cam, num_decodes, num_decode_tokens, bp_view)
 
     def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
@@ -293,6 +332,70 @@ class ManifoldAttentionMetadataBuilder(TurboQuantMetadataBuilder):
                 r_n = min(num_reqs, src.shape[0])
                 c_n = min(_MAX_BP_TAIL_BLOCKS, src.shape[1])
                 bp_view[:r_n, :c_n].copy_(src[:r_n, :c_n], non_blocking=True)
+        elif self._use_local_tail:
+            self._ensure_tail_buf(num_reqs)
+            bp_view = self._bp_tail_blk_table[:num_reqs]
+            if num_reqs > 0 and cam.block_table_tensor.shape[1] > 0:
+                bs = self.kv_cache_spec.block_size
+                max_b = cam.block_table_tensor.shape[1]
+                sl_g = cam.seq_lens[:num_reqs]
+                cur_idx = ((sl_g - 1).clamp_min(0) // bs).to(torch.int64).clamp(
+                    0, max_b - 1
+                )
+                cur_blks = (
+                    cam.block_table_tensor[:num_reqs]
+                    .gather(1, cur_idx.unsqueeze(1))
+                    .squeeze(1)
+                    .tolist()
+                )
+                prev_blks: list[int] | None = None
+                if cam.max_query_len > 1:
+                    qsl_c = cam.query_start_loc_cpu
+                    sl_c = cam.seq_lens_cpu_upper_bound
+                    if qsl_c is not None and sl_c is not None:
+                        q_lens = (qsl_c[1 : num_reqs + 1] - qsl_c[:num_reqs]).tolist()
+                        sl_list = sl_c[:num_reqs].tolist()
+                        need_prev = any(
+                            (sl_list[r] - q_lens[r]) > 0
+                            and ((sl_list[r] - q_lens[r]) & 63) != 0
+                            for r in range(num_reqs)
+                        )
+                        if need_prev:
+                            cached_idx = torch.tensor(
+                                [
+                                    min(max_b - 1, max(0, (sl_list[r] - q_lens[r] - 1) // bs))
+                                    for r in range(num_reqs)
+                                ],
+                                device=cam.block_table_tensor.device,
+                                dtype=torch.int64,
+                            )
+                            prev_blks = (
+                                cam.block_table_tensor[:num_reqs]
+                                .gather(1, cached_idx.unsqueeze(1))
+                                .squeeze(1)
+                                .tolist()
+                            )
+                # Touch all active keys first so nothing in this batch is evicted
+                for b in cur_blks:
+                    if b > 0 and b in self._local_tail_lru:
+                        self._local_tail_lru.move_to_end(b)
+                if prev_blks is not None:
+                    for b in prev_blks:
+                        if b > 0 and b in self._local_tail_lru:
+                            self._local_tail_lru.move_to_end(b)
+                cpu_view = self._local_tail_cpu[:num_reqs]
+                cpu_np = cpu_view.numpy()
+                for r in range(num_reqs):
+                    cpu_np[r, 0] = self._alloc_local_tail_slot(int(cur_blks[r]))
+                    cpu_np[r, 1] = (
+                        self._alloc_local_tail_slot(int(prev_blks[r]))
+                        if prev_blks is not None
+                        else 0
+                    )
+                bp_view.zero_()
+                bp_view[:, :2].copy_(cpu_view, non_blocking=True)
+            else:
+                bp_view.zero_()
         return self._make_metadata(cam, num_decodes, num_decode_tokens, bp_view)
 
     def _reserve_workspace(self) -> None:
@@ -367,11 +470,19 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
         device: torch.device | str,
         tail_slots: int = _DEFAULT_TAIL_SLOTS,
         num_blocks: int = 0,
+        use_local_tail: bool = False,
     ) -> None:
         dev = torch.device(device)
         if hasattr(layer, "_tq_cached"):
             if num_blocks > 0 and self.sinks is None:
                 self._ensure_sink_map(layer, num_blocks, dev)
+            if use_local_tail and getattr(layer, "_mkv_local_tail_kv", None) is None:
+                n_loc = max(16, min(256, int(tail_slots)))
+                layer._mkv_local_tail_kv = torch.zeros(
+                    (n_loc + 1, _TAIL_SUB_BLK * 2 * self.num_kv_heads * self.head_size),
+                    device=dev,
+                    dtype=torch.bfloat16,
+                )
             return
         self.preset = get_manifold_preset(
             self.kv_cache_dtype,
@@ -405,8 +516,18 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
         layer._mkv_prefill_rot = None
         layer._mkv_blk_to_sink_map = {}
 
+        if use_local_tail:
+            n_loc = max(16, min(256, int(tail_slots)))
+            layer._mkv_local_tail_kv = torch.zeros(
+                (n_loc + 1, _TAIL_SUB_BLK * 2 * self.num_kv_heads * D),
+                device=dev,
+                dtype=torch.bfloat16,
+            )
+        else:
+            layer._mkv_local_tail_kv = None
+
         if self.sinks is None:
-            n_sink_slots = max(16, min(1024, int(tail_slots)))
+            n_sink_slots = max(128, min(1024, int(tail_slots)))
             layer._mkv_sink_slots = n_sink_slots
             layer._mkv_sink_k = torch.zeros(
                 (n_sink_slots, NUM_EXACT_SINKS, self.num_kv_heads, D),
@@ -439,7 +560,10 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             layer._mkv_blk_to_sink_map = {}
         b2s = getattr(layer, "_mkv_blk_to_sink", None)
         if b2s is None or b2s.shape[0] < num_blocks:
-            new_b2s = torch.full((num_blocks,), -1, device=device, dtype=torch.int32)
+            # Pre-allocate generous fixed capacity so extensible KV cache growth
+            # does not reallocate and invalidate pointers captured in CUDA graphs.
+            cap = max(num_blocks, 65536)
+            new_b2s = torch.full((cap,), -1, device=device, dtype=torch.int32)
             if b2s is not None:
                 new_b2s[: b2s.shape[0]].copy_(b2s)
             layer._mkv_blk_to_sink = new_b2s
@@ -533,6 +657,7 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             device,
             tail_slots=meta.tail_slots if meta is not None else _DEFAULT_TAIL_SLOTS,
             num_blocks=kv_cache.shape[0],
+            use_local_tail=bool(getattr(meta, "use_local_tail", False)),
         )
 
         block_size = kv_cache.shape[2]
@@ -642,6 +767,7 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
         cached_len: int,
         k_buf: torch.Tensor,
         v_buf: torch.Tensor,
+        layer: Any = None,
     ) -> None:
         tail_blk_table = (
             None
@@ -656,11 +782,31 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             or req_idx >= tail_blk_table.shape[0]
         ):
             return
-        if int(self._get_tail_blk0_list(attn_metadata, tail_blk_table)[req_idx]) <= 0:
-            return
-        _, toks_per_blk = compute_bp_tail_layout(
-            kv_cache.shape[1], kv_cache.shape[3], self.head_size
+        use_local = bool(getattr(attn_metadata, "use_local_tail", False))
+        tail_kv_buf = (
+            getattr(layer, "_mkv_local_tail_kv", None)
+            if (use_local and layer is not None)
+            else None
         )
+        if use_local:
+            if tail_kv_buf is None:
+                return
+            t_row = tail_blk_table[req_idx]
+            prev_slot = int(t_row[1].item()) if t_row.numel() > 1 else 0
+            row_use = t_row[1:2] if prev_slot > 0 else t_row[0:1]
+            if int(row_use[0].item()) <= 0:
+                return
+            toks_per_blk = _TAIL_SUB_BLK
+        else:
+            if (
+                int(self._get_tail_blk0_list(attn_metadata, tail_blk_table)[req_idx])
+                <= 0
+            ):
+                return
+            row_use = tail_blk_table[req_idx]
+            _, toks_per_blk = compute_bp_tail_layout(
+                kv_cache.shape[1], kv_cache.shape[3], self.head_size
+            )
         c_sub = (cached_len - 1) // 64
         c_rem = cached_len & 63
         c0 = 4 if (c_sub == 0 and self.sinks is None) else 0
@@ -670,12 +816,13 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
         if k_buf.dtype == torch.bfloat16:
             bp_tail_read_slice(
                 kv_cache,
-                tail_blk_table[req_idx],
+                row_use,
                 c0,
                 c_rem,
                 k_buf[t_start + c0 : cached_len],
                 v_buf[t_start + c0 : cached_len],
                 toks_per_blk,
+                tail_kv_buf=tail_kv_buf,
             )
         else:
             kt = torch.empty(
@@ -685,7 +832,14 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             )
             vt = torch.empty_like(kt)
             if bp_tail_read_slice(
-                kv_cache, tail_blk_table[req_idx], c0, c_rem, kt, vt, toks_per_blk
+                kv_cache,
+                row_use,
+                c0,
+                c_rem,
+                kt,
+                vt,
+                toks_per_blk,
+                tail_kv_buf=tail_kv_buf,
             ):
                 k_buf[t_start + c0 : cached_len].copy_(kt.to(k_buf.dtype))
                 v_buf[t_start + c0 : cached_len].copy_(vt.to(v_buf.dtype))
@@ -737,9 +891,18 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
         )
         if not has_any_tail:
             return
-        k_tail, toks_per_blk = compute_bp_tail_layout(
-            block_size, kv_cache.shape[3], self.head_size
+        use_local = bool(getattr(attn_metadata, "use_local_tail", False))
+        tail_kv_buf = (
+            getattr(layer, "_mkv_local_tail_kv", None) if use_local else None
         )
+        if use_local:
+            if tail_kv_buf is None:
+                return
+            k_tail, toks_per_blk = 1, _TAIL_SUB_BLK
+        else:
+            k_tail, toks_per_blk = compute_bp_tail_layout(
+                block_size, kv_cache.shape[3], self.head_size
+            )
         if k_tail <= 0 or toks_per_blk <= 0:
             return
         R_v_bf16 = getattr(layer, "_mkv_R_v_bf16", None)
@@ -770,7 +933,20 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                 take = min(need, q_len)
                 k_add = torch.matmul(key[s : s + take].to(torch.bfloat16), R_k_bf16)
                 v_add = torch.matmul(value[s : s + take].to(torch.bfloat16), R_v_bf16)
-                bp_tail_write_slice(kv_cache, t_row, c_rem, k_add, v_add, toks_per_blk)
+                prev_row = (
+                    t_row[1:2]
+                    if (use_local and t_row.numel() > 1 and int(t_row[1].item()) > 0)
+                    else (t_row[0:1] if use_local else t_row)
+                )
+                bp_tail_write_slice(
+                    kv_cache,
+                    prev_row,
+                    c_rem,
+                    k_add,
+                    v_add,
+                    toks_per_blk,
+                    tail_kv_buf=tail_kv_buf,
+                )
                 if take == need:
                     manifold_tail_flush_subblock(
                         kv_cache=kv_cache,
@@ -778,7 +954,8 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                         completed_seq_len=(c_sub + 1) * 64,
                         preset=self.preset,
                         head_dim=self.head_size,
-                        tail_blk_row=t_row,
+                        tail_blk_row=prev_row,
+                        tail_kv_buf=tail_kv_buf,
                     )
                 else:
                     continue
@@ -787,8 +964,15 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             if rem > 0 and q_len >= rem:
                 k_tail_s = torch.matmul(key[e - rem : e].to(torch.bfloat16), R_k_bf16)
                 v_tail_s = torch.matmul(value[e - rem : e].to(torch.bfloat16), R_v_bf16)
+                cur_row = t_row[0:1] if use_local else t_row
                 bp_tail_write_slice(
-                    kv_cache, t_row, 0, k_tail_s, v_tail_s, toks_per_blk
+                    kv_cache,
+                    cur_row,
+                    0,
+                    k_tail_s,
+                    v_tail_s,
+                    toks_per_blk,
+                    tail_kv_buf=tail_kv_buf,
                 )
 
     def forward(
@@ -825,8 +1009,13 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
 
         meta_tail_slots = getattr(attn_metadata, "tail_slots", _DEFAULT_TAIL_SLOTS)
         has_spec = getattr(attn_metadata, "has_spec_decode", False)
+        use_local = bool(getattr(attn_metadata, "use_local_tail", False))
         self._ensure_on_device(
-            layer, q.device, tail_slots=meta_tail_slots, num_blocks=kv_cache.shape[0]
+            layer,
+            q.device,
+            tail_slots=meta_tail_slots,
+            num_blocks=kv_cache.shape[0],
+            use_local_tail=use_local,
         )
         Pi, PiT, centroids = layer._tq_Pi, layer._tq_PiT, layer._tq_centroids
 
@@ -859,6 +1048,7 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                 tail_slots=meta_tail_slots,
                 tail_blk_table=t_bpt[:num_decodes] if t_bpt is not None else None,
                 has_spec_decode=has_spec,
+                use_local_tail=use_local,
             )
             attn_out[:num_decode_tokens] = self._decode_attention(
                 q[:num_decode_tokens],
@@ -900,6 +1090,7 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                 tail_slots=meta_tail_slots,
                 tail_blk_table=t_bpt[num_decodes:] if t_bpt is not None else None,
                 has_spec_decode=has_spec,
+                use_local_tail=use_local,
             )
             attn_out[num_decode_tokens:] = self._prefill_attention(
                 q[num_decode_tokens:],
@@ -946,6 +1137,14 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             if getattr(attn_metadata, "has_spec_decode", False)
             else getattr(attn_metadata, "tail_blk_table", None)
         )
+        tail_kv_buf = (
+            getattr(layer, "_mkv_local_tail_kv", None)
+            if (
+                layer is not None
+                and getattr(attn_metadata, "use_local_tail", False)
+            )
+            else None
+        )
 
         if (
             key is not None
@@ -966,6 +1165,7 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                 blk_to_sink=blk_to_sink,
                 sink_k=sink_k,
                 sink_v=sink_v,
+                tail_kv_buf=tail_kv_buf,
             )
 
         return manifold_paged_decode_attention(
@@ -984,6 +1184,7 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             exact_sink_v=sink_v,
             blk_to_sink=blk_to_sink,
             tail_blk_table=tail_blk_table,
+            tail_kv_buf=tail_kv_buf,
         )
 
     def _streaming_tiled_attention(
@@ -1041,7 +1242,7 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             k_full, v_full = ks_full[0], vs_full[0]
             cached_len = kv_len - q_len
             self._overlay_bp_tail(
-                kv_cache, attn_metadata, req_idx, cached_len, k_full, v_full
+                kv_cache, attn_metadata, req_idx, cached_len, k_full, v_full, layer=layer
             )
             if cur_k is not None and cur_v is not None and cached_len >= 0:
                 k_full[cached_len:kv_len].copy_(
@@ -1317,6 +1518,14 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                     exact_sink_v=sink_v,
                     blk_to_sink=blk_to_sink,
                     tail_blk_table=r_tbt,
+                    tail_kv_buf=(
+                        getattr(layer, "_mkv_local_tail_kv", None)
+                        if (
+                            layer is not None
+                            and getattr(attn_metadata, "use_local_tail", False)
+                        )
+                        else None
+                    ),
                 )
             elif (
                 can_triton
@@ -1348,7 +1557,7 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                         sink_slot=r_sink_slot,
                     )
                     self._overlay_bp_tail(
-                        kv_cache, attn_metadata, r, cached_len, k_rot, v_rot
+                        kv_cache, attn_metadata, r, cached_len, k_rot, v_rot, layer=layer
                     )
 
                 cu_q_pairs = getattr(attn_metadata, "_mkv_cu_q_pairs", None)
