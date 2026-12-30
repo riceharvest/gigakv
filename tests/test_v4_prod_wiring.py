@@ -1213,15 +1213,17 @@ def test_live_nested_do_kv_cache_update_dual_band_900k_absorbed_rv_and_hostile_s
 def test_cudagraph_support_and_p16_auto_demote_spec_verify_end_to_end(monkeypatch):
     """Regression test for live 3-plugin vLLM (`Frank` + `ManifoldKV v4` P=16 + `auto_demote`
     + `UniSpec` `num_speculative_tokens=4`):
-    1. `get_cudagraph_support()` returns `NEVER` when `VLLM_MANIFOLD_AUTO_DEMOTE=1` (allowing
-       vLLM PIECEWISE CUDA graphs for the Frank backbone + live eager P=16 / 2-plane demotion),
-       and `UNIFORM_BATCH` when `VLLM_MANIFOLD_AUTO_DEMOTE=0` with `speculative_config`.
+    1. `get_cudagraph_support()` restores FULL CUDA graphs (`UNIFORM_SINGLE_TOKEN_DECODE`
+       without spec decode, `UNIFORM_BATCH` with `speculative_config`) EVEN when
+       `VLLM_MANIFOLD_AUTO_DEMOTE=1` and `VLLM_MANIFOLD_ANCHOR_PAGE_16=1`, returning
+       `NEVER` only when explicitly requested via `VLLM_MANIFOLD_CUDAGRAPH_NEVER=1`.
     2. Multi-step P=16 + `auto_demote` + `has_spec_decode=True` with non-None `tail_blk_table`
        (matching real vLLM) persists accepted tokens across page boundaries, overwrites
        rejected drafts cleanly (zero stale corruption), and matches exact causal reference.
-    3. Under `VLLM_MANIFOLD_AUTO_DEMOTE=0` + `UNIFORM_BATCH` (`q_len=5`), `_prefill_attention`
-       captures and replays inside `torch.cuda.CUDAGraph()` with ZERO host syncs (no `.tolist()`
-       crash on CUDA `block_table`)!
+    3. Pure-GPU CUDA graph capture + replay works with ZERO host syncs for:
+       - `B=64` + `UNIFORM_BATCH` (`q_len=5`)
+       - `P=16` + `VLLM_MANIFOLD_AUTO_DEMOTE=1` + `UNIFORM_SINGLE_TOKEN_DECODE` (`q_len=1`, `fp16`!)
+       - `P=16` + `VLLM_MANIFOLD_AUTO_DEMOTE=1` + `UNIFORM_BATCH` (`q_len=5`, crossing page boundary!)
     """
     dev = _device()
     torch.manual_seed(202696)
@@ -1229,14 +1231,25 @@ def test_cudagraph_support_and_p16_auto_demote_spec_verify_end_to_end(monkeypatc
     fake_cfg_spec = types.SimpleNamespace(
         speculative_config=types.SimpleNamespace(num_speculative_tokens=4)
     )
+    fake_cfg_nospec = types.SimpleNamespace(speculative_config=None)
     fake_spec = types.SimpleNamespace(block_size=16, num_kv_heads=2, head_size=128)
 
-    # 1. get_cudagraph_support() policy
+    # 1. get_cudagraph_support() policy: FULL CUDA graphs enabled even with AUTO_DEMOTE=1!
     monkeypatch.setenv("VLLM_MANIFOLD_ANCHOR_PAGE_16", "1")
     monkeypatch.setenv("VLLM_MANIFOLD_AUTO_DEMOTE", "1")
+    monkeypatch.delenv("VLLM_MANIFOLD_CUDAGRAPH_NEVER", raising=False)
+    assert vab.ManifoldAttentionMetadataBuilder.get_cudagraph_support(
+        fake_cfg_nospec, fake_spec
+    ) == "UNIFORM_SINGLE_TOKEN_DECODE"
+    assert vab.ManifoldAttentionMetadataBuilder.get_cudagraph_support(
+        fake_cfg_spec, fake_spec
+    ) == "UNIFORM_BATCH"
+
+    monkeypatch.setenv("VLLM_MANIFOLD_CUDAGRAPH_NEVER", "1")
     assert vab.ManifoldAttentionMetadataBuilder.get_cudagraph_support(
         fake_cfg_spec, fake_spec
     ) == "NEVER"
+    monkeypatch.delenv("VLLM_MANIFOLD_CUDAGRAPH_NEVER", raising=False)
 
     monkeypatch.delenv("VLLM_MANIFOLD_AUTO_DEMOTE", raising=False)
     assert vab.ManifoldAttentionMetadataBuilder.get_cudagraph_support(
@@ -1463,6 +1476,106 @@ def test_cudagraph_support_and_p16_auto_demote_spec_verify_end_to_end(monkeypatc
         g.replay()
         torch.cuda.synchronize()
         assert torch.isfinite(out_cg).all()
+
+        # 4. Pure-GPU P=16 Anchor-Page + AUTO_DEMOTE=1 FULL CUDA graphs (decode q_len=1 in native FP16
+        #    AND UNIFORM_BATCH verify q_len=5 crossing page boundary with padding slot -1!)
+        monkeypatch.setenv("VLLM_MANIFOLD_AUTO_DEMOTE", "1")
+        monkeypatch.setenv("VLLM_MANIFOLD_ANCHOR_PAGE_16", "1")
+        kv16_cg = torch.zeros((16, P, Hk, ss), device=dev, dtype=torch.uint8).transpose(1, 2)
+        layer_p16_cg = nn.Module()
+        # Native float16 path (mirrors sm_75 T4 / FP16 models: zero BF16 sink/tail tensors!)
+        q_d1 = torch.randn((2, Hq * D), device=dev, dtype=torch.float16)
+        k_d1 = torch.randn((2, Hk * D), device=dev, dtype=torch.float16)
+        v_d1 = torch.randn((2, Hk * D), device=dev, dtype=torch.float16)
+        bt_d1 = torch.tensor([[0, 1, 2, 3], [4, 5, 6, 7]], device=dev, dtype=torch.int32)
+        sl_d1 = torch.tensor([1, 0], device=dev, dtype=torch.int32)
+        sm_d1 = torch.tensor([0, -1], device=dev, dtype=torch.int64)  # row 1 is CUDA graph padding!
+        meta_p16_d1 = vab.ManifoldMetadata(
+            seq_lens=sl_d1,
+            slot_mapping=sm_d1,
+            block_table=bt_d1,
+            query_start_loc=torch.tensor([0, 1, 2], device=dev, dtype=torch.int32),
+            num_actual_tokens=2,
+            max_query_len=1,
+            max_seq_len=64,
+            is_prefill=False,
+            num_decodes=2,
+            num_decode_tokens=2,
+            tail_blk_table=None,
+            has_spec_decode=False,
+            use_local_tail=False,
+            tail_sub_blk=P,
+            tail_ring_pages=1,
+            use_anchor_page_16=True,
+        )
+        fwd_ctx.attn_metadata = meta_p16_d1
+        impl._ensure_on_device(
+            layer_p16_cg, dev, num_blocks=16, use_local_tail=False,
+            tail_sub_blk=P, tail_ring_pages=1, use_anchor_page_16=True,
+            active_dtype=torch.float16,
+        )
+        assert layer_p16_cg._mkv_sink_k.dtype == torch.float16
+        assert layer_p16_cg._mkv_local_tail_kv is None
+        impl.do_kv_cache_update(layer_p16_cg, k_d1, v_d1, kv16_cg, sm_d1)
+        _ = impl.forward(layer_p16_cg, q_d1, k_d1, v_d1, kv16_cg, meta_p16_d1)
+        torch.cuda.synchronize()
+        g_d1 = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g_d1):
+            impl.do_kv_cache_update(layer_p16_cg, k_d1, v_d1, kv16_cg, sm_d1)
+            out_d1_cg = impl.forward(layer_p16_cg, q_d1, k_d1, v_d1, kv16_cg, meta_p16_d1)
+        # Replay with updated GPU seq_lens & slot_mapping (pos 17 on page 1, row 1 padded)
+        sl_d1.copy_(torch.tensor([18, 0], device=dev, dtype=torch.int32))
+        sm_d1.copy_(torch.tensor([17, -1], device=dev, dtype=torch.int64))
+        g_d1.replay()
+        torch.cuda.synchronize()
+        assert out_d1_cg.dtype == torch.float16 and torch.isfinite(out_d1_cg[0]).all()
+
+        # P=16 + AUTO_DEMOTE=1 + UNIFORM_BATCH (q_len=5) CUDA graph capture + replay across page boundary!
+        q_v5 = torch.randn((5, Hq * D), device=dev, dtype=torch.bfloat16)
+        k_v5 = torch.randn((5, Hk * D), device=dev, dtype=torch.bfloat16)
+        v_v5 = torch.randn((5, Hk * D), device=dev, dtype=torch.bfloat16)
+        bt_v5 = torch.tensor([[0, 1, 2, 3]], device=dev, dtype=torch.int32)
+        sl_v5 = torch.tensor([5], device=dev, dtype=torch.int32)
+        sm_v5 = torch.arange(5, device=dev, dtype=torch.int64)
+        meta_p16_v5 = vab.ManifoldMetadata(
+            seq_lens=sl_v5,
+            slot_mapping=sm_v5,
+            block_table=bt_v5,
+            query_start_loc=torch.tensor([0, 5], device=dev, dtype=torch.int32),
+            num_actual_tokens=5,
+            max_query_len=5,
+            max_seq_len=64,
+            is_prefill=True,
+            query_start_loc_cpu=torch.tensor([0, 5], dtype=torch.int32),
+            seq_lens_cpu=None,
+            tail_blk_table=None,
+            has_spec_decode=True,
+            use_local_tail=False,
+            tail_sub_blk=P,
+            tail_ring_pages=2,
+            use_anchor_page_16=True,
+            uniform_query_len=5,
+        )
+        layer_p16_v5 = nn.Module()
+        fwd_ctx.attn_metadata = meta_p16_v5
+        impl._ensure_on_device(
+            layer_p16_v5, dev, num_blocks=16, use_local_tail=False,
+            tail_sub_blk=P, tail_ring_pages=2, use_anchor_page_16=True,
+            active_dtype=torch.bfloat16,
+        )
+        impl.do_kv_cache_update(layer_p16_v5, k_v5, v_v5, kv16_cg, sm_v5)
+        _ = impl.forward(layer_p16_v5, q_v5, k_v5, v_v5, kv16_cg, meta_p16_v5)
+        torch.cuda.synchronize()
+        g_v5 = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g_v5):
+            impl.do_kv_cache_update(layer_p16_v5, k_v5, v_v5, kv16_cg, sm_v5)
+            out_v5_cg = impl.forward(layer_p16_v5, q_v5, k_v5, v_v5, kv16_cg, meta_p16_v5)
+        # Replay across P=16 page boundary (pos 14..18 -> page 0 slots 14,15 + page 1 slots 0,1,2)!
+        sl_v5.fill_(19)
+        sm_v5.copy_(torch.tensor([14, 15, 16, 17, 18], device=dev, dtype=torch.int64))
+        g_v5.replay()
+        torch.cuda.synchronize()
+        assert torch.isfinite(out_v5_cg).all()
 
 
 # ---------------------------------------------------------------------------
