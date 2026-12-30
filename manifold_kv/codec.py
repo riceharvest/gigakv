@@ -280,16 +280,20 @@ def dc_subblock_mean(
     x = x_rot.float()
     B = x.shape[0]
     if sink_mask is not None:
-        keep = (~sink_mask.to(x.device).bool()).float().view(B, 1, 1)
+        keep = (~sink_mask.to(x.device).bool()).view(B, 1, 1)
     elif outlier_factor:
         norms = x.square().sum(dim=-1).sqrt()  # (B, H)
         med = norms.median(dim=0, keepdim=True).values.clamp_min(1e-6)
-        keep = (norms <= float(outlier_factor) * med).float().unsqueeze(-1)  # (B, H, 1)
+        keep = (norms <= float(outlier_factor) * med).unsqueeze(-1)  # (B, H, 1)
     else:
-        keep = torch.ones((B, 1, 1), dtype=x.dtype, device=x.device)
-    count = keep.sum(dim=0).clamp_min(1.0)  # (H, 1)
-    mu = (x * keep).sum(dim=0) / count
-    return mu.clamp(-_SCALE_CLAMP, _SCALE_CLAMP).to(torch.float16)
+        keep = torch.ones((B, 1, 1), dtype=torch.bool, device=x.device)
+    count = keep.float().sum(dim=0).clamp_min(1.0)  # (H, 1)
+    mu = torch.where(keep, x, 0.0).sum(dim=0) / count
+    return (
+        torch.nan_to_num(mu, nan=0.0, posinf=_SCALE_CLAMP, neginf=-_SCALE_CLAMP)
+        .clamp(-_SCALE_CLAMP, _SCALE_CLAMP)
+        .to(torch.float16)
+    )
 
 
 def dc_gate_decision(x_rot: torch.Tensor, mu: torch.Tensor) -> torch.Tensor:
@@ -318,7 +322,11 @@ def pack_scale_with_gate(
         gate: 0/1 tensor broadcastable to ``scale``; ``None`` means all zero.
     """
     mag = (
-        scale.detach().float().abs().clamp(0.0, _SCALE_CLAMP).to(torch.float16)
+        torch.nan_to_num(
+            scale.detach().float().abs(), nan=0.0, posinf=_SCALE_CLAMP, neginf=0.0
+        )
+        .clamp(0.0, _SCALE_CLAMP)
+        .to(torch.float16)
     ).view(torch.int16).to(torch.int32) & 0x7FFF
     if gate is None:
         packed = mag
@@ -400,7 +408,9 @@ def dequant_torch(
         codebook, _ = lloyd_max_codebook(bits, codes.device)
     out = codebook.to(codes.device)[codes.long()] * scales.to(torch.float32).unsqueeze(-1)
     if mu is not None and gates is not None:
-        out = out + mu.to(torch.float32) * gates.to(torch.float32).unsqueeze(-1)
+        out = out + torch.where(
+            gates.to(torch.float32).unsqueeze(-1) > 0.0, mu.to(torch.float32), 0.0
+        )
     return out
 
 

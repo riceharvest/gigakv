@@ -700,3 +700,150 @@ def test_real_vllm_class_decorator_and_runtime_hooks(monkeypatch):
     dq, dk_inv = compute_postrope_cs_precond(kw, qw, rot_dim)
     assert (dk_inv > 0.5).all()
     assert torch.allclose(dq * dk_inv, torch.ones(64), atol=1e-5)
+
+
+def test_plugin_skips_override_when_in_tree_manifold_present(monkeypatch):
+    """B10: Must not overwrite native PR #72859 KVQuantMode.is_manifold with CUSTOM."""
+    hook_calls = []
+    vllm_pkg = types.ModuleType("vllm")
+    vllm_pkg.__path__ = []
+    cfg_pkg = types.ModuleType("vllm.config")
+    cfg_pkg.__path__ = []
+    cache_mod = types.ModuleType("vllm.config.cache")
+    cache_mod.register_kv_cache_dtype = lambda *a, **kw: hook_calls.append((a, kw))
+    v1_pkg = types.ModuleType("vllm.v1")
+    v1_pkg.__path__ = []
+    attn_pkg = types.ModuleType("vllm.v1.attention")
+    attn_pkg.__path__ = []
+    backends_pkg = types.ModuleType("vllm.v1.attention.backends")
+    backends_pkg.__path__ = []
+    reg_mod = types.ModuleType("vllm.v1.attention.backends.registry")
+    reg_mod.AttentionBackendEnum = types.SimpleNamespace(MANIFOLD_KV="in_tree")
+    for name, mod in {
+        "vllm": vllm_pkg,
+        "vllm.config": cfg_pkg,
+        "vllm.config.cache": cache_mod,
+        "vllm.v1": v1_pkg,
+        "vllm.v1.attention": attn_pkg,
+        "vllm.v1.attention.backends": backends_pkg,
+        "vllm.v1.attention.backends.registry": reg_mod,
+    }.items():
+        monkeypatch.setitem(sys.modules, name, mod)
+    monkeypatch.setattr(plugin, "have_vllm", lambda: True)
+    res = plugin.register(force=True)
+    assert res.ok
+    assert res.hook == "in_tree"
+    assert hook_calls == []
+
+
+def test_plugin_does_not_import_xpu_on_cuda_and_filters_presets(monkeypatch):
+    """B11/B12: Never import vllm.platforms.xpu on CUDA, forward *args/**kwargs,
+    filter registered dtypes to backed presets, and patch non-super model loaders."""
+    import builtins
+
+    imported_xpu = []
+    orig_import = builtins.__import__
+
+    def guarded_import(name, *args, **kwargs):
+        if name == "vllm.platforms.xpu":
+            imported_xpu.append(name)
+            raise AssertionError("vllm.platforms.xpu must not be imported on CUDA")
+        return orig_import(name, *args, **kwargs)
+
+    registered_names = []
+
+    def fake_reg(name: str):
+        def _dec(cls):
+            registered_names.append(name)
+            return cls
+        return _dec
+
+    class _FakeEnum:
+        @classmethod
+        def register(cls, name: str, path: str):
+            m = types.SimpleNamespace(get_path=lambda p=path: p)
+            setattr(cls, name, m)
+            return m
+
+    seen_cuda_kwargs = {}
+
+    class _FakeCudaPlatformBase:
+        @classmethod
+        def get_attn_backend_cls(cls, selected_backend, attn_selector_config, *args, **kwargs):
+            seen_cuda_kwargs["args"] = args
+            seen_cuda_kwargs["kwargs"] = kwargs
+            return selected_backend.get_path() if selected_backend is not None else "FLASH"
+
+    class _FakeIpcLoader:
+        def load_model(self, vllm_config, model_config):
+            m = torch.nn.Module()
+            m.block = torch.nn.Module()
+            m.block.attn = torch.nn.Module()
+            m.block.attn.head_size = 64
+            m.block.k_norm = torch.nn.RMSNorm(64)
+            m.block.q_norm = torch.nn.RMSNorm(64)
+            m.rotary_emb = types.SimpleNamespace(rotary_dim=64, is_neox_style=False)
+            return m
+
+    vllm_pkg = types.ModuleType("vllm")
+    vllm_pkg.__path__ = []
+    cfg_pkg = types.ModuleType("vllm.config")
+    cfg_pkg.__path__ = []
+    cache_mod = types.ModuleType("vllm.config.cache")
+    cache_mod.register_kv_cache_dtype = fake_reg
+    cache_mod.KVQuantMode = types.SimpleNamespace(CUSTOM=15)
+    v1_pkg = types.ModuleType("vllm.v1")
+    v1_pkg.__path__ = []
+    attn_pkg = types.ModuleType("vllm.v1.attention")
+    attn_pkg.__path__ = []
+    backends_pkg = types.ModuleType("vllm.v1.attention.backends")
+    backends_pkg.__path__ = []
+    reg_mod = types.ModuleType("vllm.v1.attention.backends.registry")
+    reg_mod.AttentionBackendEnum = _FakeEnum
+    plat_pkg = types.ModuleType("vllm.platforms")
+    plat_pkg.__path__ = []
+    cuda_mod = types.ModuleType("vllm.platforms.cuda")
+    cuda_mod.CudaPlatformBase = _FakeCudaPlatformBase
+    me_pkg = types.ModuleType("vllm.model_executor")
+    me_pkg.__path__ = []
+    ml_pkg = types.ModuleType("vllm.model_executor.model_loader")
+    ml_pkg.__path__ = []
+    ipc_mod = types.ModuleType("vllm.model_executor.model_loader.ipc_weight_cache_loader")
+    ipc_mod.IpcWeightCacheLoader = _FakeIpcLoader
+
+    monkeypatch.delitem(sys.modules, "vllm.platforms.xpu", raising=False)
+    for name, mod in {
+        "vllm": vllm_pkg,
+        "vllm.config": cfg_pkg,
+        "vllm.config.cache": cache_mod,
+        "vllm.v1": v1_pkg,
+        "vllm.v1.attention": attn_pkg,
+        "vllm.v1.attention.backends": backends_pkg,
+        "vllm.v1.attention.backends.registry": reg_mod,
+        "vllm.platforms": plat_pkg,
+        "vllm.platforms.cuda": cuda_mod,
+        "vllm.model_executor": me_pkg,
+        "vllm.model_executor.model_loader": ml_pkg,
+        "vllm.model_executor.model_loader.ipc_weight_cache_loader": ipc_mod,
+    }.items():
+        monkeypatch.setitem(sys.modules, name, mod)
+    monkeypatch.setattr(plugin, "have_vllm", lambda: True)
+    monkeypatch.setattr(builtins, "__import__", guarded_import)
+
+    res = plugin.register(force=True)
+    assert res.ok
+    assert imported_xpu == []
+    assert set(registered_names) == set(plugin._BACKEND_ENUM_MAP)
+
+    # Extra args/kwargs forwarded cleanly to CudaPlatformBase.get_attn_backend_cls
+    sel = types.SimpleNamespace(kv_cache_dtype="manifold_2b2b")
+    out = _FakeCudaPlatformBase.get_attn_backend_cls(None, sel, 32, extra_flag=True)
+    assert out.endswith("Manifold2B2BBackend")
+    assert seen_cuda_kwargs == {"args": (32,), "kwargs": {"extra_flag": True}}
+
+    # IpcWeightCacheLoader hook attaches QK-norm + falls back to model.rotary_emb
+    loader = _FakeIpcLoader()
+    vllm_cfg = types.SimpleNamespace(cache_config=types.SimpleNamespace(cache_dtype="manifold_2b2b"))
+    m = loader.load_model(vllm_cfg, None)
+    assert hasattr(m.block.attn, "_mkv_qk_norm")
+    assert m.block.attn._mkv_qk_norm_neox is False

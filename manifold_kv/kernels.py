@@ -69,6 +69,7 @@ pure-PyTorch reference in this file.
 from __future__ import annotations
 
 import math
+import types
 from dataclasses import dataclass
 from typing import Dict, Optional, Sequence, Tuple
 
@@ -317,7 +318,16 @@ def _crosscheck_layout(spec: RecordSpec, ours: Optional[Dict[str, Tuple[int, int
     else:
         ours = dict(ours)
     for call in (
-        lambda: fn(spec.head_dim, spec, sub_blk=spec.sub_blk),
+        lambda: fn(
+            spec.head_dim,
+            types.SimpleNamespace(
+                k_bits=spec.k_bits,
+                v_bits=spec.v_bits,
+                scale_bytes=SCALE_BYTES,
+                mu_bytes=MU_BYTES,
+            ),
+            sub_blk=spec.sub_blk,
+        ),
         lambda: fn(spec.head_dim, k_bits=spec.k_bits, v_bits=spec.v_bits, sub_blk=spec.sub_blk),
         lambda: fn(spec),
     ):
@@ -325,8 +335,9 @@ def _crosscheck_layout(spec: RecordSpec, ours: Optional[Dict[str, Tuple[int, int
             theirs = call()
         except Exception:
             continue
-        if dict(theirs) != ours:
-            return f"layout mismatch: manifest={ours} authority={dict(theirs)}"
+        theirs_clean = {k: v for k, v in dict(theirs).items() if k != "total"}
+        if theirs_clean != ours:
+            return f"layout mismatch: manifest={ours} authority={theirs_clean}"
         return None
     return None
 
@@ -431,7 +442,13 @@ def unpack_scale_gate_torch(u16: torch.Tensor) -> Tuple[torch.Tensor, torch.Tens
 
 def pack_scale_gate_torch(scale: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
     """Inverse of :func:`unpack_scale_gate_torch` (test/round-trip helper)."""
-    mag = scale.abs().clamp(0.0, 65504.0).to(torch.float16).view(torch.int16).to(torch.int32)
+    mag = (
+        torch.nan_to_num(scale.float().abs(), nan=0.0, posinf=65504.0, neginf=0.0)
+        .clamp(0.0, 65504.0)
+        .to(torch.float16)
+        .view(torch.int16)
+        .to(torch.int32)
+    )
     packed = (mag & 0x7FFF) | (gate.to(torch.int32) << 15)
     return packed.to(torch.int16).view(torch.uint16)
 
@@ -575,8 +592,12 @@ def dequant_subblocks_torch(
     ).view(torch.float16).reshape(*lead[:-1], H, spec.head_dim).float()
     kv_codes = _deq_2b_alg_torch(k_codes) if (alg_2b and spec.k_bits == 2) else cbk.float()[k_codes]
     vv_codes = _deq_2b_alg_torch(v_codes) if (alg_2b and spec.v_bits == 2) else cbv.float()[v_codes]
-    k = kv_codes * k_sc.unsqueeze(-1) + k_gate.unsqueeze(-1) * k_mu.unsqueeze(-2)
-    v = vv_codes * v_sc.unsqueeze(-1) + v_gate.unsqueeze(-1) * v_mu.unsqueeze(-2)
+    k = kv_codes * k_sc.unsqueeze(-1) + torch.where(
+        k_gate.unsqueeze(-1) > 0.0, k_mu.unsqueeze(-2), 0.0
+    )
+    v = vv_codes * v_sc.unsqueeze(-1) + torch.where(
+        v_gate.unsqueeze(-1) > 0.0, v_mu.unsqueeze(-2), 0.0
+    )
     return k, v
 
 
@@ -924,7 +945,7 @@ if HAVE_TRITON:
         d = offs_c * 4 + LANE
         mu = tl.load(vm_p + d).to(tl.float32)
         p_gate = tl.sum(p * v_gate[None, :], axis=1)
-        return acc + p_gate[:, None] * mu[None, :]
+        return acc + tl.where(p_gate[:, None] > 0.0, p_gate[:, None] * mu[None, :], 0.0)
 
     @triton.jit
     def _mkv_v2_decode_kernel(
@@ -1011,7 +1032,9 @@ if HAVE_TRITON:
             sub_in_blk = blk_off0 // SUB_BLK
             sub_off0 = blk_off0 - sub_in_blk * SUB_BLK
             phys_blk = tl.load(block_table_ptr + pid_b * stride_btb + blk_idx).to(tl.int64)
-            sub_base = kv_sub_ptr + phys_blk * stride_cb + sub_in_blk * stride_cs + pid_kv * stride_ch
+            valid = valid & (phys_blk >= 0)
+            phys_blk_safe = tl.maximum(phys_blk, 0)
+            sub_base = kv_sub_ptr + phys_blk_safe * stride_cb + sub_in_blk * stride_cs + pid_kv * stride_ch
 
             if EVICT_FIRST == 1:
                 ksc_ptr = tl.load(
@@ -1056,13 +1079,17 @@ if HAVE_TRITON:
             mu_z = mu0 + mu1 + mu2 + mu3               # [GPB]: q . mu_b
             logits = tl.where(
                 valid[None, :],
-                dot_z * k_sc[None, :] + mu_z[:, None] * k_gate[None, :],
+                dot_z * k_sc[None, :] + tl.where(k_gate[None, :] > 0.0, mu_z[:, None], 0.0),
                 -1.0e30,
             )
 
             m_new = tl.maximum(m_i, tl.max(logits, axis=1))
-            alpha = tl.math.exp2(m_i - m_new)
-            p = tl.math.exp2(logits - m_new[:, None])
+            alpha = tl.where(m_new > -1.0e29, tl.math.exp2(m_i - m_new), 0.0)
+            p = tl.where(
+                valid[None, :] & (m_new[:, None] > -1.0e29),
+                tl.math.exp2(logits - m_new[:, None]),
+                0.0,
+            )
             l_i = l_i * alpha + tl.sum(p, axis=1)
             m_i = m_new
 
@@ -1182,7 +1209,7 @@ if HAVE_TRITON:
         mu = tl.load(KMU_PTR + pid).to(tl.float32)
         for p in tl.static_range(4):
             idx = (packed >> (2 * p)) & 3
-            val = tl.load(CB_PTR + idx).to(tl.float32) * sc + gate * mu
+            val = tl.load(CB_PTR + idx).to(tl.float32) * sc + tl.where(gate > 0.0, mu, 0.0)
             tl.store(OUT_PTR + pid * D + p * STRIDE_P + offs, val)
 
     @triton.jit
@@ -1220,7 +1247,7 @@ if HAVE_TRITON:
         mu = tl.load(KMU_PTR + pid).to(tl.float32)
         for i in tl.static_range(8):
             idx = ((stream >> (5 * i)) & 31).to(tl.int32)
-            val = tl.load(CB_PTR + idx).to(tl.float32) * sc + gate * mu
+            val = tl.load(CB_PTR + idx).to(tl.float32) * sc + tl.where(gate > 0.0, mu, 0.0)
             tl.store(OUT_PTR + pid * D + g * 8 + i, val)
 
 
@@ -1296,6 +1323,7 @@ def decode_manifold_v2(
     evict_first: bool = True,
     out_dtype: Optional[torch.dtype] = torch.bfloat16,
     force_torch: bool = False,
+    max_seq_len: Optional[int] = None,
 ) -> torch.Tensor:
     """Split-K FlashDecoding decode over v2 ManifoldKV records.
 
@@ -1381,7 +1409,18 @@ def decode_manifold_v2(
             f"tile_t={tile_t} must divide sub_blk={rspec.sub_blk} (a tile never straddles "
             "a sub-block boundary)"
         )
-    max_len = int(sl.max().item()) if sl.numel() else 0
+    if B == 0:
+        return torch.empty(
+            (0, Hq, D),
+            device=dev,
+            dtype=torch.float32 if out_dtype == torch.float32 else (out_dtype or torch.bfloat16),
+        )
+    if max_seq_len is not None:
+        max_len = int(max_seq_len)
+    elif sl.is_cuda and torch.cuda.is_current_stream_capturing():
+        max_len = int(bt.shape[1]) * rspec.block_size
+    else:
+        max_len = int(sl.max().item()) if sl.numel() else 0
     n_tiles = max(1, (max_len + tile_t - 1) // tile_t)
     if num_splits is None:
         num_splits = max(1, min(16, max_len // 1024 or 1))

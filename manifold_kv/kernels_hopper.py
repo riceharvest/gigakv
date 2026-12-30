@@ -49,36 +49,22 @@ if HAVE_TRITON:
         codes_ptr,
         row_stride,
         offs_t,  # [64]
-        offs_d_byte,  # [32]  (128 / 4 = 32 bytes per row)
+        offs_d_byte,  # [D // 4]
+        D: tl.constexpr,
     ):
-        """Zero-LUT algebraic 2-bit unpack: 4 codes/byte -> [64, 128] float8e4nv.
+        """Zero-LUT algebraic 2-bit unpack: 4 codes/byte -> [64, D] float8e4nv.
         Centroids: {-1.51041761, -0.45278003, +0.45278003, +1.51041761}.
         Index c in {0,1,2,3}: bit1 = sign (0->neg, 1->pos), mag_bit = (c==0 or c==3) = (bit1 ^ bit0 == 0).
-        Wait: c=0 (-1.5104): b1=0,b0=0 -> neg, large
-              c=1 (-0.4528): b1=0,b0=1 -> neg, small
-              c=2 (+0.4528): b1=1,b0=0 -> pos, small
-              c=3 (+1.5104): b1=1,b0=1 -> pos, large
-        So: sign = 2*b1 - 1, large = 1 - (b1 ^ b0), val = sign * (0.45278003 + 1.05763758 * large)!
         """
-        raw = tl.load(codes_ptr + offs_t[:, None] * row_stride + offs_d_byte[None, :])  # [64, 32] uint8
+        raw = tl.load(codes_ptr + offs_t[:, None] * row_stride + offs_d_byte[None, :])  # [64, D//4] uint8
         c0 = raw & 3
         c1 = (raw >> 2) & 3
         c2 = (raw >> 4) & 3
         c3 = (raw >> 6) & 3
 
-        # Interleave [64, 32, 4] -> [64, 128]
-        # Pack into [64, 32, 2, 2] via tl.join
-        c01 = tl.join(c0, c1)  # [64, 32, 2]
-        c23 = tl.join(c2, c3)  # [64, 32, 2]
-        c_all = tl.join(c01, c23)  # [64, 32, 2, 2] -- note join puts inner last: (0,2),(1,3); reorder:
-        # Use explicit pairs (c0,c2) joined with (c1,c3) -> reshape gives [c0,c1,c2,c3] in exact order!
-        p02 = tl.join(c0, c2)  # [..., 0]=c0, [..., 1]=c2
-        p13 = tl.join(c1, c3)  # [..., 0]=c1, [..., 1]=c3
-        # Actually tl.join(a, b) stacks along new last dim: shape (..., 2).
-        # Joining (c0, c1) -> [64, 32, 2]; joining (c2, c3) -> [64, 32, 2];
-        # Wait: tl.join(tl.join(c0, c2), tl.join(c1, c3)) has shape [64, 32, 2, 2]:
-        # [..., 0, 0]=c0, [..., 0, 1]=c1, [..., 1, 0]=c2, [..., 1, 1]=c3 -> flatten = [c0, c1, c2, c3]!
-        codes = tl.reshape(tl.join(p02, p13), (64, 128))
+        p02 = tl.join(c0, c2)
+        p13 = tl.join(c1, c3)
+        codes = tl.reshape(tl.join(p02, p13), (64, D))
         b1 = (codes >> 1) & 1
         b0 = codes & 1
         sign = tl.where(b1 == 1, 1.0, -1.0)
@@ -92,13 +78,14 @@ if HAVE_TRITON:
         cb_fp8_ptr,
         row_stride,
         offs_t,  # [64]
-        offs_d_byte,  # [64] (128 / 2 = 64 bytes per row)
+        offs_d_byte,  # [D // 2]
+        D: tl.constexpr,
     ):
-        """16-entry FP8 E4M3 LUT (16 bytes = 1/4 L1 cache line) unpack -> [64, 128] float8e4nv."""
-        raw = tl.load(codes_ptr + offs_t[:, None] * row_stride + offs_d_byte[None, :])  # [64, 64] uint8
+        """16-entry FP8 E4M3 LUT (16 bytes = 1/4 L1 cache line) unpack -> [64, D] float8e4nv."""
+        raw = tl.load(codes_ptr + offs_t[:, None] * row_stride + offs_d_byte[None, :])  # [64, D//2] uint8
         lo = raw & 15
         hi = (raw >> 4) & 15
-        codes = tl.reshape(tl.join(lo, hi), (64, 128))
+        codes = tl.reshape(tl.join(lo, hi), (64, D))
         return tl.load(cb_fp8_ptr + codes.to(tl.int32))
 
     @triton.jit
@@ -271,10 +258,17 @@ if HAVE_TRITON:
 
         for blk_i in range(blk_start, blk_end):
             phys_blk = tl.load(BT_ptr + b_idx * stride_btb + blk_i).to(tl.int64)
-            base_ptr = KV_ptr + phys_blk * stride_kvb + h_idx * stride_kvh
+            tok_pos = blk_i * 64 + offs_t
+            valid_t = (tok_pos < seq_len) & (phys_blk >= 0)
+            phys_blk_safe = tl.maximum(phys_blk, 0)
+            base_ptr = KV_ptr + phys_blk_safe * stride_kvb + h_idx * stride_kvh
 
             # Load per-token uint16 scales + bit-15 DC gate (128 bytes)
-            ksc_u16 = tl.load((base_ptr + KSC_OFF).to(tl.pointer_type(tl.uint16)) + offs_t)
+            ksc_u16 = tl.load(
+                (base_ptr + KSC_OFF).to(tl.pointer_type(tl.uint16)) + offs_t,
+                mask=valid_t,
+                other=0,
+            )
             k_gate = ((ksc_u16 >> 15) & 1).to(tl.float32)
             k_scale = (ksc_u16 & 0x7FFF).to(tl.float16, bitcast=True).to(tl.float32)
 
@@ -288,28 +282,36 @@ if HAVE_TRITON:
             elif IS_E8_K:
                 k_fp8 = _unpack_e8_2b_fp8(base_ptr + K_OFF, E8Off_ptr, D // 4, offs_t, offs_blk8, D)
             elif K_BITS == 2:
-                k_fp8 = _unpack_2b_alg_fp8(base_ptr + K_OFF, D // 4, offs_t, offs_d2)
+                k_fp8 = _unpack_2b_alg_fp8(base_ptr + K_OFF, D // 4, offs_t, offs_d2, D)
             else:
-                k_fp8 = _unpack_4b_lut_fp8(base_ptr + K_OFF, CB4_K_ptr, D // 2, offs_t, offs_d4)
+                k_fp8 = _unpack_4b_lut_fp8(base_ptr + K_OFF, CB4_K_ptr, D // 2, offs_t, offs_d4, D)
 
             # Hopper FP8 Tensor Core QK^T: [BLOCK_H, D] x [D, 64] -> [BLOCK_H, 64] FP32
             s_raw = tl.dot(q_fp8, tl.trans(k_fp8), out_dtype=tl.float32)
-            logits = ((s_raw * q_sc[:, None]) * k_scale[None, :] + dc_dot[:, None] * k_gate[None, :]) * sm_scale
+            logits = (
+                (s_raw * q_sc[:, None]) * k_scale[None, :]
+                + tl.where(k_gate[None, :] > 0.0, dc_dot[:, None], 0.0)
+            ) * sm_scale
 
             # Mask out-of-bounds tokens in final partial block
-            tok_pos = blk_i * 64 + offs_t
-            valid_t = tok_pos < seq_len
             logits = tl.where(valid_t[None, :], logits, -1e30)
 
             # Online softmax in FP32 via fast exp2
             m_blk = tl.max(logits, axis=1)
             m_new = tl.maximum(m_i, m_blk)
-            alpha = tl.math.exp2((m_i - m_new) * _LOG2E)
-            p = tl.math.exp2((logits - m_new[:, None]) * _LOG2E)
-            p = tl.where(valid_t[None, :], p, 0.0)
+            alpha = tl.where(m_new > -1e29, tl.math.exp2((m_i - m_new) * _LOG2E), 0.0)
+            p = tl.where(
+                valid_t[None, :] & (m_new[:, None] > -1e29),
+                tl.math.exp2((logits - m_new[:, None]) * _LOG2E),
+                0.0,
+            )
 
-            # Load Value scale + gate + DC mean
-            vsc_u16 = tl.load((base_ptr + VSC_OFF).to(tl.pointer_type(tl.uint16)) + offs_t)
+            # Load Value scale + gate + DC mean (masked so partial-block uninit VRAM cannot NaN-poison)
+            vsc_u16 = tl.load(
+                (base_ptr + VSC_OFF).to(tl.pointer_type(tl.uint16)) + offs_t,
+                mask=valid_t,
+                other=0,
+            )
             v_gate = ((vsc_u16 >> 15) & 1).to(tl.float32)
             v_scale = (vsc_u16 & 0x7FFF).to(tl.float16, bitcast=True).to(tl.float32)
             v_mu = tl.load((base_ptr + VMU_OFF).to(tl.pointer_type(tl.float16)) + offs_d).to(tl.float32)
@@ -320,9 +322,9 @@ if HAVE_TRITON:
             elif IS_E8_V:
                 v_fp8 = _unpack_e8_2b_fp8(base_ptr + V_OFF, E8Off_ptr, D // 4, offs_t, offs_blk8, D)
             elif V_BITS == 2:
-                v_fp8 = _unpack_2b_alg_fp8(base_ptr + V_OFF, D // 4, offs_t, offs_d2)
+                v_fp8 = _unpack_2b_alg_fp8(base_ptr + V_OFF, D // 4, offs_t, offs_d2, D)
             else:
-                v_fp8 = _unpack_4b_lut_fp8(base_ptr + V_OFF, CB4_V_ptr, D // 2, offs_t, offs_d4)
+                v_fp8 = _unpack_4b_lut_fp8(base_ptr + V_OFF, CB4_V_ptr, D // 2, offs_t, offs_d4, D)
 
             # Rescale accumulator & apply Hopper FP8 Tensor Core PV + exact FP32 gated DC (Theorem 10b!)
             acc = acc * alpha[:, None]
@@ -333,7 +335,7 @@ if HAVE_TRITON:
             acc += tl.dot(pw_fp8, v_fp8, out_dtype=tl.float32) * pw_sc[:, None]
 
             dc_w = tl.sum(p * v_gate[None, :], axis=1)  # [BLOCK_H]
-            acc += dc_w[:, None] * v_mu[None, :]
+            acc += tl.where(dc_w[:, None] > 0.0, dc_w[:, None] * v_mu[None, :], 0.0)
 
             l_i = l_i * alpha + tl.sum(p, axis=1)
             m_i = m_new
@@ -463,25 +465,38 @@ if HAVE_TRITON:
 
         for blk_i in range(blk_start, blk_end):
             phys_blk = tl.load(BT_ptr + b_idx * stride_btb + blk_i).to(tl.int64)
+            tok_pos = blk_i * 64 + offs_t
+            valid_t = (tok_pos < seq_len) & (phys_blk >= 0)
+            phys_blk_safe = tl.maximum(phys_blk, 0)
             k_fp8 = tl.load(
-                K_ptr + phys_blk * stride_kb + h_idx * stride_kh + offs_t[:, None] * stride_kt + offs_d[None, :] * stride_kd
+                K_ptr + phys_blk_safe * stride_kb + h_idx * stride_kh + offs_t[:, None] * stride_kt + offs_d[None, :] * stride_kd
             )
-            k_sc = tl.load(KSc_ptr + phys_blk * stride_scb + h_idx * stride_sch + offs_t * stride_sct).to(tl.float32)
+            k_sc = tl.load(
+                KSc_ptr + phys_blk_safe * stride_scb + h_idx * stride_sch + offs_t * stride_sct,
+                mask=valid_t,
+                other=0.0,
+            ).to(tl.float32)
 
             s_raw = tl.dot(q_fp8, tl.trans(k_fp8), out_dtype=tl.float32)
             logits = (s_raw * q_sc[:, None]) * k_sc[None, :] * sm_scale
-            tok_pos = blk_i * 64 + offs_t
-            valid_t = tok_pos < seq_len
             logits = tl.where(valid_t[None, :], logits, -1e30)
 
             m_new = tl.maximum(m_i, tl.max(logits, axis=1))
-            alpha = tl.math.exp2((m_i - m_new) * _LOG2E)
-            p = tl.where(valid_t[None, :], tl.math.exp2((logits - m_new[:, None]) * _LOG2E), 0.0)
+            alpha = tl.where(m_new > -1e29, tl.math.exp2((m_i - m_new) * _LOG2E), 0.0)
+            p = tl.where(
+                valid_t[None, :] & (m_new[:, None] > -1e29),
+                tl.math.exp2((logits - m_new[:, None]) * _LOG2E),
+                0.0,
+            )
 
             v_fp8 = tl.load(
-                V_ptr + phys_blk * stride_kb + h_idx * stride_kh + offs_t[:, None] * stride_kt + offs_d[None, :] * stride_kd
+                V_ptr + phys_blk_safe * stride_kb + h_idx * stride_kh + offs_t[:, None] * stride_kt + offs_d[None, :] * stride_kd
             )
-            v_sc = tl.load(VSc_ptr + phys_blk * stride_scb + h_idx * stride_sch + offs_t * stride_sct).to(tl.float32)
+            v_sc = tl.load(
+                VSc_ptr + phys_blk_safe * stride_scb + h_idx * stride_sch + offs_t * stride_sct,
+                mask=valid_t,
+                other=0.0,
+            ).to(tl.float32)
 
             acc = acc * alpha[:, None]
             pw = p * v_sc[None, :]
@@ -556,28 +571,41 @@ if HAVE_TRITON:
 
         for blk_i in range(blk_start, blk_end):
             phys_blk = tl.load(BT_ptr + b_idx * stride_btb + blk_i).to(tl.int64)
+            tok_pos = blk_i * 64 + offs_t
+            valid_t = (tok_pos < seq_len) & (phys_blk >= 0)
+            phys_blk_safe = tl.maximum(phys_blk, 0)
             k_raw = tl.load(
-                K_ptr + phys_blk * stride_kb + h_idx * stride_kh + offs_t[:, None] * stride_kt + offs_d4[None, :] * stride_kd
+                K_ptr + phys_blk_safe * stride_kb + h_idx * stride_kh + offs_t[:, None] * stride_kt + offs_d4[None, :] * stride_kd
             )
             k_codes = tl.reshape(tl.join(k_raw & 15, (k_raw >> 4) & 15), (64, D))
             k_bf16 = tl.load(CB4_BF16_ptr + k_codes.to(tl.int32))
-            k_sc = tl.load(KSc_ptr + phys_blk * stride_scb + h_idx * stride_sch + offs_t * stride_sct).to(tl.float32)
+            k_sc = tl.load(
+                KSc_ptr + phys_blk_safe * stride_scb + h_idx * stride_sch + offs_t * stride_sct,
+                mask=valid_t,
+                other=0.0,
+            ).to(tl.float32)
 
             logits = tl.dot(q_bf16, tl.trans(k_bf16), out_dtype=tl.float32) * k_sc[None, :] * sm_scale
-            tok_pos = blk_i * 64 + offs_t
-            valid_t = tok_pos < seq_len
             logits = tl.where(valid_t[None, :], logits, -1e30)
 
             m_new = tl.maximum(m_i, tl.max(logits, axis=1))
-            alpha = tl.math.exp2((m_i - m_new) * _LOG2E)
-            p = tl.where(valid_t[None, :], tl.math.exp2((logits - m_new[:, None]) * _LOG2E), 0.0)
+            alpha = tl.where(m_new > -1e29, tl.math.exp2((m_i - m_new) * _LOG2E), 0.0)
+            p = tl.where(
+                valid_t[None, :] & (m_new[:, None] > -1e29),
+                tl.math.exp2((logits - m_new[:, None]) * _LOG2E),
+                0.0,
+            )
 
             v_raw = tl.load(
-                V_ptr + phys_blk * stride_kb + h_idx * stride_kh + offs_t[:, None] * stride_kt + offs_d4[None, :] * stride_kd
+                V_ptr + phys_blk_safe * stride_kb + h_idx * stride_kh + offs_t[:, None] * stride_kt + offs_d4[None, :] * stride_kd
             )
             v_codes = tl.reshape(tl.join(v_raw & 15, (v_raw >> 4) & 15), (64, D))
             v_bf16 = tl.load(CB4_BF16_ptr + v_codes.to(tl.int32))
-            v_sc = tl.load(VSc_ptr + phys_blk * stride_scb + h_idx * stride_sch + offs_t * stride_sct).to(tl.float32)
+            v_sc = tl.load(
+                VSc_ptr + phys_blk_safe * stride_scb + h_idx * stride_sch + offs_t * stride_sct,
+                mask=valid_t,
+                other=0.0,
+            ).to(tl.float32)
 
             acc = acc * alpha[:, None]
             pw = (p * v_sc[None, :]).to(tl.bfloat16)
@@ -612,9 +640,15 @@ def _get_sm_count(device: torch.device | None = None) -> int:
     return sm
 
 
+def _is_cuda_capturing(device: torch.device) -> bool:
+    return device.type == "cuda" and torch.cuda.is_current_stream_capturing()
+
+
 def _choose_splits(B: int, H_kv: int, max_seq_len: int, device: torch.device | None = None) -> int:
     """SM-aware adaptive Split-K: targets >= 4 waves across all GPU SMs (58 L4 / 132 H100 / 188 Blackwell)."""
     ctas = B * H_kv
+    if ctas <= 0:
+        return 1
     target_ctas = max(256, 4 * _get_sm_count(device))
     if ctas >= target_ctas:
         return 1
@@ -636,7 +670,8 @@ def _get_cb4_fp8(device: torch.device) -> torch.Tensor:
     t = _CB4_FP8_CACHE.get(device)
     if t is None:
         t = torch.tensor(LLOYD_MAX_CENTROIDS[4], device=device, dtype=torch.float32).to(torch.float8_e4m3fn)
-        _CB4_FP8_CACHE[device] = t
+        if not _is_cuda_capturing(device):
+            _CB4_FP8_CACHE[device] = t
     return t
 
 
@@ -644,7 +679,8 @@ def _get_cb4_bf16(device: torch.device) -> torch.Tensor:
     t = _CB4_BF16_CACHE.get(device)
     if t is None:
         t = torch.tensor(LLOYD_MAX_CENTROIDS[4], device=device, dtype=torch.bfloat16)
-        _CB4_BF16_CACHE[device] = t
+        if not _is_cuda_capturing(device):
+            _CB4_BF16_CACHE[device] = t
     return t
 
 
@@ -652,7 +688,8 @@ def _get_e8_off(device: torch.device) -> torch.Tensor:
     t = _E8_OFF_CACHE.get(device)
     if t is None:
         t = torch.tensor([0.11, 0.07, 0.05, 0.03, 0.02, 0.013, 0.007, 0.003], device=device, dtype=torch.float32)
-        _E8_OFF_CACHE[device] = t
+        if not _is_cuda_capturing(device):
+            _E8_OFF_CACHE[device] = t
     return t
 
 
@@ -660,7 +697,8 @@ def _get_s4d_lut_fp8(device: torch.device) -> torch.Tensor:
     t = _S4D_LUT_CACHE.get(device)
     if t is None:
         t = s4d_2b_lut_fp8(device=device)
-        _S4D_LUT_CACHE[device] = t
+        if not _is_cuda_capturing(device):
+            _S4D_LUT_CACHE[device] = t
     return t
 
 
@@ -687,10 +725,16 @@ def _decode_manifold_hopper_impl(
         raise ValueError("Fused 1-KB S4D LUT unpack targets 2-bit K/V")
 
     B, H_kv, G, D = q_rot.shape
+    if B == 0:
+        return torch.empty((0, H_kv, G, D), device=q_rot.device, dtype=torch.float16)
     sm_scale = (D ** -0.5) if scale is None else float(scale)
     layout = subblock_layout(D, config, sub_blk=SUB_BLOCK)
     if num_splits is None:
-        max_seq = int(seq_lens.max().item()) if B > 0 else 64
+        max_seq = (
+            int(block_tables.shape[1]) * SUB_BLOCK
+            if _is_cuda_capturing(q_rot.device)
+            else int(seq_lens.max().item())
+        )
         splits = _choose_splits(B, H_kv, max_seq, device=q_rot.device)
     else:
         splits = int(num_splits)
@@ -844,9 +888,15 @@ def decode_fp8_kv_hopper(
 ) -> torch.Tensor:
     """Matched Hopper FP8 Tensor Core KV decode baseline (256 B/h/t)."""
     B, H_kv, G, D = q.shape
+    if B == 0:
+        return torch.empty((0, H_kv, G, D), device=q.device, dtype=torch.float16)
     sm_scale = (D ** -0.5) if scale is None else float(scale)
     if num_splits is None:
-        max_seq = int(seq_lens.max().item()) if B > 0 else 64
+        max_seq = (
+            int(block_tables.shape[1]) * SUB_BLOCK
+            if _is_cuda_capturing(q.device)
+            else int(seq_lens.max().item())
+        )
         splits = _choose_splits(B, H_kv, max_seq, device=q.device)
     else:
         splits = int(num_splits)
@@ -909,9 +959,15 @@ def decode_tq4_bf16_hopper(
 ) -> torch.Tensor:
     """TurboQuant 4-bit dequant-to-BF16 baseline (132 B/h/t, BF16 Tensor Cores)."""
     B, H_kv, G, D = q.shape
+    if B == 0:
+        return torch.empty((0, H_kv, G, D), device=q.device, dtype=torch.float16)
     sm_scale = (D ** -0.5) if scale is None else float(scale)
     if num_splits is None:
-        max_seq = int(seq_lens.max().item()) if B > 0 else 64
+        max_seq = (
+            int(block_tables.shape[1]) * SUB_BLOCK
+            if _is_cuda_capturing(q.device)
+            else int(seq_lens.max().item())
+        )
         splits = _choose_splits(B, H_kv, max_seq, device=q.device)
     else:
         splits = int(num_splits)
