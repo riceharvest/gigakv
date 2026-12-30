@@ -5,10 +5,19 @@
 [![SGLang PR](https://img.shields.io/badge/SGLang-PR%20%2356384-1f77b4.svg)](https://github.com/sgl-project/sglang/pull/56384)
 [![llama.cpp PR](https://img.shields.io/badge/llama.cpp-PR%20%2334119-2ca02c.svg)](https://github.com/ggml-org/llama.cpp/pull/34119)
 [![xe-serve PR](https://img.shields.io/badge/xe--serve-PR%20%2399-0071c5.svg)](https://github.com/SergiioB/xe-serve/pull/99)
-[![Lean 4](https://img.shields.io/badge/Lean%204-10%20Theorems%20Verified-6f42c1.svg)](lean/ManifoldKV.lean)
+[![Lean 4](https://img.shields.io/badge/Lean%204-13%20Theorems%20Verified-6f42c1.svg)](lean/ManifoldKV.lean)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
-**ManifoldKV** is a formally verified (**10 machine-checked Lean 4 theorems**, `1,749` lines, `0 sorry`s), training-free, zero-calibration **2–5 bit paged KV-cache compressor** (`6.74×`–`2.98×` at `D=128`; `7.01×` at `D=512`) that beats OCP `MXFP4` and Blackwell `NVFP4` on 180/180 documents at 4-bit, beats `TurboQuant` (`+CS, _nc`) across **6 modern architectures from 1.7B to 31.3B spanning `D ∈ {128, 256, 512}`** (by up to **`19.7×` KL** on `Qwen3-30B-A3B`), beats official 1024-state Viterbi **`SealKV`** (`Dao-AILab/sealkv-kv-quant-inference`) by **`1.50×–1.61×` KL** at 2 bits (while avoiding SealKV's **`1,237×` MSE collapse** at `μ=+316` and hardcoded `D=128` limit), and runs **faster than native `FP8` KV** (`1.08×–2.22×`) up to **`B=1024`** (`16.8M` active KV tokens on 96 GB Blackwell `sm_120`, where BF16 OOMs) and **faster than BF16 FlashAttention-2** across all bit-widths in production vLLM serving.
+**ManifoldKV** is a formally verified (**13 machine-checked Lean 4 theorems**, `2,136` lines, `0 sorry`s), training-free, zero-calibration **2–5 bit paged KV-cache compressor** (`6.74×`–`2.98×` at `D=128`; `7.01×` at `D=512`) with a zero-fork stock `vLLM` V1 plugin, FULL CUDA-graph serving (`UNIFORM_SINGLE_TOKEN_DECODE` / `UNIFORM_BATCH`), and `0 B` default BF16 scratch even at `1M` context. It beats OCP `MXFP4` and Blackwell `NVFP4` on 180/180 documents at 4-bit, beats `TurboQuant` (`+CS, _nc`) across **6 modern architectures from 1.7B to 31.3B spanning `D ∈ {128, 256, 512}`** (by up to **`19.7×` KL** on `Qwen3-30B-A3B`), beats official 1024-state Viterbi **`SealKV`** (`Dao-AILab/sealkv-kv-quant-inference`) by **`1.50×–1.61×` KL** at 2 bits (while avoiding SealKV's **`1,237×` MSE collapse** at `μ=+316` and hardcoded `D=128` limit), and runs **faster than native `FP8` KV** (`1.08×–2.22×`) up to **`B=1024`** (`16.8M` active KV tokens on 96 GB Blackwell `sm_120`, where BF16 OOMs) and **faster than BF16 FlashAttention-2** across all bit-widths in production vLLM serving.
+
+---
+
+## What's New in ManifoldKV v4 / v5 (Long-Horizon Agent Serving & FULL CUDA Graphs)
+
+- **Asymmetric `manifold_4b_s4d2b` + `S4D-2b++` + online Value-Coherence `c_b*`:** pairs 4-bit Keys with 2-bit 4D `S4D-2b` lattice Values (`108 B/head/tok`, `4.74×` compression) plus 16-shape SWAR sign-XOR and coherence-aware Value scaling.
+- **APC-safe `P=16, M=4` Causal Anchor-Pages & FP64-Reanchored Dual-Band DC (Theorems 11–12):** bit-exact prefix caching at `P=16` token granularity with zero phase drift out to `900K+` context and a fused Triton `P=16` store kernel.
+- **Physical 2-Plane `Manifold-Nested` Auto-Demotion (Theorem 13) & NoPE Guard:** dynamically releases Plane-1 VRAM under KV pressure (`K4V4 -> K4V2` default cap via `VLLM_MANIFOLD_MAX_DEMOTE_TIER=k4v2`), automatically detects NoPE (`rope_theta == 0`) / high-gain post-QK-norm layers to enforce erasure-zeroing & `>=4b` Keys, and supports zero-GEMM `MANIFOLD_KV_ABSORBED_RV=1` co-design with [Frank](https://github.com/riceharvest/frank).
+- **FULL CUDA Graphs (`UNIFORM_BATCH`) & 1M-Context Scratch Hardening:** restores FULL CUDA graphs under `agent-parallel-longctx` (`130.8 / 451.4 / 1,257.8 / 1,825.0 tok/s` at `B=1, 4, 16, 32` — **`10.0–13.8×`** faster than pre-fix eager; **`45.3×`** faster at `B=4` with `UniSpec K=4`), drops `max_model_len=1_048_576` default BF16 history scratch from `2.00 GiB` to **`0 B`** (capped `<= 4–16 MiB` chunk-and-merge fallback), and sets `VLLM_MANIFOLD_LOCAL_TAIL=auto` with `max_num_seqs`-scaled tail/sink buffers.
 
 ---
 
@@ -35,7 +44,7 @@
   <img src="paper/figs/fig6_v3_highbatch_roofline.png" alt="ManifoldKV v3 High-Batch Roofline on L4 and Blackwell sm_120 plus Bias-316 Resilience Audit" width="100%">
 </p>
 
-- **10 Machine-Checked Lean 4 Theorems ([lean/ManifoldKV.lean](lean/ManifoldKV.lean), `1,749` lines, `0 sorry`s):** Formally proves structured-manifold Shannon-lower-bound violation over TurboQuant's $\mathbb{S}^{d-1}$ bound, strict Zador lattice hierarchy $C(E_8) < C(D_4) < C(A_2) < C(\mathbb{Z})$ over 2D `HayateQuant`, forward softmax $\mathrm{KL} \le \frac{3}{4}\mathrm{Var}_p(\epsilon)$, extreme-value long-context retrieval scaling, IEEE-754 FP16 vs. FP8/INT4 DC non-collapse (Theorem 5), native FP8-MMA Key & Value DC-bias immunity, and super-high-batch (`B ≥ 1024`) enterprise serving (`tail_dtype="fp8"`, APC/CP, RDMA PD-disaggregation, MTP rollback, Best-of-$N$ CoW).
+- **13 Machine-Checked Lean 4 Theorems ([lean/ManifoldKV.lean](lean/ManifoldKV.lean), `2,136` lines, `0 sorry`s):** Formally proves structured-manifold Shannon-lower-bound violation over TurboQuant's $\mathbb{S}^{d-1}$ bound, strict Zador lattice hierarchy $C(E_8) < C(D_4) < C(A_2) < C(\mathbb{Z})$ over 2D `HayateQuant`, forward softmax $\mathrm{KL} \le \frac{3}{4}\mathrm{Var}_p(\epsilon)$, extreme-value long-context retrieval scaling, IEEE-754 FP16 vs. FP8/INT4 DC non-collapse (Theorem 5), native FP8-MMA Key & Value DC-bias immunity, super-high-batch (`B ≥ 1024`) enterprise serving (`tail_dtype="fp8"`, APC/CP, RDMA PD-disaggregation, MTP rollback, Best-of-$N$ CoW), plus v4/v5 Theorems 11–13 (Dual-Band Dirichlet attenuation, `P=16` Causal Anchor-Page APC invariance, and 2-plane `Manifold-Nested` orthogonality/monotonicity).
 - **Hardware-Fast `S4D-2b` & Algebraic `E8` Voronoi (`1.7B → 31.3B`, `D ∈ {128, 256, 512}`):** At identical `76/148/292 B/head/tok` budgets (`6.74×/6.92×/7.01×`), `S4D-2b` packs 4 signed coordinates per byte with a 1-KB FP8 / 2-KB FP16 L1 LUT (zero Viterbi DP, zero runtime lattice reductions) — beating 8D `E8`, v2 scalar, `TurboQuant-2b` (by **`19.7×` KL** on `Qwen3-30B-A3B`), and official 1024-state Viterbi **`SealKV`** (`Dao-AILab/sealkv-kv-quant-inference`) by **`1.61×` KL** on `Qwen3-8B` (`0.02054` vs. `0.03300`) and **`1.50×` KL** on `Qwen3-30B-A3B` (`0.01869` vs. `0.02802`), while scaling natively to `Qwen3.8-27B` (`D=256`: `0.00712`, `-32.7%` vs. scalar) and `Gemma-4-31B-it` (`D=512`: `0.45601`, `-12.9%` vs. scalar) where SealKV is unsupported (`D=128` hardcoded) and avoiding SealKV's **`1,237×` MSE collapse** (`122.13` vs. `0.0988`) under `Qwen2.5`'s `μ=+316` bias.
 - **Native FP8-MMA & 4-Way Planar Decode Beating Native `FP8` up to `B=1024`:** Verified on NVIDIA L4 (`sm_89`, `0` register spills) and 96 GB Blackwell RTX PRO 6000 (`sm_120`, `0` `compute-sanitizer` errors, `0.056%–0.171%` error at `bias=+316/-190`), beating native `FP8` by **`1.08×–2.22×`** across every HBM-bound batch up to `B=1024, T=16K` (`16.8M` active KV tokens where BF16 OOMs even on 96 GB VRAM), plus **150 SHA-256 golden cross-engine conformance vectors** ([results/conformance_v2/manifest.json](results/conformance_v2/manifest.json)). Full ledger: [results/paper_v3_findings.md](results/paper_v3_findings.md).
 
@@ -159,155 +168,93 @@
 
 ---
 
-## Install & 30-Second Try (stock vLLM, no fork)
+## Install & Quickstart (Stock vLLM V1 — Zero Fork)
 
-`manifold-kv` is a pip-installable package with a vLLM V1 **out-of-tree general plugin**: it
-registers the `manifold_*` KV-cache dtypes on the vLLM you already have, so nothing has to be
-cloned, patched or rebuilt (unlike backends that ship as a vLLM fork).
+`manifold-kv` installs as a `vllm.general_plugins` out-of-tree plugin, auto-registering all `manifold_*` KV-cache dtypes on stock `vLLM` V1 with zero patches or forks:
 
 ```bash
-pip install "manifold-kv[vllm]"                                     # torch>=2.3 + stock vLLM >= 0.10
-manifold-kv-serve Qwen/Qwen3-4B-Instruct-2507 --kv-cache-dtype manifold_4b2b
+pip install -e ".[triton,vllm]"      # from source (v4/v5 full stack), or: pip install "manifold-kv[vllm]"
 ```
-
-That is the whole setup: the `manifold-kv-serve` console script validates the dtype, exports
-`MANIFOLD_KV=<preset>` and hands every other flag (`--port`, `--tensor-parallel-size`, ...)
-straight to `vllm serve`. `python -m manifold_kv.serve` is the same launcher, and
-`vllm serve ... --kv-cache-dtype manifold_4b2b` works directly once the package is installed,
-because `pyproject.toml` declares it in vLLM's `vllm.general_plugins` entry-point group.
-
-**How to try it**
 
 ```bash
-manifold-kv-serve --list-kv-cache-dtypes                                  # 1. byte accounting per preset
-manifold-kv-serve --dry-run Qwen/Qwen3-4B-Instruct-2507 --kv-cache-dtype manifold_4b2b   # 2. exact vllm command
-manifold-kv-serve Qwen/Qwen3-4B-Instruct-2507 --kv-cache-dtype manifold_4b2b             # 3. serve
-```
-
-Shipped presets (`D=128`, `B=64` v2 wire format; K and V bytes per head per token, versus
-512 B/head/token BF16 K+V). Bit widths need not match: `manifold_4b2b` spends 4 bits on Keys
-and 2 on Values.
-
-| `--kv-cache-dtype` | K bits | V bits | B/head/token | vs BF16 | bpw |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| `manifold_1b1b` | 1 | 1 | 44.0 | 11.64× | 1.375 |
-| `manifold_2b1b` | 2 | 1 | 60.0 | 8.53× | 1.875 |
-| `manifold_2b2b` | 2 | 2 | 76.0 | 6.74× | 2.375 |
-| `manifold_3b2b` | 3 | 2 | 92.0 | 5.57× | 2.875 |
-| `manifold_3b3b` | 3 | 3 | 108.0 | 4.74× | 3.375 |
-| **`manifold_4b2b`** | 4 | 2 | **108.0** | **4.74×** | **3.375** |
-| `manifold_4b3b` | 4 | 3 | 124.0 | 4.13× | 3.875 |
-| `manifold_4b4b` | 4 | 4 | 140.0 | 3.66× | 4.375 |
-| `manifold_5b4b_fp16` | 5 | 4 | 156.0 | 3.28× | 4.875 |
-| `manifold_5b5b_fp16` | 5 | 5 | 172.0 | 2.98× | 5.375 |
-
-`manifold_4b2b` is the asymmetric headline: the same 3.375 bit class as a symmetric
-K4V2-style baseline, but it spends the extra K bits where Keys actually need them.
-
-### Using it from Python
-
-```python
-import manifold_kv                      # PRESETS, ManifoldKVConfig, list_dtypes()
-import manifold_kv.plugin as plugin     # safe with no vLLM installed
-
-plugin.handlers()["manifold_4b2b"].bytes_per_head_per_token()   # 108.0
-plugin.page_geometry(num_kv_heads=8, dtype="manifold_4b2b")      # vLLM page layout in bytes
-plugin.register()                                                # what the entry point calls
-```
-
-Without vLLM installed, `import manifold_kv.plugin` and `register()` still succeed: `register()`
-returns a `RegistrationResult(vllm_available=False, registered=(), reason=...)` carrying the
-install hint, and prints it through `logging` instead of raising. With vLLM installed but no
-pluggable `register_kv_cache_dtype` hook, `register()` falls back to teaching vLLM's
-`STR_DTYPE_TO_TORCH_DTYPE` the `manifold_*` names so `--kv-cache-dtype manifold_4b2b` is
-accepted rather than `KeyError`-ing, and says so in `RegistrationResult.hook`.
-
-The package is pure Python plus an optional Triton extra (`pip install "manifold-kv[triton]"`);
-the pure-PyTorch reference path needs neither a GPU nor Triton.
-
----
-
-## Quickstart (Stock vLLM V1 Out-of-Tree Plugin — v4 / v5)
-
-Install directly against stock vLLM V1 (zero fork required):
-
-```bash
-pip install -e ".[triton,vllm]"
-```
-
-The `vllm.general_plugins` entry point auto-registers all `manifold_*` KV dtypes, including v4/v5 asymmetric `manifold_4b_s4d2b` (4-bit Keys + `S4D-2b` Values), APC-safe `P=16` Causal Anchor-Pages, FP64-reanchored Dual-Band DC, online Value-Coherence `c_b*`, physical 2-plane `K4V4 -> K4V2` Auto-Demotion, absorbed `R_v`, and NoPE / high-gain Erasure-Zeroing.
-
-```bash
-# Recommended stock-vLLM serving with APC (`manifold_4b_s4d2b`)
-vllm serve <model> \
+# 1. Recommended stock-vLLM serving with APC (asymmetric 4b Keys + S4D-2b Values)
+vllm serve Qwen/Qwen3-4B-Instruct-2507 \
   --kv-cache-dtype manifold_4b_s4d2b \
   --enable-prefix-caching
 
-# Or launch with the agent-parallel-longctx profile (P=16 APC, Dual-Band DC,
-# Value-Coherence, L0 key guard, and physical 2-plane Auto-Demotion capped at K4V2)
+# 2. Parallel long-context agent profile (P=16 APC, Dual-Band DC, Value-Coherence,
+#    L0/NoPE guards, FULL CUDA graphs, physical 2-plane Auto-Demotion capped at K4V2)
 MANIFOLD_KV_PROFILE=agent-parallel-longctx \
 VLLM_MANIFOLD_AUTO_DEMOTE=1 \
 VLLM_MANIFOLD_MAX_DEMOTE_TIER=k4v2 \
-manifold-kv-serve <model> --enable-prefix-caching
+manifold-kv-serve Qwen/Qwen3-4B-Instruct-2507 --enable-prefix-caching
 
-# Pairing with Frank weight quantization + zero-GEMM absorbed R_v
+# 3. Full stack with Frank weights (zero-GEMM absorbed R_v) + UniSpec drafting
 MANIFOLD_KV_PROFILE=agent-parallel-longctx \
 MANIFOLD_KV_ABSORBED_RV=1 \
-vllm serve <frank-checkpoint> \
+vllm serve /path/to/frank-checkpoint \
   --quantization frank --load-format frank \
   --kv-cache-dtype manifold_4b_s4d2b \
   --enable-prefix-caching
+
+# Inspect preset byte budgets or preview the resolved vllm command
+manifold-kv-serve --list-kv-cache-dtypes
+manifold-kv-serve --dry-run Qwen/Qwen3-4B-Instruct-2507 --kv-cache-dtype manifold_4b_s4d2b
 ```
 
-Key v4/v5 controls:
-- `MANIFOLD_KV_PROFILE=agent-parallel-longctx`: enables `manifold_4b_s4d2b`, `VLLM_MANIFOLD_ANCHOR_PAGE_16=1`, `VLLM_MANIFOLD_DUAL_BAND_DC=1`, `VLLM_MANIFOLD_VALUE_COHERENCE=1`, `VLLM_MANIFOLD_AUTO_DEMOTE=1`, and `VLLM_MANIFOLD_MAX_DEMOTE_TIER=k4v2` (keeps Keys at 4-bit by default; set `VLLM_MANIFOLD_ALLOW_K2_DEMOTE=1` for emergency `K2V2`).
+### Shipped KV Presets (`D=128`, vs `512 B/head/tok` BF16 K+V)
+
+| `--kv-cache-dtype` | K / V Format | B/head/token | vs BF16 | bpw | Notes |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| `manifold_1b1b` | 1b / 1b | `44.0` | `11.64×` | `1.375` | Extreme capacity |
+| `manifold_2b1b` | 2b / 1b | `60.0` | `8.53×` | `1.875` | Ultra-dense asymmetric |
+| `manifold_2b2b` | 2b / 2b | `76.0` | `6.74×` | `2.375` | Scalar 2-bit baseline |
+| `manifold_s4d_2b2b` | S4D-2b / S4D-2b | `76.0` | `6.74×` | `2.375` | 4D lattice (`1.5–1.6×` better KL than SealKV) |
+| `manifold_3b2b` | 3b / 2b | `92.0` | `5.57×` | `2.875` | Asymmetric 3b/2b |
+| `manifold_3b3b` | 3b / 3b | `108.0` | `4.74×` | `3.375` | Symmetric 3-bit |
+| `manifold_4b2b` | 4b / 2b | `108.0` | `4.74×` | `3.375` | Asymmetric 4b Keys / 2b scalar Values |
+| **`manifold_4b_s4d2b`** | **4b / S4D-2b** | **`108.0`** | **`4.74×`** | **`3.375`** | **Recommended default (`agent-parallel-longctx`)** |
+| `manifold_4b3b` | 4b / 3b | `124.0` | `4.13×` | `3.875` | High-fidelity asymmetric |
+| `manifold_4b4b` | 4b / 4b | `140.0` | `3.66×` | `4.375` | Lossless 4-bit (matches BF16 on RULER 32K) |
+| `manifold_5b4b_fp16` | 5b / 4b | `156.0` | `3.28×` | `4.875` | Near-exact asymmetric |
+| `manifold_5b5b_fp16` | 5b / 5b | `172.0` | `2.98×` | `5.375` | Beats per-token FP8 on 5/6 models |
+
+### Key v4 / v5 Controls & Python API
+
+- `MANIFOLD_KV_PROFILE=agent-parallel-longctx`: enables `manifold_4b_s4d2b`, `VLLM_MANIFOLD_ANCHOR_PAGE_16=1`, `VLLM_MANIFOLD_DUAL_BAND_DC=1`, `VLLM_MANIFOLD_VALUE_COHERENCE=1`, `VLLM_MANIFOLD_AUTO_DEMOTE=1`, and `VLLM_MANIFOLD_MAX_DEMOTE_TIER=k4v2` (set `VLLM_MANIFOLD_ALLOW_K2_DEMOTE=1` for emergency `K2V2`).
 - `MANIFOLD_KV_ABSORBED_RV=1`: skips online Value/Output rotation GEMMs when `R_v` is pre-folded into `W_V`/`W_O` (e.g., Frank).
-- **1M-Context Scratch & KV-Budget Hardening:** default direct compressed prefill allocates **`0 B`** of BF16 history scratch even at `max_model_len = 1_048_576`; any fallback dequant slab is strictly capped to `<= min(max_num_batched_tokens, 4096)` tokens (`<= 4–16 MiB` vs `2–4 GiB`) with online-softmax chunk-and-merge. `VLLM_MANIFOLD_LOCAL_TAIL=auto` conditionally enables the tail ring only for 2-bit/3-bit presets and scales tail/sink/sink-map buffers to `max_num_seqs` + active dtype only.
-- NoPE / High-Gain Erasure-Zeroing Guard: automatically detects NoPE (`rope_theta == 0`) or high-gain post-QK-norm layers, skips fast-band phase ALU, enforces exact erasure-zeroing scales, and locks global NoPE Keys at `>=4b`.
+- `VLLM_MANIFOLD_LOCAL_TAIL=auto`: enables the local tail ring only where needed (2b/3b, spec-decode, or auto-demote) and scales tail/sink/sink-map buffers to `max_num_seqs` + active dtype only; default direct compressed prefill uses **`0 B`** BF16 history scratch even at `max_model_len=1_048_576`.
+- `VLLM_MANIFOLD_VALUE_SCALE=proj_exact`: optional override for sparse-global hybrid models with low Value coherence.
 
----
+```python
+import manifold_kv                      # PRESETS, ManifoldKVConfig, list_dtypes()
+import manifold_kv.plugin as plugin     # safe to import even without vLLM installed
 
-## Quickstart (vLLM v1)
-
-Install or check out the in-tree vLLM v1 PR ([`vllm-project/vllm#72859`](https://github.com/vllm-project/vllm/pull/72859) / [`riceharvest/vllm@feat/manifold-kv`](https://github.com/riceharvest/vllm/tree/feat/manifold-kv)), then pass `--kv-cache-dtype`:
-
-```bash
-# Lossless 4-bit (3.66× KV compression, +12%–22% faster than BF16 FA2 on RTX 3060)
-vllm serve Qwen/Qwen3-4B-Instruct-2507 \
-  --kv-cache-dtype manifold_4b4b
-
-# Maximum-capacity 2-bit (6.74× KV compression, 2.9×–7.3× lower KL than KIVI-2b)
-vllm serve Qwen/Qwen3-4B-Instruct-2507 \
-  --kv-cache-dtype manifold_2b2b
-
-# Near-exact 5-bit (2.98× KV compression, beats per-token FP8 on 5/6 models)
-vllm serve Qwen/Qwen3-4B-Instruct-2507 \
-  --kv-cache-dtype manifold_5b5b_fp16
-
-# Optional: sparse-global hybrid models (e.g., LFM3, Qwen3.5) with low Value coherence
-VLLM_MANIFOLD_VALUE_SCALE=proj_exact vllm serve Qwen/Qwen3.5-4B \
-  --kv-cache-dtype manifold_2b2b
+plugin.handlers()["manifold_4b_s4d2b"].bytes_per_head_per_token()   # 108.0
+plugin.page_geometry(num_kv_heads=8, dtype="manifold_4b_s4d2b")     # vLLM page layout in bytes
+plugin.register()                                                   # auto-invoked by vLLM entry point
 ```
 
-### Running the Test Suite & Benchmarks
+<details>
+<summary><b>In-Tree vLLM PR Branch (<code>vllm-project/vllm#72859</code>)</b></summary>
+
+If running the in-tree vLLM PR (`riceharvest/vllm@feat/manifold-kv`), pass `--kv-cache-dtype manifold_{2b2b,s4d_2b2b,4b4b,5b5b_fp16}` directly to `vllm serve` without installing the out-of-tree plugin.
+
+</details>
+
+### Running Tests, Lean Proofs & Benchmarks
 
 ```bash
-# 1. Automated vLLM v1 unit, parity, monotonicity & BlockPool-tail tests (CUDA or XPU)
-pytest -q tests/v1/attention/test_manifold_attn.py
+# 1. Automated package, codec, Triton-parity, v4/v5 & vLLM plugin tests (176 CUDA + 18 CPU wiring)
+pytest -q tests/test_vllm_plugin_ops.py tests/test_v4_vllm.py tests/test_v4_codec.py tests/test_v4_prod_wiring.py
 
-# 2. Mechanically verify Proposition 1–3 real-arithmetic identities in Lean 4
+# 2. Mechanically verify all 13 theorems (2,136 lines, 0 sorrys) in Lean 4
 cd lean && lake build
 
-# 3. Reproduce the 6-model bit-exact offline rate-distortion & SKVQ/ablation suite
+# 3. Reproduce offline rate-distortion, RTX 3060 serving, 13-task RULER 32K, & figures
 python scripts/eval_round8_skvq_and_abl.py
-
-# 4. Reproduce RTX 3060 CUDA serving (Table 5)
 python scripts/bench_vllm_cuda_qwen3_4b_rtx3060.py --gpu-mem 0.85 --max-num-seqs 16
-
-# 5. Reproduce full 13-task official RULER 32K in vLLM (Table 4)
 python scripts/eval_ruler13_vllm_r8.py --model Qwen/Qwen3-4B-Instruct-2507 --kv-dtype manifold_2b2b --ctx-len 32768
-
-# 6. Reproduce all 4 publication figures
 python scripts/make_figures_v2.py
 ```
 
@@ -318,23 +265,27 @@ python scripts/make_figures_v2.py
 ```text
 manifold-kv/
 ├── pyproject.toml            # distribution `manifold-kv`, console script, vLLM general plugin
-├── manifold_kv/              # pip-installable v2 package (codec, Triton kernels, vLLM plugin)
-│   ├── layout.py             # PRESETS, byte layout / bit packing (v2 B=64 format)
-│   ├── codec.py              # encode / decode / dequant_torch + FP16-DC gate helpers
-│   ├── kernels.py            # portable Triton unpack/decode + pure-PyTorch fallbacks
+├── manifold_kv/              # pip-installable package (v2–v5 codecs, Triton/Hopper kernels, vLLM plugin)
+│   ├── layout.py             # 12 PRESETS, byte layout / bit packing (B=64 & P=16 Anchor-Page)
+│   ├── codec.py              # encode / decode / Dual-Band DC / Value-Coherence / 2-plane Nested
+│   ├── lattice.py            # algebraic E8 Voronoi & S4D-2b / S4D-2b++ 16-shape SWAR codecs
+│   ├── kernels.py            # fused Triton store/unpack/split-K decode + PyTorch fallbacks
+│   ├── kernels_hopper.py     # sm_89+ / sm_90 / sm_120 FP8-MMA decode kernels
+│   ├── conformance.py        # 150 SHA-256 golden cross-engine conformance vectors
 │   ├── plugin.py             # registers manifold_* as vLLM kv_cache_dtypes
-│   ├── vllm_backend.py       # vLLM V1 backend scaffolding & page geometry
-│   └── serve.py              # `manifold-kv-serve` launcher
-├── tests/                    # package, codec, Triton-parity and plugin tests
+│   ├── vllm_backend.py       # vLLM V1 page geometry & metadata helpers
+│   ├── vllm_attn_backend.py  # full vLLM V1 attention backend (FULL CGs, auto-demote, 0 B 1M-ctx)
+│   ├── vllm_ops.py           # cached rotations, absorbed R_v, Triton P=16 store & tail flush ops
+│   └── serve.py              # `manifold-kv-serve` CLI launcher
+├── tests/                    # codec, lattice, conformance, Hopper, v4/v5 & vLLM plugin tests
 ├── paper/
-│   ├── main.pdf              # Full 18-page technical paper
-│   ├── main.tex              # LaTeX source
-│   ├── refs.bib              # Bibliography
-│   └── figs/                 # Publication PDF & PNG figures (Figs. 1–4)
+│   ├── main.pdf              # Full technical paper (v1–v3 + proofs)
+│   ├── main.tex              # LaTeX source & refs.bib
+│   └── figs/                 # Publication PDF & PNG figures (Figs. 1–8)
 ├── lean/
-│   └── ManifoldKV.lean       # Lean 4 machine-checked proofs (zero sorrys)
+│   └── ManifoldKV.lean       # 13 machine-checked Lean 4 theorems (2,136 lines, 0 sorrys)
 ├── scripts/                  # Offline eval, vLLM serving, 13-task RULER, & figure scripts
-├── results/                  # Reproducible JSON benchmark outputs (Tables 1–8)
+├── results/                  # Reproducible JSON benchmark outputs & conformance vectors
 └── LICENSE                   # Apache-2.0
 ```
 
