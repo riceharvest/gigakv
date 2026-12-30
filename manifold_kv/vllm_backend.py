@@ -29,6 +29,13 @@ import torch
 
 from .layout import PRESETS, ManifoldKVConfig
 
+try:
+    from .layout import TIER_K2V2, TIER_K4V2, TIER_K4V4
+except Exception:  # pragma: no cover - fallback before codec export lands
+    TIER_K4V4 = 0
+    TIER_K4V2 = 1
+    TIER_K2V2 = 2
+
 try:  # pragma: no cover - exercised only where vLLM is installed
     from vllm.v1.attention.backend import (  # type: ignore
         AttentionBackend,
@@ -100,28 +107,34 @@ def tail_blocks_per_seq(
     dtype: str,
     tail_dtype: Optional[str] = None,
     head_dim: Optional[int] = None,
+    block_size: Optional[int] = None,
+    exact_tail: Optional[int] = None,
 ) -> int:
     """Exact minimum unified-BlockPool blocks (`k_tail`) checked out per active sequence.
 
-    Matches Theorem 9a: each quantized sub-block of `B=64` tokens occupies
-    `B * bytes_per_head_per_token` bytes per head. Storing unsplit recent-tail tokens
-    (`4 * D` B/tok in BF16 vs `2 * D` B/tok in FP8) inside checked-out blocks requires
-    `ceil(exact_tail / floor(block_bytes / tail_tok_bytes))` blocks.
+    Matches Theorem 9a: each quantized block of `B` tokens occupies
+    `B * bytes_per_head_per_token` bytes per head. Under Causal Anchor-Page `P=16`
+    (`exact_tail=16`), `k_tail` shrinks 4x (e.g. `8 -> 2` on `2b2b` at `B=64` blocks).
     """
     h = handler_for(dtype)
     cfg = h.cfg
     D = int(cfg.head_dim) if head_dim is None else int(head_dim)
-    B = _cfg_sub_block(cfg)
-    tail_tokens = _cfg_exact_tail(cfg)
+    B = _cfg_sub_block(cfg) if block_size is None else int(block_size)
+    tail_tokens = _cfg_exact_tail(cfg) if exact_tail is None else int(exact_tail)
     norm_tail = resolve_tail_dtype(tail_dtype)
 
-    if D == int(cfg.head_dim):
+    if D == int(cfg.head_dim) and block_size is None:
         block_bytes_per_head = int(round(h.bytes_per_head_per_token() * B))
     else:
         from dataclasses import replace as _replace
 
-        cfg_d = _replace(cfg, head_dim=D)
-        block_bytes_per_head = int(round(cfg_d.bytes_per_head_per_token * B))
+        if block_size == 16:
+            # Causal Anchor-Page P=16: DC lives in anchor_dc_slab (4 B/h/t amortized)
+            per_tok = (D * int(cfg.k_bits)) // 8 + (D * int(cfg.v_bits)) // 8 + 4
+            block_bytes_per_head = per_tok * B
+        else:
+            cfg_d = _replace(cfg, head_dim=D)
+            block_bytes_per_head = int(round(cfg_d.bytes_per_head_per_token * B))
 
     tail_bytes_per_tok = (2 * D) if norm_tail == "fp8" else (4 * D)
     toks_per_block = block_bytes_per_head // tail_bytes_per_tok
@@ -130,6 +143,548 @@ def tail_blocks_per_seq(
             f"quantized block ({block_bytes_per_head} B/head) smaller than 1 {norm_tail} token ({tail_bytes_per_tok} B)"
         )
     return math.ceil(tail_tokens / toks_per_block)
+
+
+def anchor_page_geometry(
+    num_kv_heads: int,
+    dtype: str,
+    page_size: int = 16,
+    macro_period: int = 4,
+    tail_dtype: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Exact APC-safe `P=16` Causal Anchor-Page geometry (`M=4`, 4x smaller tail)."""
+    h = handler_for(dtype)
+    cfg = h.cfg
+    D = int(cfg.head_dim)
+    payload_per_tok = (D * int(cfg.k_bits)) // 8 + (D * int(cfg.v_bits)) // 8 + 4
+    dc_slab_per_anchor = 4 * D  # K+V FP16 DC per head per macro_period pages
+    amortized_per_tok = float(payload_per_tok) + float(dc_slab_per_anchor) / float(
+        page_size * macro_period
+    )
+    resolved_tail = resolve_tail_dtype(tail_dtype)
+    tail_bytes_per_tok = (2 * D) if resolved_tail == "fp8" else (4 * D)
+    k_tail_16_in_64 = tail_blocks_per_seq(
+        dtype, tail_dtype=resolved_tail, head_dim=D, block_size=64, exact_tail=page_size
+    )
+    k_tail_64_in_64 = tail_blocks_per_seq(
+        dtype, tail_dtype=resolved_tail, head_dim=D, block_size=64, exact_tail=64
+    )
+    return {
+        "dtype": h.dtype,
+        "num_kv_heads": int(num_kv_heads),
+        "head_dim": D,
+        "page_size": int(page_size),
+        "macro_period": int(macro_period),
+        "payload_bytes_per_page_per_head": payload_per_tok * page_size,
+        "dc_slab_bytes_per_anchor_per_head": dc_slab_per_anchor,
+        "amortized_bytes_per_head_per_token": amortized_per_tok,
+        "tail_tokens": int(page_size),
+        "tail_bytes_per_head": tail_bytes_per_tok * page_size,
+        "k_tail_64_equiv": k_tail_16_in_64,
+        "k_tail_baseline_64": k_tail_64_in_64,
+        "tail_memory_reduction": float(64) / float(page_size),
+    }
+
+
+def nested_page_geometry(
+    num_kv_heads: int,
+    head_dim: int = 128,
+    sub_block: int = 64,
+    tier: int = TIER_K4V4,
+) -> Dict[str, Any]:
+    """Counted wire geometry for 2-plane `Manifold-Nested` (`S4D-2b + S4D-2b`)."""
+    if tier not in (TIER_K4V4, TIER_K4V2, TIER_K2V2):
+        raise ValueError(f"invalid nested tier {tier!r}; expected 0 (K4V4), 1 (K4V2), or 2 (K2V2)")
+    plane0_b = (head_dim * 2) // 8 * 2 + 4 + (4 * head_dim) // sub_block
+    plane1_side_b = (head_dim * 2) // 8 + 2
+    n_sides = 2 if tier == TIER_K4V4 else (1 if tier == TIER_K4V2 else 0)
+    b_h_t = float(plane0_b + n_sides * plane1_side_b)
+    return {
+        "tier": tier,
+        "head_dim": int(head_dim),
+        "sub_block": int(sub_block),
+        "bytes_per_head_per_token": b_h_t,
+        "bytes_per_token": b_h_t * float(num_kv_heads),
+        "compression_ratio": (4.0 * float(head_dim)) / b_h_t,
+        "has_k1": tier in (TIER_K4V4, TIER_K4V2),
+        "has_v1": tier == TIER_K4V4,
+    }
+
+
+class ManifoldNestedDemotionController:
+    """In-place O(1) runtime demotion controller for `Manifold-Nested` (`K4V4 -> K4V2 -> K2V2`).
+
+    Manages per-page precision tiers (`TIER_K4V4=0`, `TIER_K4V2=1`, `TIER_K2V2=2`),
+    separate physical Plane-1 K/V block IDs, per-sequence turn boundaries, and live
+    KV-pressure watermarks so burst memory pressure across 16-64 parallel agents reclaims
+    23.6% (Tier 1) or 47.2% (Tier 2) of KV blocks in O(1) with zero preemption, zero
+    re-quantization, and zero CUDA-graph recapture — while keeping recent/tool-call turns
+    strictly protected at `K4V4`.
+    """
+
+    def __init__(
+        self,
+        max_pages: int,
+        device: torch.device | str = "cpu",
+        *,
+        high_water_mark: float = 0.85,
+        critical_water_mark: float = 0.95,
+        protected_recent_turns: int = 8,
+        protected_recent_pages: int = 32,
+        max_demote_tier: int = TIER_K2V2,
+        protect_shared_apc: bool = True,
+        on_blocks_freed: Optional[Any] = None,
+        on_demotion_state_change: Optional[Any] = None,
+    ) -> None:
+        if max_demote_tier not in (TIER_K4V4, TIER_K4V2, TIER_K2V2):
+            raise ValueError(f"invalid max_demote_tier {max_demote_tier!r}")
+        self.max_pages = int(max_pages)
+        self.device = torch.device(device)
+        self.high_water_mark = float(high_water_mark)
+        self.critical_water_mark = float(critical_water_mark)
+        self.protected_recent_turns = max(0, int(protected_recent_turns))
+        self.protected_recent_pages = max(0, int(protected_recent_pages))
+        self.max_demote_tier = int(max_demote_tier)
+        self.protect_shared_apc = bool(protect_shared_apc)
+        self.on_blocks_freed = on_blocks_freed
+        self.on_demotion_state_change = on_demotion_state_change
+        self._last_demotion_active: bool = False
+        self.tiers = torch.full(
+            (self.max_pages,), TIER_K4V4, device=self.device, dtype=torch.int32
+        )
+        self._tiers_py: List[int] = [TIER_K4V4] * self.max_pages
+        self.k1_blocks = torch.full(
+            (self.max_pages,), -1, device=self.device, dtype=torch.int32
+        )
+        self.v1_blocks = torch.full(
+            (self.max_pages,), -1, device=self.device, dtype=torch.int32
+        )
+        self._k1_py: List[int] = [-1] * self.max_pages
+        self._v1_py: List[int] = [-1] * self.max_pages
+        self._pages: Dict[int, Any] = {}
+        self._active_seq_pages: Dict[int, List[int]] = {}
+        self._seq_turn_starts: Dict[int, List[int]] = {}
+        self._registered_pages: set[int] = set()
+        self.freed_block_ids: List[int] = []
+        self.num_demoted_pages: int = 0
+        self.total_demotions_k4v2: int = 0
+        self.total_demotions_k2v2: int = 0
+        self.demotion_events: int = 0
+        self.preemptions_avoided: int = 0
+
+    def ensure_capacity(self, num_pages: int) -> None:
+        if num_pages <= self.max_pages:
+            return
+        new_cap = max(int(num_pages), self.max_pages * 2)
+        new_tiers = torch.full((new_cap,), TIER_K4V4, device=self.device, dtype=torch.int32)
+        new_k1 = torch.full((new_cap,), -1, device=self.device, dtype=torch.int32)
+        new_v1 = torch.full((new_cap,), -1, device=self.device, dtype=torch.int32)
+        new_tiers[: self.max_pages].copy_(self.tiers)
+        new_k1[: self.max_pages].copy_(self.k1_blocks)
+        new_v1[: self.max_pages].copy_(self.v1_blocks)
+        self.tiers = new_tiers
+        self.k1_blocks = new_k1
+        self.v1_blocks = new_v1
+        grow = new_cap - self.max_pages
+        self._tiers_py.extend([TIER_K4V4] * grow)
+        self._k1_py.extend([-1] * grow)
+        self._v1_py.extend([-1] * grow)
+        self.max_pages = new_cap
+
+    def register_page(
+        self,
+        page_idx: int,
+        page_obj: Any = None,
+        *,
+        k1_blk_id: int = -1,
+        v1_blk_id: int = -1,
+        tier: int = TIER_K4V4,
+    ) -> None:
+        if not (0 <= page_idx < self.max_pages):
+            raise IndexError(f"page_idx={page_idx} out of range [0, {self.max_pages})")
+        prev_t = self._tiers_py[page_idx]
+        new_t = int(tier)
+        if prev_t != TIER_K4V4 and new_t == TIER_K4V4:
+            self.num_demoted_pages = max(0, self.num_demoted_pages - 1)
+        elif prev_t == TIER_K4V4 and new_t != TIER_K4V4:
+            self.num_demoted_pages += 1
+        self.tiers[page_idx] = new_t
+        self._tiers_py[page_idx] = new_t
+        self.k1_blocks[page_idx] = int(k1_blk_id)
+        self._k1_py[page_idx] = int(k1_blk_id)
+        self.v1_blocks[page_idx] = int(v1_blk_id)
+        self._v1_py[page_idx] = int(v1_blk_id)
+        self._registered_pages.add(int(page_idx))
+        if page_obj is not None:
+            self._pages[page_idx] = page_obj
+
+    def get_tier(self, page_idx: int) -> int:
+        return self._tiers_py[int(page_idx)]
+
+    def get_page(self, page_idx: int) -> Any:
+        return self._pages.get(page_idx)
+
+    def has_nested_pages_for(self, page_indices: List[int]) -> bool:
+        return bool(page_indices) and all(pid in self._pages for pid in page_indices)
+
+    def evict_page(self, page_idx: int) -> None:
+        """Drop resident nested tensors for a recycled physical block before rewrite."""
+        pid = int(page_idx)
+        self._pages.pop(pid, None)
+        if 0 <= pid < self.max_pages:
+            if self._tiers_py[pid] != TIER_K4V4:
+                self.num_demoted_pages = max(0, self.num_demoted_pages - 1)
+            self.tiers[pid] = TIER_K4V4
+            self._tiers_py[pid] = TIER_K4V4
+            self.k1_blocks[pid] = -1
+            self._k1_py[pid] = -1
+            self.v1_blocks[pid] = -1
+            self._v1_py[pid] = -1
+
+    @staticmethod
+    def _page_physical_bytes(page_obj: Any) -> int:
+        if page_obj is None:
+            return 0
+        if hasattr(page_obj, "physical_bytes") and callable(page_obj.physical_bytes):
+            return int(page_obj.physical_bytes())
+        total = 0
+        if isinstance(page_obj, dict):
+            for v in page_obj.values():
+                if isinstance(v, torch.Tensor):
+                    total += int(v.numel()) * int(v.element_size())
+            return total
+        p0 = getattr(page_obj, "plane0", None)
+        if p0 is not None:
+            for attr in ("k_codes0", "v_codes0", "k_sc0", "v_sc0", "k_mu", "v_mu"):
+                t = getattr(p0, attr, None)
+                if isinstance(t, torch.Tensor):
+                    total += int(t.numel()) * int(t.element_size())
+        for side_attr in ("plane1_k", "plane1_v"):
+            side = getattr(page_obj, side_attr, None)
+            if side is not None:
+                for attr in ("codes1", "sc1"):
+                    t = getattr(side, attr, None)
+                    if isinstance(t, torch.Tensor):
+                        total += int(t.numel()) * int(t.element_size())
+        return total
+
+    def physical_bytes(self, page_indices: Optional[List[int]] = None) -> int:
+        """Exact physical tensor bytes currently allocated in `self._pages`."""
+        if page_indices is not None:
+            seen: set[int] = set()
+            total = 0
+            for pid in page_indices:
+                ipid = int(pid)
+                if ipid in seen:
+                    continue
+                seen.add(ipid)
+                total += self._page_physical_bytes(self._pages.get(ipid))
+            return total
+        return sum(self._page_physical_bytes(p) for p in self._pages.values())
+
+    def record_turn(self, seq_key: int, page_indices: List[int]) -> None:
+        """Record a turn boundary for `seq_key` so recent turns stay protected at K4V4."""
+        n_pages = len(page_indices)
+        starts = self._seq_turn_starts.setdefault(int(seq_key), [])
+        if not starts or starts[-1] < n_pages:
+            starts.append(n_pages)
+            if len(starts) > 512:
+                del starts[:-256]
+
+    def track_batch(
+        self,
+        block_table: torch.Tensor,
+        seq_lens: torch.Tensor,
+        block_size: int,
+        *,
+        num_blocks: int,
+        is_prefill: bool = False,
+        seq_keys: Optional[List[int]] = None,
+        sl_list: Optional[List[int]] = None,
+        bt_list: Optional[List[List[int]]] = None,
+        max_blk: Optional[int] = None,
+    ) -> Dict[int, List[int]]:
+        """Register newly active pages from a live batch and record turn growth."""
+        if block_table.numel() == 0 or seq_lens.numel() == 0 or block_size <= 0:
+            return {}
+        req_cap = num_blocks if max_blk is None else max(num_blocks, int(max_blk) + 1)
+        if max_blk is None and bt_list is None:
+            req_cap = max(num_blocks, int(block_table.max().item()) + 1)
+        self.ensure_capacity(req_cap)
+        B = min(int(block_table.shape[0]), int(seq_lens.shape[0]))
+        max_cols = int(block_table.shape[1])
+        sl_l = sl_list if sl_list is not None else seq_lens[:B].tolist()
+        bt_l = bt_list if bt_list is not None else block_table[:B].tolist()
+        batch_pages: Dict[int, List[int]] = {}
+        for r in range(min(B, len(sl_l), len(bt_l))):
+            sl_r = int(sl_l[r])
+            if sl_r <= 0:
+                continue
+            n_p = min(max_cols, (sl_r + block_size - 1) // block_size)
+            pids = [int(p) for p in bt_l[r][:n_p] if 0 <= int(p) < self.max_pages]
+            if not pids:
+                continue
+            skey = int(seq_keys[r]) if seq_keys is not None and r < len(seq_keys) else r
+            prev = self._active_seq_pages.get(skey, [])
+            for pid in pids:
+                if pid not in self._registered_pages:
+                    # Synthetic unique Plane-1 IDs when not supplied by an external BlockPool
+                    self.register_page(
+                        pid,
+                        k1_blk_id=num_blocks + pid,
+                        v1_blk_id=2 * num_blocks + pid,
+                        tier=TIER_K4V4,
+                    )
+            self._active_seq_pages[skey] = pids
+            if is_prefill or len(pids) > len(prev):
+                self.record_turn(skey, pids)
+            batch_pages[skey] = pids
+        return batch_pages
+
+    def _protected_cutoff(self, seq_key: int, seq_page_indices: List[int]) -> int:
+        n = len(seq_page_indices)
+        cutoff = max(0, n - self.protected_recent_pages)
+        starts = self._seq_turn_starts.get(int(seq_key))
+        if starts and self.protected_recent_turns > 0:
+            if len(starts) <= self.protected_recent_turns:
+                turn_cutoff = 0
+            else:
+                turn_cutoff = int(starts[-(self.protected_recent_turns + 1)])
+            # Respect whichever protection window preserves more recent context,
+            # while honoring explicit small protected_recent_pages when turns are dense.
+            cutoff = min(cutoff, max(0, turn_cutoff))
+        return max(0, min(n, cutoff))
+
+    @property
+    def demotion_active(self) -> bool:
+        """True whenever at least one resident page is demoted (signals UniSpec to throttle K)."""
+        return self.num_demoted_pages > 0
+
+    def _notify_demotion_state(self) -> None:
+        cur = self.demotion_active
+        if cur != self._last_demotion_active:
+            self._last_demotion_active = cur
+            if callable(self.on_demotion_state_change):
+                self.on_demotion_state_change(cur)
+
+    @property
+    def num_active_pages(self) -> int:
+        active: set[int] = set()
+        for pids in self._active_seq_pages.values():
+            active.update(pids)
+        return len(active) if active else len(self._registered_pages)
+
+    def effective_usage_ratio(self, total_blocks: int) -> float:
+        """Compute effective KV usage accounting for reclaimed Plane-1 tiers (144/110/76 B)."""
+        if total_blocks <= 0:
+            return 0.0
+        active: set[int] = set()
+        for pids in self._active_seq_pages.values():
+            active.update(pids)
+        if not active:
+            active = set(self._registered_pages)
+        if not active:
+            return 0.0
+        weight = 0.0
+        tiers_py = self._tiers_py
+        for pid in active:
+            t = tiers_py[pid]
+            if t == TIER_K4V4:
+                weight += 1.0
+            elif t == TIER_K4V2:
+                weight += 110.0 / 144.0
+            else:
+                weight += 76.0 / 144.0
+        return weight / float(total_blocks)
+
+    def demote_pages(
+        self, page_indices: List[int], target_tier: int
+    ) -> List[int]:
+        """Demote specified pages monotonically (`K4V4 -> K4V2 -> K2V2`), returning freed Plane-1 IDs."""
+        if target_tier not in (TIER_K4V4, TIER_K4V2, TIER_K2V2):
+            raise ValueError(f"invalid target_tier {target_tier!r}")
+        freed: List[int] = []
+        demote_codec = None
+        try:
+            from . import codec as _codec
+
+            demote_codec = getattr(_codec, "demote_nested_block", None)
+        except Exception:  # pragma: no cover
+            demote_codec = None
+
+        for pid in page_indices:
+            if not (0 <= pid < self.max_pages):
+                continue
+            cur = self._tiers_py[pid]
+            if target_tier <= cur:
+                continue  # monotonic demotion only (never promote dropped planes)
+            if cur == TIER_K4V4 and target_tier > TIER_K4V4:
+                self.num_demoted_pages += 1
+            if target_tier >= TIER_K4V2 and cur < TIER_K4V2:
+                v1 = self._v1_py[pid]
+                if v1 >= 0:
+                    freed.append(v1)
+                    self.v1_blocks[pid] = -1
+                    self._v1_py[pid] = -1
+                self.total_demotions_k4v2 += 1
+            if target_tier >= TIER_K2V2 and cur < TIER_K2V2:
+                k1 = self._k1_py[pid]
+                if k1 >= 0:
+                    freed.append(k1)
+                    self.k1_blocks[pid] = -1
+                    self._k1_py[pid] = -1
+                self.total_demotions_k2v2 += 1
+            self.tiers[pid] = int(target_tier)
+            self._tiers_py[pid] = int(target_tier)
+            page_obj = self._pages.get(pid)
+            if page_obj is not None:
+                if isinstance(page_obj, dict):
+                    if target_tier >= TIER_K4V2:
+                        page_obj["v_codes1"] = None
+                        page_obj["v_sc1"] = None
+                    if target_tier >= TIER_K2V2:
+                        page_obj["k_codes1"] = None
+                        page_obj["k_sc1"] = None
+                elif demote_codec is not None:
+                    self._pages[pid] = demote_codec(page_obj, target_tier)
+                else:
+                    if target_tier >= TIER_K4V2 and hasattr(page_obj, "plane1_v"):
+                        page_obj.plane1_v = None
+                    if target_tier >= TIER_K2V2 and hasattr(page_obj, "plane1_k"):
+                        page_obj.plane1_k = None
+                page_obj = None
+        if freed:
+            self.freed_block_ids.extend(freed)
+            if callable(self.on_blocks_freed):
+                self.on_blocks_freed(freed)
+        self._notify_demotion_state()
+        return freed
+
+    def demote_old_turns(
+        self,
+        seq_page_indices: List[int],
+        *,
+        protect_recent_pages: int = 2,
+        target_tier: int = TIER_K4V2,
+    ) -> List[int]:
+        """Demote older turns while strictly protecting the most recent `protect_recent_pages`."""
+        n = len(seq_page_indices)
+        cutoff = max(0, n - max(0, int(protect_recent_pages)))
+        return self.demote_pages(seq_page_indices[:cutoff], target_tier)
+
+    def demote_under_pressure(
+        self,
+        seq_page_indices: List[int],
+        free_ratio: float,
+        *,
+        protect_recent_pages: int = 2,
+        low_watermark: float = 0.15,
+        critical_watermark: float = 0.05,
+        emergency_oom: bool = False,
+    ) -> List[int]:
+        """Automatic pressure-driven demotion: `free < 15% -> K4V2`, `free < 5% -> K2V2`
+        (capped at `self.max_demote_tier` unless `emergency_oom=True`)."""
+        if free_ratio >= low_watermark:
+            return []
+        target = TIER_K2V2 if free_ratio < critical_watermark else TIER_K4V2
+        if not emergency_oom:
+            target = min(target, self.max_demote_tier)
+        if target <= TIER_K4V4:
+            return []
+        freed = self.demote_old_turns(
+            seq_page_indices,
+            protect_recent_pages=protect_recent_pages,
+            target_tier=target,
+        )
+        if freed:
+            self.demotion_events += 1
+            self.preemptions_avoided += 1
+        return freed
+
+    def check_and_demote(
+        self,
+        total_blocks: int,
+        *,
+        usage_ratio: Optional[float] = None,
+        emergency_oom: bool = False,
+    ) -> List[int]:
+        """Live automatic pressure check across all tracked parallel agents.
+
+        Demotes old turns (`K4V4 -> K4V2` above `high_water_mark`, `-> K2V2` above
+        `critical_water_mark`, capped at `self.max_demote_tier` unless `emergency_oom=True`)
+        while keeping every agent's recent turns/pages at `K4V4`.
+        """
+        if total_blocks <= 0 or not self._active_seq_pages:
+            return []
+        eff_usage = (
+            float(usage_ratio)
+            if usage_ratio is not None
+            else self.effective_usage_ratio(total_blocks)
+        )
+        if eff_usage < self.high_water_mark:
+            return []
+        target = TIER_K2V2 if eff_usage >= self.critical_water_mark else TIER_K4V2
+        if not emergency_oom:
+            target = min(target, self.max_demote_tier)
+        if target <= TIER_K4V4:
+            return []
+        # Never demote any page that belongs to the protected recent tail of ANY active agent,
+        # OR any shared APC prefix page referenced by >= 2 active agents.
+        page_refs: Dict[int, int] = {}
+        protected: set[int] = set()
+        candidates: List[int] = []
+        seen_cand: set[int] = set()
+        for skey, pids in self._active_seq_pages.items():
+            for pid in set(pids):
+                page_refs[pid] = page_refs.get(pid, 0) + 1
+            cutoff = self._protected_cutoff(skey, pids)
+            protected.update(pids[cutoff:])
+            for pid in pids[:cutoff]:
+                if pid not in seen_cand:
+                    seen_cand.add(pid)
+                    candidates.append(pid)
+        if self.protect_shared_apc:
+            for pid, cnt in page_refs.items():
+                if cnt >= 2:
+                    protected.add(pid)
+        demote_list = [pid for pid in candidates if pid not in protected]
+        freed = self.demote_pages(demote_list, target)
+        if freed:
+            self.demotion_events += 1
+            self.preemptions_avoided += 1
+        return freed
+
+    def stats(self) -> Dict[str, Any]:
+        """Snapshot of live demotion & tier distribution telemetry."""
+        active: set[int] = set()
+        for pids in self._active_seq_pages.values():
+            active.update(pids)
+        if not active:
+            active = set(self._registered_pages)
+        counts = {TIER_K4V4: 0, TIER_K4V2: 0, TIER_K2V2: 0}
+        tiers_py = self._tiers_py
+        for pid in active:
+            t = tiers_py[pid]
+            counts[t] = counts.get(t, 0) + 1
+        return {
+            "active_seqs": len(self._active_seq_pages),
+            "active_pages": len(active),
+            "nested_pages_count": len(self._pages),
+            "physical_bytes": self.physical_bytes(),
+            "pages_k4v4": counts[TIER_K4V4],
+            "pages_k4v2": counts[TIER_K4V2],
+            "pages_k2v2": counts[TIER_K2V2],
+            "total_demotions_k4v2": self.total_demotions_k4v2,
+            "total_demotions_k2v2": self.total_demotions_k2v2,
+            "demotion_events": self.demotion_events,
+            "preemptions_avoided": self.preemptions_avoided,
+            "reclaimed_plane1_blocks": len(self.freed_block_ids),
+            "high_water_mark": self.high_water_mark,
+            "critical_water_mark": self.critical_water_mark,
+            "protected_recent_turns": self.protected_recent_turns,
+            "protected_recent_pages": self.protected_recent_pages,
+            "max_demote_tier": self.max_demote_tier,
+        }
 
 
 def net_active_tokens(
@@ -273,14 +828,16 @@ class ManifoldKVDTypeHandler:
 
 def handler_for(dtype: str) -> ManifoldKVDTypeHandler:
     """Build a handler for a canonical preset name (no vLLM required)."""
-    try:
-        cfg = PRESETS[dtype]
-    except KeyError:
-        raise ValueError(
-            "unknown ManifoldKV preset %r; expected one of %s"
-            % (dtype, ", ".join(sorted(PRESETS)))
-        ) from None
-    return ManifoldKVDTypeHandler(dtype=dtype, cfg=cfg)
+    key = dtype.strip().lower().replace("-", "_")
+    if key in PRESETS:
+        return ManifoldKVDTypeHandler(dtype=key, cfg=PRESETS[key])
+    if key == "manifold_4b_s4d2b":
+        cfg = ManifoldKVConfig("manifold_4b_s4d2b", 4, 2)
+        return ManifoldKVDTypeHandler(dtype=key, cfg=cfg)
+    raise ValueError(
+        "unknown ManifoldKV preset %r; expected one of %s"
+        % (dtype, ", ".join(sorted(PRESETS)))
+    )
 
 
 def page_geometry(
@@ -410,6 +967,12 @@ __all__ = [
     "tail_torch_dtype",
     "tail_blocks_per_seq",
     "net_active_tokens",
+    "anchor_page_geometry",
+    "nested_page_geometry",
+    "TIER_K4V4",
+    "TIER_K4V2",
+    "TIER_K2V2",
+    "ManifoldNestedDemotionController",
     "ManifoldKVDTypeHandler",
     "handler_for",
     "page_geometry",

@@ -401,7 +401,7 @@ def test_vllm_backend_local_tail_skip_layers_chunked_sinks_and_evicted_overlay(m
         layer, dev, tail_slots=builder._tail_slots, num_blocks=16, use_local_tail=True, local_tail_cap=300
     )
     assert layer._mkv_local_tail_kv.shape[0] == 301
-    assert layer._mkv_blk_to_sink.shape[0] >= 262144
+    assert layer._mkv_blk_to_sink.shape[0] == 16
 
     # B1 active-batch protection: tiny cap=2 with 3 active blocks must NOT evict active blocks
     monkeypatch.setenv("VLLM_MANIFOLD_LOCAL_TAIL_SLOTS", "2")
@@ -499,3 +499,464 @@ def test_vllm_backend_local_tail_skip_layers_chunked_sinks_and_evicted_overlay(m
     assert layer._mkv_blk_to_sink.data_ptr() == b2s_ptr
     assert layer._mkv_blk_to_sink[5].item() == -1
     assert layer._mkv_blk_to_sink_map == {}
+
+    # Tight KV-budget sizing: conditional local tail ("auto"), low max_num_seqs sizing,
+    # non-256 sink slots, non-262144 sink map + pre-capture resize to bound layer.kv_cache,
+    # and active-dtype-only rotation cache prewarm.
+    monkeypatch.delenv("VLLM_MANIFOLD_LOCAL_TAIL", raising=False)
+    monkeypatch.delenv("VLLM_MANIFOLD_LOCAL_TAIL_SLOTS", raising=False)
+    monkeypatch.delenv("VLLM_MANIFOLD_SINK_SLOTS", raising=False)
+    monkeypatch.delenv("VLLM_MANIFOLD_SINK_MAP_CAP", raising=False)
+    monkeypatch.delenv("VLLM_MANIFOLD_AUTO_DEMOTE", raising=False)
+
+    def _make_cfg(cache_dtype: str, max_seqs: int = 4, chunked: bool = False, prefix: bool = False, spec=None):
+        return SimpleNamespace(
+            scheduler_config=SimpleNamespace(max_num_seqs=max_seqs, enable_chunked_prefill=chunked),
+            cache_config=SimpleNamespace(enable_prefix_caching=prefix, block_size=64, cache_dtype=cache_dtype),
+            model_config=SimpleNamespace(max_model_len=4096, dtype=torch.bfloat16),
+            compilation_config=SimpleNamespace(max_cudagraph_capture_size=64, cudagraph_capture_sizes=[64]),
+            parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+            speculative_config=spec,
+        )
+
+    # 4b4b / 5b5b_fp16 / 3b3b default to local tail OFF; 2b2b / s4d_2b2b / 4b_s4d2b default ON
+    b_4b = ManifoldAttentionMetadataBuilder(kv_spec, ["l0"], _make_cfg("manifold_4b4b", max_seqs=4), dev)
+    assert b_4b._use_local_tail is False
+    b_5b = ManifoldAttentionMetadataBuilder(kv_spec, ["l0"], _make_cfg("manifold_5b5b_fp16", max_seqs=4), dev)
+    assert b_5b._use_local_tail is False
+    b_2b = ManifoldAttentionMetadataBuilder(kv_spec, ["l0"], _make_cfg("manifold_s4d_2b2b", max_seqs=4), dev)
+    assert b_2b._use_local_tail is True
+    assert b_2b._local_tail_cap == 6  # max_seqs(4) + slack(2), not 20
+    b_4b2b = ManifoldAttentionMetadataBuilder(kv_spec, ["l0"], _make_cfg("manifold_4b_s4d2b", max_seqs=8, chunked=True), dev)
+    assert b_4b2b._use_local_tail is True
+    assert b_4b2b._local_tail_cap == 12  # max_seqs(8) + slack(4), not 24
+    # Spec decode keeps local tail ON even for 4b4b
+    b_spec = ManifoldAttentionMetadataBuilder(kv_spec, ["l0"], _make_cfg("manifold_4b4b", max_seqs=4, spec=SimpleNamespace()), dev)
+    assert b_spec._use_local_tail is True
+    # Explicit override forces local tail ON for 4b4b
+    monkeypatch.setenv("VLLM_MANIFOLD_LOCAL_TAIL", "1")
+    b_4b_on = ManifoldAttentionMetadataBuilder(kv_spec, ["l0"], _make_cfg("manifold_4b4b", max_seqs=4), dev)
+    assert b_4b_on._use_local_tail is True
+    monkeypatch.delenv("VLLM_MANIFOLD_LOCAL_TAIL", raising=False)
+
+    # Low max_num_seqs sink slots & non-262144 sink map + pre-capture resize to real kv_cache
+    impl_4b = ManifoldAttentionImpl(4, 64, 1.0 / 8.0, 2, kv_cache_dtype="manifold_4b4b")
+    layer_4b = torch.nn.Module()
+    impl_4b._ensure_on_device(
+        layer_4b,
+        dev,
+        tail_slots=b_4b._tail_slots,
+        num_blocks=2,
+        use_local_tail=b_4b._use_local_tail,
+        local_tail_cap=b_4b._local_tail_cap,
+        active_dtype=torch.bfloat16,
+    )
+    assert layer_4b._mkv_local_tail_kv is None
+    assert layer_4b._mkv_sink_slots == 8  # scaled to low max_num_seqs, not 256
+    assert layer_4b._mkv_blk_to_sink.shape[0] == 16  # dummy profile size, not 262144
+
+    # Simulate vLLM binding the real KV cache (512 blocks) before CUDA graph capture
+    layer_4b.kv_cache = [torch.empty((512, 2, 64, 64), device=dev, dtype=torch.uint8)]
+    b_4b.build_for_cudagraph_capture(cam_cg)
+    assert layer_4b._mkv_blk_to_sink.shape[0] == 512
+    ptr_512 = layer_4b._mkv_blk_to_sink.data_ptr()
+    # Second capture keeps the exact same pointer (no reallocation)
+    b_4b.build_for_cudagraph_capture(cam_cg)
+    assert layer_4b._mkv_blk_to_sink.data_ptr() == ptr_512
+
+    # Active-dtype prewarm: fp16 layer does not allocate bf16 rotation copies
+    impl_fp16 = ManifoldAttentionImpl(4, 64, 1.0 / 8.0, 2, kv_cache_dtype="manifold_2b2b")
+    layer_fp16 = torch.nn.Module()
+    impl_fp16._ensure_on_device(
+        layer_fp16,
+        dev,
+        tail_slots=b_2b._tail_slots,
+        num_blocks=8,
+        use_local_tail=b_2b._use_local_tail,
+        local_tail_cap=b_2b._local_tail_cap,
+        active_dtype=torch.float16,
+    )
+    assert layer_fp16._mkv_R_k_bf16 is None
+    assert layer_fp16._mkv_R_v_bf16 is None
+    assert layer_fp16._mkv_local_tail_kv.shape[0] == 7  # local_tail_cap(6) + 1
+
+
+def test_kv_budget_sizing_conditional_local_tail_sinks_and_prewarm(monkeypatch):
+    """Runs without real vLLM via stubbed modules to verify all KV-budget sizing fixes:
+    1. Conditional VLLM_MANIFOLD_LOCAL_TAIL='auto' (OFF for 3b+/4b+/5b+, ON for <=2b/spec/auto-demote)
+    2. Tight local tail & sink slot scaling at low max_num_seqs (no +16 / 256 floors)
+    3. Tight _mkv_blk_to_sink (no 262144 floor) + pre-capture resize to bound layer.kv_cache + CG guard
+    4. Active-dtype-only prewarm_manifold_device_caches & zero duplicate bf16 R copies
+    """
+    import importlib
+    import sys
+    import types
+    from dataclasses import dataclass
+
+    from manifold_kv import vllm_ops
+
+    class _FakeCGSupport:
+        NEVER = "NEVER"
+        UNIFORM_SINGLE_TOKEN_DECODE = "UNIFORM_SINGLE_TOKEN_DECODE"
+        UNIFORM_BATCH = "UNIFORM_BATCH"
+
+    class _FakeAttentionType:
+        DECODER = "DECODER"
+
+    @dataclass(frozen=True)
+    class _FakeAttentionSpec:
+        block_size: int
+        num_kv_heads: int
+        head_size: int
+        dtype: torch.dtype
+        state_content_bytes: int | None = None
+        extra_blocks_per_req: int = 0
+        kv_quant_mode: object | None = None
+
+    @dataclass
+    class _FakeTQMeta:
+        seq_lens: torch.Tensor
+        slot_mapping: torch.Tensor
+        block_table: torch.Tensor
+        query_start_loc: torch.Tensor
+        num_actual_tokens: int
+        max_query_len: int
+        max_seq_len: int
+        is_prefill: bool = False
+        num_decodes: int = 0
+        num_decode_tokens: int = 0
+        query_start_loc_cpu: torch.Tensor | None = None
+        seq_lens_cpu: torch.Tensor | None = None
+
+    class _FakeTQBuilder:
+        _cudagraph_support = _FakeCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
+
+        def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
+            self.kv_cache_spec = kv_cache_spec
+            self.layer_names = layer_names
+            self.vllm_config = vllm_config
+            self.device = device
+            self.reorder_batch_threshold = 1
+
+    def _pkg(name):
+        m = types.ModuleType(name)
+        m.__path__ = []
+        return m
+
+    cur_cfg_box = [SimpleNamespace(speculative_config=None, cache_config=SimpleNamespace(enable_prefix_caching=False), scheduler_config=SimpleNamespace(max_num_seqs=4), model_config=SimpleNamespace(dtype=torch.bfloat16))]
+    mods = {
+        "vllm": _pkg("vllm"),
+        "vllm.config": _pkg("vllm.config"),
+        "vllm.config.cache": types.ModuleType("vllm.config.cache"),
+        "vllm.forward_context": types.ModuleType("vllm.forward_context"),
+        "vllm.logger": types.ModuleType("vllm.logger"),
+        "vllm.utils": _pkg("vllm.utils"),
+        "vllm.utils.platform_utils": types.ModuleType("vllm.utils.platform_utils"),
+        "vllm.v1": _pkg("vllm.v1"),
+        "vllm.v1.attention": _pkg("vllm.v1.attention"),
+        "vllm.v1.attention.backend": types.ModuleType("vllm.v1.attention.backend"),
+        "vllm.v1.attention.backends": _pkg("vllm.v1.attention.backends"),
+        "vllm.v1.attention.backends.fa_utils": types.ModuleType("vllm.v1.attention.backends.fa_utils"),
+        "vllm.v1.attention.backends.turboquant_attn": types.ModuleType("vllm.v1.attention.backends.turboquant_attn"),
+        "vllm.v1.attention.backends.utils": types.ModuleType("vllm.v1.attention.backends.utils"),
+        "vllm.v1.kv_cache_interface": types.ModuleType("vllm.v1.kv_cache_interface"),
+    }
+    mods["vllm.config"].get_current_vllm_config = lambda: cur_cfg_box[0]
+    mods["vllm.config.cache"].CacheDType = str
+    mods["vllm.forward_context"].get_forward_context = lambda: SimpleNamespace(attn_metadata=None)
+    mods["vllm.logger"].init_logger = lambda name: SimpleNamespace(warning=lambda *a, **k: None, info=lambda *a, **k: None)
+    mods["vllm.utils.platform_utils"].is_pin_memory_available = lambda: False
+    mods["vllm.v1.attention.backend"].AttentionCGSupport = _FakeCGSupport
+    mods["vllm.v1.attention.backend"].AttentionType = _FakeAttentionType
+    mods["vllm.v1.attention.backend"].CommonAttentionMetadata = object
+    mods["vllm.v1.attention.backend"].MultipleOf = lambda x: x
+    mods["vllm.v1.attention.backends.fa_utils"].flash_attn_varlen_func = None
+    mods["vllm.v1.attention.backends.fa_utils"].get_flash_attn_version = lambda head_size=128: None
+    mods["vllm.v1.attention.backends.fa_utils"].is_flash_attn_varlen_func_available = lambda: False
+    mods["vllm.v1.attention.backends.turboquant_attn"]._HAS_FLASH_ATTN = False
+    mods["vllm.v1.attention.backends.turboquant_attn"].TurboQuantAttentionBackend = type("TQBackend", (), {})
+    mods["vllm.v1.attention.backends.turboquant_attn"].TurboQuantAttentionImpl = type("TQImpl", (), {})
+    mods["vllm.v1.attention.backends.turboquant_attn"].TurboQuantMetadata = _FakeTQMeta
+    mods["vllm.v1.attention.backends.turboquant_attn"].TurboQuantMetadataBuilder = _FakeTQBuilder
+    mods["vllm.v1.attention.backends.utils"].split_decodes_and_prefills = lambda cam, decode_threshold=1: (cam.num_reqs, 0, cam.num_actual_tokens, 0)
+    mods["vllm.v1.kv_cache_interface"].AttentionSpec = _FakeAttentionSpec
+    mods["vllm.v1.kv_cache_interface"].KVCacheSpec = object
+
+    for k, v in mods.items():
+        monkeypatch.setitem(sys.modules, k, v)
+    monkeypatch.delitem(sys.modules, "manifold_kv.vllm_attn_backend", raising=False)
+    vab = importlib.import_module("manifold_kv.vllm_attn_backend")
+
+    monkeypatch.delenv("VLLM_MANIFOLD_LOCAL_TAIL", raising=False)
+    monkeypatch.delenv("VLLM_MANIFOLD_LOCAL_TAIL_SLOTS", raising=False)
+    monkeypatch.delenv("VLLM_MANIFOLD_SINK_SLOTS", raising=False)
+    monkeypatch.delenv("VLLM_MANIFOLD_SINK_MAP_CAP", raising=False)
+    monkeypatch.delenv("VLLM_MANIFOLD_AUTO_DEMOTE", raising=False)
+
+    dev = torch.device("cpu")
+    kv_spec = SimpleNamespace(block_size=64, num_kv_heads=8, head_size=128, extra_blocks_per_req=0)
+
+    def _cfg(cache_dtype: str, max_seqs: int = 4, chunked: bool = False, prefix: bool = False, spec=None, dtype=torch.bfloat16):
+        return SimpleNamespace(
+            scheduler_config=SimpleNamespace(max_num_seqs=max_seqs, enable_chunked_prefill=chunked),
+            cache_config=SimpleNamespace(enable_prefix_caching=prefix, block_size=64, cache_dtype=cache_dtype),
+            model_config=SimpleNamespace(max_model_len=32768, dtype=dtype),
+            compilation_config=SimpleNamespace(max_cudagraph_capture_size=64, cudagraph_capture_sizes=[64]),
+            parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+            speculative_config=spec,
+        )
+
+    # 1. Conditional local tail ("auto")
+    for off_preset in ("manifold_4b4b", "manifold_5b5b_fp16", "manifold_3b3b", "manifold_4b3b"):
+        b = vab.ManifoldAttentionMetadataBuilder(kv_spec, ["l0"], _cfg(off_preset, max_seqs=4), dev)
+        assert b._use_local_tail is False, f"{off_preset} should disable local tail by default"
+    for on_preset in ("manifold_2b2b", "manifold_s4d_2b2b", "manifold_3b2b", "manifold_4b2b", "manifold_4b_s4d2b"):
+        b = vab.ManifoldAttentionMetadataBuilder(kv_spec, ["l0"], _cfg(on_preset, max_seqs=4), dev)
+        assert b._use_local_tail is True, f"{on_preset} should enable local tail by default"
+        assert b._local_tail_cap == 6  # 4 + min(4, 2)
+        assert b._tail_slots == 6
+
+    # Spec decode & auto-demote keep local tail ON even for 4b4b
+    assert vab.ManifoldAttentionMetadataBuilder(kv_spec, ["l0"], _cfg("manifold_4b4b", max_seqs=4, spec=SimpleNamespace()), dev)._use_local_tail is True
+    monkeypatch.setenv("VLLM_MANIFOLD_AUTO_DEMOTE", "1")
+    assert vab.ManifoldAttentionMetadataBuilder(kv_spec, ["l0"], _cfg("manifold_4b4b", max_seqs=4), dev)._use_local_tail is True
+    monkeypatch.delenv("VLLM_MANIFOLD_AUTO_DEMOTE", raising=False)
+
+    # Explicit env overrides
+    monkeypatch.setenv("VLLM_MANIFOLD_LOCAL_TAIL", "1")
+    assert vab.ManifoldAttentionMetadataBuilder(kv_spec, ["l0"], _cfg("manifold_4b4b", max_seqs=4), dev)._use_local_tail is True
+    monkeypatch.setenv("VLLM_MANIFOLD_LOCAL_TAIL", "0")
+    assert vab.ManifoldAttentionMetadataBuilder(kv_spec, ["l0"], _cfg("manifold_2b2b", max_seqs=4), dev)._use_local_tail is False
+    monkeypatch.delenv("VLLM_MANIFOLD_LOCAL_TAIL", raising=False)
+
+    # 2. Tight sink_slots & _mkv_blk_to_sink sizing (no 256 / 262144 floors)
+    b4 = vab.ManifoldAttentionMetadataBuilder(kv_spec, ["l0"], _cfg("manifold_4b4b", max_seqs=4, chunked=False, prefix=False), dev)
+    cur_cfg_box[0] = b4.vllm_config
+    impl4 = vab.ManifoldAttentionImpl(32, 128, 1.0 / (128.0 ** 0.5), 8, kv_cache_dtype="manifold_4b4b")
+    layer4 = torch.nn.Module()
+    impl4._ensure_on_device(layer4, dev, tail_slots=b4._tail_slots, num_blocks=2, use_local_tail=b4._use_local_tail, local_tail_cap=b4._local_tail_cap, active_dtype=torch.bfloat16)
+    assert layer4._mkv_local_tail_kv is None
+    assert layer4._mkv_sink_slots == 8  # max(8, 6*1), NOT 256
+    assert layer4._mkv_blk_to_sink.shape[0] == 16  # max(2, 16), NOT 262144
+
+    # Prefix caching doubles sink slots; VLLM_MANIFOLD_SINK_SLOTS overrides explicitly
+    cur_cfg_box[0] = _cfg("manifold_4b4b", max_seqs=8, chunked=True, prefix=True)
+    b_pc = vab.ManifoldAttentionMetadataBuilder(kv_spec, ["l0"], cur_cfg_box[0], dev)
+    assert b_pc._tail_slots == 12  # 8 + min(8, 4)
+    layer_pc = torch.nn.Module()
+    impl4._ensure_on_device(layer_pc, dev, tail_slots=b_pc._tail_slots, num_blocks=2, use_local_tail=False, active_dtype=torch.bfloat16)
+    assert layer_pc._mkv_sink_slots == 24  # 12 * 2
+
+    monkeypatch.setenv("VLLM_MANIFOLD_SINK_SLOTS", "48")
+    layer_ov = torch.nn.Module()
+    impl4._ensure_on_device(layer_ov, dev, tail_slots=b_pc._tail_slots, num_blocks=2, use_local_tail=False, active_dtype=torch.bfloat16)
+    assert layer_ov._mkv_sink_slots == 48
+    monkeypatch.delenv("VLLM_MANIFOLD_SINK_SLOTS", raising=False)
+
+    # 3. Pre-capture resize of _mkv_blk_to_sink to bound layer.kv_cache + pointer stability + CG guard
+    layer4.kv_cache = [torch.empty((1024, 8, 64, 64), device=dev, dtype=torch.uint8)]
+    cam_cg = SimpleNamespace(
+        seq_lens=torch.tensor([1], device=dev, dtype=torch.int32),
+        seq_lens_cpu_upper_bound=torch.tensor([1], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 1], device=dev, dtype=torch.int32),
+        query_start_loc_cpu=torch.tensor([0, 1], dtype=torch.int32),
+        slot_mapping=torch.tensor([0], device=dev, dtype=torch.int64),
+        block_table_tensor=torch.tensor([[0]], device=dev, dtype=torch.int32),
+        num_actual_tokens=1,
+        max_query_len=1,
+        max_seq_len=1,
+        num_reqs=1,
+    )
+    b4.build_for_cudagraph_capture(cam_cg)
+    assert layer4._mkv_blk_to_sink.shape[0] == 1024
+    ptr_1024 = layer4._mkv_blk_to_sink.data_ptr()
+    b4.build_for_cudagraph_capture(cam_cg)
+    assert layer4._mkv_blk_to_sink.data_ptr() == ptr_1024
+
+    # Adversarial: _ensure_sink_map must refuse to reallocate during active CUDA graph capture
+    monkeypatch.setattr(vab, "_is_graph_capturing", lambda _dev: True)
+    impl4._ensure_sink_map(layer4, 2048, dev)
+    assert layer4._mkv_blk_to_sink.shape[0] == 1024
+    assert layer4._mkv_blk_to_sink.data_ptr() == ptr_1024
+    monkeypatch.setattr(vab, "_is_graph_capturing", lambda _dev: False)
+
+    # VLLM_MANIFOLD_SINK_MAP_CAP override
+    monkeypatch.setenv("VLLM_MANIFOLD_SINK_MAP_CAP", "4096")
+    impl4._ensure_sink_map(layer4, 1024, dev)
+    assert layer4._mkv_blk_to_sink.shape[0] == 4096
+    monkeypatch.delenv("VLLM_MANIFOLD_SINK_MAP_CAP", raising=False)
+
+    # 4. Active-dtype-only prewarm & zero duplicate bf16 R copies + no _R_KV_PAIR_CACHE when R_k is R_v
+    vllm_ops._R_CAST_CACHE.clear()
+    vllm_ops._R_KV_PAIR_CACHE.clear()
+    layer_fp16 = torch.nn.Module()
+    impl2 = vab.ManifoldAttentionImpl(32, 128, 1.0 / (128.0 ** 0.5), 8, kv_cache_dtype="manifold_s4d_2b2b")
+    impl2._ensure_on_device(layer_fp16, dev, tail_slots=6, num_blocks=4, use_local_tail=True, local_tail_cap=6, active_dtype=torch.float16)
+    assert layer_fp16._mkv_local_tail_kv.shape[0] == 7
+    assert layer_fp16._mkv_R_k_bf16 is None
+    assert layer_fp16._mkv_R_v_bf16 is None
+    assert all(k[2] != torch.bfloat16 for k in vllm_ops._R_CAST_CACHE), f"fp16 prewarm polluted bf16 cache: {list(vllm_ops._R_CAST_CACHE)}"
+    assert len(vllm_ops._R_KV_PAIR_CACHE) == 0, "R_k is R_v should not allocate _R_KV_PAIR_CACHE"
+
+    vllm_ops._R_CAST_CACHE.clear()
+    vllm_ops._R_KV_PAIR_CACHE.clear()
+    layer_bf16 = torch.nn.Module()
+    impl2._ensure_on_device(layer_bf16, dev, tail_slots=6, num_blocks=4, use_local_tail=True, local_tail_cap=6, active_dtype=torch.bfloat16)
+    assert all(k[2] != torch.float16 for k in vllm_ops._R_CAST_CACHE), f"bf16 prewarm polluted fp16 cache: {list(vllm_ops._R_CAST_CACHE)}"
+    assert layer_bf16._mkv_R_v_bf16 is vllm_ops._cast_r(layer_bf16._tq_Pi, dev, torch.bfloat16)
+    assert layer_bf16._mkv_R_k_bf16 is layer_bf16._mkv_R_v_bf16
+
+
+def test_slice_unpack_bounded_slab_fallback_and_absorbed_rv_no_inplace_mutation(monkeypatch):
+    """Adversarial tests for:
+    1. `manifold_unpack_paged_to_bf16(..., start_pos=...)` aligned & unaligned slices
+       (including crossing the 4-token exact sink boundary!).
+    2. `manifold_dequant_kv_slice` & `manifold_anchor_page_dequant_slice` exact parity vs full dequant.
+    3. Multi-slab online-softmax PyTorch fallback (`VLLM_MANIFOLD_DEQUANT_SLAB_TOKENS=64`) across
+       5+ slabs for decode, verify, and compressed-prefill (with sinks, sliding window, and tail).
+    4. `manifold_store(..., absorbed_rv=True)` NEVER mutates caller's `value` tensor in-place.
+    """
+    from manifold_kv.vllm_ops import (
+        ANCHOR_PAGE_SIZE,
+        anchor_page_slot_size,
+        manifold_anchor_page_dequant,
+        manifold_anchor_page_dequant_slice,
+        manifold_anchor_page_store,
+        manifold_dequant_kv_slice,
+        manifold_paged_compressed_prefill_attention,
+        resolve_dequant_slab_tokens,
+    )
+
+    dev = _device()
+    torch.manual_seed(202699)
+    preset = get_manifold_preset("manifold_4b4b")
+    Hq, Hk, D, block_size = 8, 2, 128, 64
+    scale = 1.0 / math.sqrt(D)
+    R = build_rht_matrix(D, dev)
+    ss = slot_size(D, preset, block_size=block_size)
+
+    # 0. Slab resolver strictly caps <= min(max_num_batched_tokens, 4096) even under hostile env
+    monkeypatch.setenv("VLLM_MANIFOLD_DEQUANT_SLAB_TOKENS", "1048576")
+    assert resolve_dequant_slab_tokens(max_num_batched_tokens=2048, block_size=64) == 2048
+    assert resolve_dequant_slab_tokens(max_num_batched_tokens=65536, block_size=64) == 4096
+    monkeypatch.delenv("VLLM_MANIFOLD_DEQUANT_SLAB_TOKENS", raising=False)
+
+    # 1. Absorbed R_v store must NEVER mutate caller's value tensor in-place (CPU & GPU!)
+    kv_mut = torch.zeros((2, block_size, Hk, ss), device="cpu", dtype=torch.uint8)
+    R_cpu = build_rht_matrix(D, "cpu")
+    k_in = torch.randn((64, Hk, D), dtype=torch.bfloat16) + 2.0
+    v_in = torch.randn((64, Hk, D), dtype=torch.bfloat16) - 1.5
+    v_snap = v_in.clone()
+    manifold_store(
+        k_in, v_in, kv_mut, torch.arange(64, dtype=torch.int64), R_cpu, preset, absorbed_rv=True
+    )
+    assert torch.equal(v_in, v_snap), "manifold_store(absorbed_rv=True) mutated caller value in-place!"
+
+    # 2. Slice dequant & Triton slice unpack parity (aligned + unaligned + crossing exact sinks 0..3!)
+    L = 350
+    n_blks = (L + block_size - 1) // block_size + 1
+    kv = torch.zeros((n_blks, block_size, Hk, ss), device=dev, dtype=torch.uint8)
+    k_seq = torch.randn((L, Hk, D), device=dev, dtype=torch.bfloat16) + 0.5
+    v_seq = torch.randn((L, Hk, D), device=dev, dtype=torch.bfloat16) - 0.4
+    manifold_store(k_seq, v_seq, kv, torch.arange(L, device=dev, dtype=torch.int64), R, preset)
+    bt = torch.arange(n_blks, device=dev, dtype=torch.int32)
+    sk = torch.zeros((2, NUM_EXACT_SINKS, Hk, D), device=dev, dtype=torch.bfloat16)
+    sv = torch.zeros_like(sk)
+    sk[0].copy_(torch.matmul(k_seq[:4].float(), R).to(torch.bfloat16))
+    sv[0].copy_(torch.matmul(v_seq[:4].float(), R).to(torch.bfloat16))
+    b2s = torch.full((n_blks,), -1, device=dev, dtype=torch.int32)
+    b2s[0] = 0
+
+    ks_full, vs_full = manifold_dequant_kv(
+        kv,
+        bt.unsqueeze(0),
+        torch.tensor([L], device=dev, dtype=torch.int32),
+        D,
+        R,
+        preset,
+        out_dtype=torch.float32,
+        sink_k=sk,
+        sink_v=sv,
+        blk_to_sink=b2s,
+        rotated_space=True,
+    )
+    for lo, hi in ((0, 64), (2, 71), (64, 192), (131, 350), (350, 350)):
+        ks_s, vs_s = manifold_dequant_kv_slice(
+            kv, bt, lo, hi, D, R, preset,
+            out_dtype=torch.float32, sink_k=sk, sink_v=sv, blk_to_sink=b2s, rotated_space=True,
+        )
+        assert torch.allclose(ks_s, ks_full[0][lo:hi], atol=1e-5)
+        assert torch.allclose(vs_s, vs_full[0][lo:hi], atol=1e-5)
+        if dev.type == "cuda" and hi > lo:
+            k_u = torch.empty((hi - lo, Hk, D), device=dev, dtype=torch.bfloat16)
+            v_u = torch.empty_like(k_u)
+            manifold_unpack_paged_to_bf16(
+                kv, bt, hi - lo, D, preset, k_u, v_u,
+                sink_k=sk, sink_v=sv, blk_to_sink=b2s, start_pos=lo,
+            )
+            assert torch.allclose(k_u.float(), ks_full[0][lo:hi], atol=2e-2, rtol=2e-2)
+            assert torch.allclose(v_u.float(), vs_full[0][lo:hi], atol=2e-2, rtol=2e-2)
+
+    # 3. Anchor-page P=16 slice dequant parity
+    P = ANCHOR_PAGE_SIZE
+    ss16 = anchor_page_slot_size(D, preset, page_size=P)
+    n_p16 = (L + P - 1) // P + 1
+    kv16 = torch.zeros((n_p16, P, Hk, ss16), device=dev, dtype=torch.uint8)
+    adc16 = torch.zeros((n_p16, Hk, 2, D), device=dev, dtype=torch.float16)
+    bt16 = torch.arange(n_p16, device=dev, dtype=torch.int32)
+    manifold_anchor_page_store(k_seq, v_seq, kv16, bt16, 0, R, preset, adc16)
+    k16_full, v16_full = manifold_anchor_page_dequant(
+        kv16, bt16, L, D, R, preset, adc16, out_dtype=torch.float32, rotated_space=True
+    )
+    for lo, hi in ((0, 48), (19, 133), (200, L)):
+        k16_s, v16_s = manifold_anchor_page_dequant_slice(
+            kv16, bt16, lo, hi, D, R, preset, adc16, out_dtype=torch.float32, rotated_space=True
+        )
+        assert torch.allclose(k16_s, k16_full[lo:hi], atol=1e-5)
+        assert torch.allclose(v16_s, v16_full[lo:hi], atol=1e-5)
+
+    # 4. Multi-slab PyTorch CPU chunk-and-merge fallback (slab=64 over 350 tokens = 6 slabs!)
+    monkeypatch.setenv("VLLM_MANIFOLD_DEQUANT_SLAB_TOKENS", "64")
+    kv_c = kv.cpu()
+    bt_c = bt.cpu()
+    sk_c, sv_c, b2s_c = sk.cpu(), sv.cpu(), b2s.cpu()
+    q_len = 19
+    cached_len = L - q_len
+    q_c = torch.randn((q_len, Hq, D), dtype=torch.bfloat16)
+    k_cur_c = torch.randn((q_len, Hk, D), dtype=torch.bfloat16)
+    v_cur_c = torch.randn((q_len, Hk, D), dtype=torch.bfloat16)
+    sinks_c = torch.randn((Hq,), dtype=torch.float32) * 0.4
+
+    ks_c, vs_c = manifold_dequant_kv(
+        kv_c, bt_c.unsqueeze(0), torch.tensor([cached_len], dtype=torch.int32),
+        D, R_cpu, preset, out_dtype=torch.float32, sink_k=sk_c, sink_v=sv_c, blk_to_sink=b2s_c,
+    )
+    k_ref_c = torch.cat([ks_c[0], k_cur_c.float()], dim=0)
+    v_ref_c = torch.cat([vs_c[0], v_cur_c.float()], dim=0)
+
+    def _ref(q_in, k_in, v_in, sw_v, s_in):
+        G = Hq // Hk
+        kh = k_in.transpose(0, 1).repeat_interleave(G, dim=0)
+        vh = v_in.transpose(0, 1).repeat_interleave(G, dim=0)
+        logits = torch.bmm(q_in.float().transpose(0, 1), kh.transpose(1, 2)) * scale
+        qp = torch.arange(cached_len, L)[:, None]
+        kp = torch.arange(L)[None, :]
+        mask = kp <= qp
+        if sw_v:
+            mask = mask & (kp >= (qp - sw_v + 1))
+        logits = logits.masked_fill(~mask.unsqueeze(0), float("-inf"))
+        if s_in is not None:
+            sc = s_in.view(Hq, 1, 1).expand(Hq, q_len, 1)
+            probs = torch.softmax(torch.cat([logits, sc], dim=-1), dim=-1)[..., :-1]
+        else:
+            probs = torch.softmax(logits, dim=-1)
+        return torch.bmm(probs, vh).transpose(0, 1)
+
+    for sw_v, s_in in ((None, None), (96, sinks_c)):
+        out_p = manifold_paged_compressed_prefill_attention(
+            q_c, k_cur_c, v_cur_c, kv_c, bt_c, L, R_cpu, preset, scale,
+            sliding_window=sw_v, sinks=s_in,
+            exact_sink_k=sk_c, exact_sink_v=sv_c, blk_to_sink=b2s_c,
+        )
+        ref_p = _ref(q_c, k_ref_c, v_ref_c, sw_v, s_in)
+        assert torch.allclose(out_p.float(), ref_p.float(), atol=2e-2, rtol=2e-2)

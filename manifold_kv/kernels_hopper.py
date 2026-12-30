@@ -28,7 +28,7 @@ except Exception:  # pragma: no cover
     tl = None  # type: ignore
 
 from .codec import LLOYD_MAX_CENTROIDS
-from .lattice import s4d_2b_lut_fp8
+from .lattice import s4d_2b_lut_fp8, s4d_decode_swar_fp8, s4d_shapes16_u32
 from .layout import PRESETS, SUB_BLOCK, ManifoldKVConfig, subblock_layout
 
 __all__ = [
@@ -39,7 +39,13 @@ __all__ = [
     "decode_fp8_kv_hopper",
     "decode_int8_kv_hopper",
     "decode_tq4_bf16_hopper",
+    "s4d_swar_unpack_fp8_torch",
 ]
+
+
+def s4d_swar_unpack_fp8_torch(byte_codes: torch.Tensor) -> torch.Tensor:
+    """Pure-PyTorch reference matching ``_unpack_s4d_2b_swar_fp8`` bit-for-bit."""
+    return s4d_decode_swar_fp8(byte_codes)
 
 if HAVE_TRITON:
     _LOG2E = tl.constexpr(1.4426950408889634)
@@ -89,22 +95,49 @@ if HAVE_TRITON:
         return tl.load(cb_fp8_ptr + codes.to(tl.int32))
 
     @triton.jit
-    def _unpack_s4d_2b_lut_fp8(
+    def _unpack_s4d_2b_swar_fp8(
         codes_ptr,
-        s4d_lut_fp8_ptr,  # [256, 4] float8e4nv (1,024 bytes = 1 KB L1-resident!)
+        s4d_shapes16_u32_ptr,  # [16] int32/uint32 (64 bytes = 1 single L1 cache line!)
         row_stride,
         offs_t,  # [64]
         offs_d_byte,  # [D // 4] (32 bytes per row for D=128)
         D: tl.constexpr,
     ):
-        """Zero-ALU 1-KB L1 FP8 LUT unpack for Signed-4D 16-shape 2-bit VQ -> [64, D] float8e4nv.
+        """16-shape (64 B) + 3-op SWAR sign-bit XOR unpack for S4D-2b -> [64, D] float8e4nv.
 
-        1 packed uint8 byte -> 4 FP8 E4M3 coords directly from a 1 KB L1 table.
-        Matches 8D E8 2-bit MSE (-13.2% vs scalar 2-bit) at LOWER unpack cost than scalar 2-bit!
+        Replaces the 256-entry 1 KB scattered L1 gather with a single 64-byte cache-line
+        table + 3-instruction SWAR broadcast:
+            shape_u32 = shapes16_u32[code & 0xF]
+            sign_u32  = (((code >> 4) * 0x00204081) & 0x01010101) << 7
+            fp8x4     = shape_u32 ^ sign_u32
+        Bit-exact with ``s4d_2b_lut_fp8`` on all 256 byte codes at ~3 inst/4 coords.
         """
-        raw = tl.load(codes_ptr + offs_t[:, None] * row_stride + offs_d_byte[None, :]).to(tl.int32)  # [64, D//4]
+        raw = tl.load(codes_ptr + offs_t[:, None] * row_stride + offs_d_byte[None, :]).to(tl.uint32)
+        shape_u32 = tl.load(s4d_shapes16_u32_ptr + (raw & 15)).to(tl.uint32, bitcast=True)
+        s4 = raw >> 4
+        sign_u32 = ((s4 * 0x00204081) & 0x01010101) << 7
+        fp8x4 = shape_u32 ^ sign_u32
+
+        c0 = (fp8x4 & 0xFF).to(tl.uint8).to(tl.float8e4nv, bitcast=True)
+        c1 = ((fp8x4 >> 8) & 0xFF).to(tl.uint8).to(tl.float8e4nv, bitcast=True)
+        c2 = ((fp8x4 >> 16) & 0xFF).to(tl.uint8).to(tl.float8e4nv, bitcast=True)
+        c3 = ((fp8x4 >> 24) & 0xFF).to(tl.uint8).to(tl.float8e4nv, bitcast=True)
+        p02 = tl.join(c0, c2)
+        p13 = tl.join(c1, c3)
+        return tl.reshape(tl.join(p02, p13), (64, D))
+
+    @triton.jit
+    def _unpack_s4d_2b_lut_fp8(
+        codes_ptr,
+        s4d_lut_fp8_ptr,  # [256, 4] float8e4nv (legacy 1 KB L1 LUT kept for reference)
+        row_stride,
+        offs_t,  # [64]
+        offs_d_byte,  # [D // 4]
+        D: tl.constexpr,
+    ):
+        raw = tl.load(codes_ptr + offs_t[:, None] * row_stride + offs_d_byte[None, :]).to(tl.int32)
         offs_4 = tl.arange(0, 4)
-        vals = tl.load(s4d_lut_fp8_ptr + raw[:, :, None] * 4 + offs_4[None, None, :])  # [64, D//4, 4] float8e4nv
+        vals = tl.load(s4d_lut_fp8_ptr + raw[:, :, None] * 4 + offs_4[None, None, :])
         return tl.reshape(vals, (64, D))
 
     @triton.jit
@@ -191,7 +224,7 @@ if HAVE_TRITON:
         CB4_K_ptr,  # [16] float8e4nv
         CB4_V_ptr,  # [16] float8e4nv
         E8Off_ptr,  # [8] float32
-        S4DLut_ptr,  # [256, 4] float8e4nv (1 KB L1 LUT)
+        S4DShapes16_ptr,  # [16] int32 packed FP8x4 positive shapes (64 B = 1 cache line)
         PartO_ptr,  # [B, H_kv, G, NUM_SPLITS, D] fp32 (or Out_ptr [B, H_kv, G, D] fp16 if NUM_SPLITS==1)
         PartLSE_ptr,  # [B, H_kv, G, NUM_SPLITS] fp32 (unused if NUM_SPLITS==1)
         stride_qb, stride_qh, stride_qg, stride_qd,
@@ -278,7 +311,7 @@ if HAVE_TRITON:
 
             # Fused in-register Key unpack -> [64, D] float8e4nv
             if IS_S4D_K:
-                k_fp8 = _unpack_s4d_2b_lut_fp8(base_ptr + K_OFF, S4DLut_ptr, D // 4, offs_t, offs_d2, D)
+                k_fp8 = _unpack_s4d_2b_swar_fp8(base_ptr + K_OFF, S4DShapes16_ptr, D // 4, offs_t, offs_d2, D)
             elif IS_E8_K:
                 k_fp8 = _unpack_e8_2b_fp8(base_ptr + K_OFF, E8Off_ptr, D // 4, offs_t, offs_blk8, D)
             elif K_BITS == 2:
@@ -318,7 +351,7 @@ if HAVE_TRITON:
 
             # Fused in-register Value unpack -> [64, D] float8e4nv
             if IS_S4D_V:
-                v_fp8 = _unpack_s4d_2b_lut_fp8(base_ptr + V_OFF, S4DLut_ptr, D // 4, offs_t, offs_d2, D)
+                v_fp8 = _unpack_s4d_2b_swar_fp8(base_ptr + V_OFF, S4DShapes16_ptr, D // 4, offs_t, offs_d2, D)
             elif IS_E8_V:
                 v_fp8 = _unpack_e8_2b_fp8(base_ptr + V_OFF, E8Off_ptr, D // 4, offs_t, offs_blk8, D)
             elif V_BITS == 2:
@@ -664,6 +697,7 @@ _CB4_FP8_CACHE: dict[torch.device, torch.Tensor] = {}
 _CB4_BF16_CACHE: dict[torch.device, torch.Tensor] = {}
 _E8_OFF_CACHE: dict[torch.device, torch.Tensor] = {}
 _S4D_LUT_CACHE: dict[torch.device, torch.Tensor] = {}
+_S4D_SHAPES16_U32_CACHE: dict[torch.device, torch.Tensor] = {}
 
 
 def _get_cb4_fp8(device: torch.device) -> torch.Tensor:
@@ -699,6 +733,15 @@ def _get_s4d_lut_fp8(device: torch.device) -> torch.Tensor:
         t = s4d_2b_lut_fp8(device=device)
         if not _is_cuda_capturing(device):
             _S4D_LUT_CACHE[device] = t
+    return t
+
+
+def _get_s4d_shapes16_u32(device: torch.device) -> torch.Tensor:
+    t = _S4D_SHAPES16_U32_CACHE.get(device)
+    if t is None:
+        t = s4d_shapes16_u32(device=device)
+        if not _is_cuda_capturing(device):
+            _S4D_SHAPES16_U32_CACHE[device] = t
     return t
 
 
@@ -742,14 +785,14 @@ def _decode_manifold_hopper_impl(
 
     cb4 = _get_cb4_fp8(q_rot.device)
     e8_off = _get_e8_off(q_rot.device)
-    s4d_lut = _get_s4d_lut_fp8(q_rot.device)
+    s4d_shapes16 = _get_s4d_shapes16_u32(q_rot.device)
     stages = 2 if (is_e8_k or is_e8_v) else 3
 
     if splits == 1:
         out = torch.empty((B, H_kv, G, D), device=q_rot.device, dtype=torch.float16)
         dummy_lse = torch.empty((1,), device=q_rot.device, dtype=torch.float32)
         _manifold_hopper_fp8mma_splitk_kernel[(B, H_kv, 1)](
-            q_rot, kv_cache, block_tables, seq_lens, cb4, cb4, e8_off, s4d_lut, out, dummy_lse,
+            q_rot, kv_cache, block_tables, seq_lens, cb4, cb4, e8_off, s4d_shapes16, out, dummy_lse,
             q_rot.stride(0), q_rot.stride(1), q_rot.stride(2), q_rot.stride(3),
             kv_cache.stride(0), kv_cache.stride(1),
             block_tables.stride(0),
@@ -782,7 +825,7 @@ def _decode_manifold_hopper_impl(
 
     grid = (B, H_kv, splits)
     _manifold_hopper_fp8mma_splitk_kernel[grid](
-        q_rot, kv_cache, block_tables, seq_lens, cb4, cb4, e8_off, s4d_lut, part_o, part_lse,
+        q_rot, kv_cache, block_tables, seq_lens, cb4, cb4, e8_off, s4d_shapes16, part_o, part_lse,
         q_rot.stride(0), q_rot.stride(1), q_rot.stride(2), q_rot.stride(3),
         kv_cache.stride(0), kv_cache.stride(1),
         block_tables.stride(0),
@@ -831,10 +874,12 @@ def decode_manifold_hopper_fp8mma(
     scale: float | None = None,
     num_splits: int | None = None,
 ) -> torch.Tensor:
-    """Hopper sm90 / Ada sm89 / Blackwell sm120 FP8-MMA fused ManifoldKV v2 decode (`2b2b`, `4b2b`, `4b4b`)."""
+    """Hopper sm90 / Ada sm89 / Blackwell sm120 FP8-MMA fused ManifoldKV decode (`2b2b`, `4b2b`, `4b_s4d2b`, `4b4b`)."""
     return _decode_manifold_hopper_impl(
         q_rot, kv_cache, block_tables, seq_lens, config,
-        is_e8_k=False, is_e8_v=False, is_s4d_k=False, is_s4d_v=False,
+        is_e8_k=False, is_e8_v=False,
+        is_s4d_k=bool(getattr(config, "k_use_s4d", False)),
+        is_s4d_v=bool(getattr(config, "v_use_s4d", False)),
         scale=scale, num_splits=num_splits,
     )
 
@@ -866,7 +911,7 @@ def decode_manifold_s4d_hopper_fp8mma(
     scale: float | None = None,
     num_splits: int | None = None,
 ) -> torch.Tensor:
-    """FP8-MMA fused ManifoldKV v3 Signed-4D 16-Shape 1-KB L1-LUT 2-bit decode (`s4d_2b2b`, `4b2b_s4d`)."""
+    """FP8-MMA fused ManifoldKV v4 16-shape SWAR S4D-2b decode (`s4d_2b2b`, `manifold_4b_s4d2b`)."""
     return _decode_manifold_hopper_impl(
         q_rot, kv_cache, block_tables, seq_lens, config,
         is_e8_k=False, is_e8_v=False,

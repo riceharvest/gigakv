@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "manifold-kv"
-version = "2.0.0"
-description = "ManifoldKV: training-free 2-5 bit paged KV-cache compression for vLLM (v2 B=64 wire format, out-of-tree V1 plugin)"
+version = "5.0.0"
+description = "ManifoldKV: training-free 2-5 bit paged KV-cache compression for stock vLLM V1 (manifold_4b_s4d2b, P=16 APC Causal Anchor-Pages, Dual-Band DC, Value-Coherence, physical 2-plane Auto-Demotion, and NoPE Erasure-Zeroing)"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "Apache-2.0" }

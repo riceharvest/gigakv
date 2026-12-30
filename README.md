@@ -227,6 +227,46 @@ the pure-PyTorch reference path needs neither a GPU nor Triton.
 
 ---
 
+## Quickstart (Stock vLLM V1 Out-of-Tree Plugin — v4 / v5)
+
+Install directly against stock vLLM V1 (zero fork required):
+
+```bash
+pip install -e ".[triton,vllm]"
+```
+
+The `vllm.general_plugins` entry point auto-registers all `manifold_*` KV dtypes, including v4/v5 asymmetric `manifold_4b_s4d2b` (4-bit Keys + `S4D-2b` Values), APC-safe `P=16` Causal Anchor-Pages, FP64-reanchored Dual-Band DC, online Value-Coherence `c_b*`, physical 2-plane `K4V4 -> K4V2` Auto-Demotion, absorbed `R_v`, and NoPE / high-gain Erasure-Zeroing.
+
+```bash
+# Recommended stock-vLLM serving with APC (`manifold_4b_s4d2b`)
+vllm serve <model> \
+  --kv-cache-dtype manifold_4b_s4d2b \
+  --enable-prefix-caching
+
+# Or launch with the agent-parallel-longctx profile (P=16 APC, Dual-Band DC,
+# Value-Coherence, L0 key guard, and physical 2-plane Auto-Demotion capped at K4V2)
+MANIFOLD_KV_PROFILE=agent-parallel-longctx \
+VLLM_MANIFOLD_AUTO_DEMOTE=1 \
+VLLM_MANIFOLD_MAX_DEMOTE_TIER=k4v2 \
+manifold-kv-serve <model> --enable-prefix-caching
+
+# Pairing with Frank weight quantization + zero-GEMM absorbed R_v
+MANIFOLD_KV_PROFILE=agent-parallel-longctx \
+MANIFOLD_KV_ABSORBED_RV=1 \
+vllm serve <frank-checkpoint> \
+  --quantization frank --load-format frank \
+  --kv-cache-dtype manifold_4b_s4d2b \
+  --enable-prefix-caching
+```
+
+Key v4/v5 controls:
+- `MANIFOLD_KV_PROFILE=agent-parallel-longctx`: enables `manifold_4b_s4d2b`, `VLLM_MANIFOLD_ANCHOR_PAGE_16=1`, `VLLM_MANIFOLD_DUAL_BAND_DC=1`, `VLLM_MANIFOLD_VALUE_COHERENCE=1`, `VLLM_MANIFOLD_AUTO_DEMOTE=1`, and `VLLM_MANIFOLD_MAX_DEMOTE_TIER=k4v2` (keeps Keys at 4-bit by default; set `VLLM_MANIFOLD_ALLOW_K2_DEMOTE=1` for emergency `K2V2`).
+- `MANIFOLD_KV_ABSORBED_RV=1`: skips online Value/Output rotation GEMMs when `R_v` is pre-folded into `W_V`/`W_O` (e.g., Frank).
+- **1M-Context Scratch & KV-Budget Hardening:** default direct compressed prefill allocates **`0 B`** of BF16 history scratch even at `max_model_len = 1_048_576`; any fallback dequant slab is strictly capped to `<= min(max_num_batched_tokens, 4096)` tokens (`<= 4–16 MiB` vs `2–4 GiB`) with online-softmax chunk-and-merge. `VLLM_MANIFOLD_LOCAL_TAIL=auto` conditionally enables the tail ring only for 2-bit/3-bit presets and scales tail/sink/sink-map buffers to `max_num_seqs` + active dtype only.
+- NoPE / High-Gain Erasure-Zeroing Guard: automatically detects NoPE (`rope_theta == 0`) or high-gain post-QK-norm layers, skips fast-band phase ALU, enforces exact erasure-zeroing scales, and locks global NoPE Keys at `>=4b`.
+
+---
+
 ## Quickstart (vLLM v1)
 
 Install or check out the in-tree vLLM v1 PR ([`vllm-project/vllm#72859`](https://github.com/vllm-project/vllm/pull/72859) / [`riceharvest/vllm@feat/manifold-kv`](https://github.com/riceharvest/vllm/tree/feat/manifold-kv)), then pass `--kv-cache-dtype`:

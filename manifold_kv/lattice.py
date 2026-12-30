@@ -21,6 +21,8 @@ import torch
 __all__ = [
     "D4_GEN",
     "E8_GEN",
+    "S4D_DELTA",
+    "S4D_DEBIASED_GAIN",
     "S4D_PARAMS",
     "S4D_SHAPES_16",
     "nearest_dn",
@@ -32,9 +34,16 @@ __all__ = [
     "radial_uncompand",
     "quantize_lattice_rows",
     "s4d_2b_lut_fp8",
+    "s4d_shapes16_u32",
+    "s4d_shapes16_f32_u32",
+    "s4d_decode_swar_fp8",
     "s4d_encode",
+    "s4d_encode_cosine_optimal",
     "s4d_decode",
     "quantize_s4d_2b_rows",
+    "quantize_s4d_2b_pp_rows",
+    "build_s4d_query_lut",
+    "s4d_asymmetric_dot",
 ]
 
 # Standard Conway–Sloane generator matrices (row-vector convention: p = k @ G)
@@ -327,6 +336,11 @@ def quantize_lattice_rows(
 #   - O(1) 5-orbit encode (no 256-way search, no Viterbi DP)
 #   - 1-load 1 KB FP8 L1-LUT (or 64 B 16-lane warp/subgroup shuffle) decode!
 
+# Empirical N(0, 1) Gaussian MSE of S4D-2b (0.0986) and closed-form debiasing gain
+# 1 / (1 - S4D_DELTA) used when reading OLS-scaled Plane 0 in demoted 2-bit mode.
+S4D_DELTA: float = 0.0986
+S4D_DEBIASED_GAIN: float = 1.0 / (1.0 - S4D_DELTA)
+
 S4D_PARAMS = (
     0.3606643,  # a0
     0.4364638,  # b0
@@ -387,6 +401,54 @@ def s4d_2b_lut_fp8(device: torch.device | None = None) -> torch.Tensor:
     return lut.to(torch.float8_e4m3fn).contiguous()
 
 
+def s4d_shapes16_u32(device: torch.device | None = None) -> torch.Tensor:
+    """Pack the 16 positive FP8-E4M3 4D shapes into 16 ``int32`` words (64 B = 1 cache line).
+
+    Little-endian lane packing: coord ``j`` occupies bits ``[8*j .. 8*j+7]`` with sign
+    bit at ``8*j + 7``. Combined with the 3-op SWAR sign broadcast
+    ``(((code >> 4) * 0x00204081) & 0x01010101) << 7``, XOR reproduces
+    :func:`s4d_2b_lut_fp8` bit-for-bit across all 256 codewords using 64 B instead of 1 KB.
+    """
+    dev = torch.device("cpu") if device is None else device
+    shapes_u8 = S4D_SHAPES_16.to(dev).to(torch.float8_e4m3fn).contiguous().view(torch.uint8)
+    # shapes_u8 is [16, 4] uint8 -> pack into [16] int32 (portable across all torch versions)
+    b0 = shapes_u8[:, 0].to(torch.int32)
+    b1 = shapes_u8[:, 1].to(torch.int32)
+    b2 = shapes_u8[:, 2].to(torch.int32)
+    b3 = shapes_u8[:, 3].to(torch.int32)
+    return (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)).contiguous()
+
+
+def s4d_shapes16_f32_u32(device: torch.device | None = None) -> torch.Tensor:
+    """Return the 16 positive FP32 shapes as ``[16, 4]`` ``int32`` bit patterns (256 B).
+
+    Used by portable FP32 Triton kernels (e.g. sm_86 without native FP8) to flip bit 31
+    via 1-op SWAR XOR without loading a 4 KB FP32 table.
+    """
+    dev = torch.device("cpu") if device is None else device
+    return S4D_SHAPES_16.to(dev).contiguous().view(torch.int32)
+
+
+def s4d_decode_swar_fp8(byte_codes: torch.Tensor) -> torch.Tensor:
+    """Decode ``(...,)`` uint8 S4D-2b byte codes to ``(..., 4)`` ``float8_e4m3fn`` via 16-shape SWAR XOR.
+
+    Bit-exact with ``s4d_2b_lut_fp8()[byte_codes.long()]`` on all 256 byte values ``0..255``.
+    """
+    b = byte_codes.to(torch.int64)
+    shapes16 = s4d_shapes16_u32(device=b.device).to(torch.int64) & 0xFFFFFFFF
+    shape_idx = b & 0x0F
+    s4 = (b >> 4) & 0x0F
+    # 3-op SWAR broadcast of 4 sign bits to bits 7, 15, 23, 31 of the 32-bit word
+    sign_u32 = (((s4 * 0x00204081) & 0x01010101) << 7) & 0xFFFFFFFF
+    fp8x4 = shapes16[shape_idx] ^ sign_u32
+    c0 = (fp8x4 & 0xFF).to(torch.uint8)
+    c1 = ((fp8x4 >> 8) & 0xFF).to(torch.uint8)
+    c2 = ((fp8x4 >> 16) & 0xFF).to(torch.uint8)
+    c3 = ((fp8x4 >> 24) & 0xFF).to(torch.uint8)
+    packed_u8 = torch.stack([c0, c1, c2, c3], dim=-1).contiguous()
+    return packed_u8.view(torch.float8_e4m3fn)
+
+
 def s4d_encode(x4: torch.Tensor) -> torch.Tensor:
     """Encode ``(..., 4)`` unit-RMS floats into ``(...,)`` uint8 S4D-2b byte codes.
 
@@ -394,7 +456,7 @@ def s4d_encode(x4: torch.Tensor) -> torch.Tensor:
     """
     if x4.shape[-1] != 4:
         raise ValueError(f"s4d_encode requires last dim 4, got {x4.shape[-1]}")
-    xf = x4.float()
+    xf = torch.nan_to_num(x4.float(), nan=0.0, posinf=0.0, neginf=0.0)
     shapes = S4D_SHAPES_16.to(xf.device)  # [16, 4]
     shapes_sq = shapes.square().sum(dim=-1)  # [16]
     xa = xf.abs()
@@ -404,6 +466,71 @@ def s4d_encode(x4: torch.Tensor) -> torch.Tensor:
     neg = (xf < 0.0).to(torch.int64)
     sign_bits = neg[..., 0] | (neg[..., 1] << 1) | (neg[..., 2] << 2) | (neg[..., 3] << 3)
     return ((sign_bits << 4) | shape_idx).to(torch.uint8)
+
+
+def s4d_encode_cosine_optimal(
+    y: torch.Tensor,
+    gain_grid: Tuple[float, ...] = (0.85, 0.93, 1.00, 1.08, 1.18),
+    coord_descent_steps: int = 2,
+) -> torch.Tensor:
+    """``S4D-2b++`` cosine-optimal radial-scale encode search (0 extra bytes, 0 decode cost).
+
+    Directly maximizes ``cos^2∠(q, y) = <q, y>^2 / (||q||^2 ||y||^2)`` (minimizing
+    squared tangent angle ``sec^2∠(q, y) - 1`` from Prop. 1(1) / Theorem 10a) across
+    a small radial gain grid ``gain_grid`` followed by ``coord_descent_steps`` rounds
+    of alternating OLS scale update ``lambda <- <q, y> / ||q||^2`` and ``s4d_encode``.
+
+    Args:
+        y: float tensor of shape ``(..., D)`` with ``D % 4 == 0``.
+        gain_grid: radial multipliers evaluated around the row RMS.
+        coord_descent_steps: alternating refinement iterations (>= 0).
+
+    Returns:
+        ``uint8`` tensor of shape ``(..., D // 4)`` containing S4D-2b byte codes.
+    """
+    D = y.shape[-1]
+    if D % 4 != 0:
+        raise ValueError(f"head_dim {D} must be divisible by 4")
+    if y.numel() == 0:
+        return torch.empty((*y.shape[:-1], D // 4), dtype=torch.uint8, device=y.device)
+
+    yf = torch.nan_to_num(y.float(), nan=0.0, posinf=0.0, neginf=0.0)
+    lead = yf.shape[:-1]
+    flat = yf.reshape(-1, D)  # [N, D]
+    rms = flat.square().mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-12)  # [N, 1]
+    y_norm = flat / rms  # [N, D]
+
+    best_codes = torch.zeros((flat.shape[0], D // 4), dtype=torch.uint8, device=yf.device)
+    best_score = torch.full((flat.shape[0],), -1.0, dtype=torch.float32, device=yf.device)
+
+    def _eval_and_keep(inv_lambda: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        nonlocal best_codes, best_score
+        scaled = (y_norm * inv_lambda).reshape(-1, D // 4, 4)
+        codes = s4d_encode(scaled)  # [N, D//4]
+        q = s4d_decode(codes).reshape(-1, D)
+        qy = (q * y_norm).sum(dim=-1)
+        q2 = q.square().sum(dim=-1).clamp_min(1e-12)
+        # Score proportional to cos^2∠(q, y_norm) = max(qy, 0)^2 / q2
+        score = torch.where(qy > 0.0, (qy * qy) / q2, torch.zeros_like(qy))
+        better = score > best_score
+        best_codes = torch.where(better.unsqueeze(-1), codes, best_codes)
+        best_score = torch.where(better, score, best_score)
+        return qy, q2
+
+    grid = gain_grid if len(gain_grid) > 0 else (1.0,)
+    for lam in grid:
+        inv_l = torch.full((flat.shape[0], 1), 1.0 / max(float(lam), 1e-6), device=yf.device)
+        _eval_and_keep(inv_l)
+
+    # Coordinate-descent polish starting from the best grid winner
+    for _ in range(max(0, int(coord_descent_steps))):
+        q_best = s4d_decode(best_codes).reshape(-1, D)
+        qy = (q_best * y_norm).sum(dim=-1, keepdim=True)
+        q2 = q_best.square().sum(dim=-1, keepdim=True).clamp_min(1e-12)
+        lam_opt = (qy / q2).clamp(0.25, 4.0)
+        _eval_and_keep(1.0 / lam_opt)
+
+    return best_codes.reshape(*lead, D // 4).contiguous()
 
 
 def s4d_decode(byte_codes: torch.Tensor) -> torch.Tensor:
@@ -422,18 +549,25 @@ def s4d_decode(byte_codes: torch.Tensor) -> torch.Tensor:
 def quantize_s4d_2b_rows(
     y: torch.Tensor,
     proj_exact: bool = True,
+    cosine_search: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Quantize residual rows ``(..., D)`` using Signed-4D 16-shape (exact 2.00 bpw, 1 KB LUT).
+    """Quantize residual rows ``(..., D)`` using Signed-4D 16-shape (exact 2.00 bpw).
+
+    Set ``cosine_search=True`` (or call :func:`quantize_s4d_2b_pp_rows`) to enable
+    ``S4D-2b++`` cosine-optimal radial-scale search at encode time.
 
     Returns ``(byte_codes [..., D//4] uint8, sc_fp16 [...], y_hat [..., D])``.
     """
     D = y.shape[-1]
     if D % 4 != 0:
         raise ValueError(f"head_dim {D} must be divisible by 4")
-    yf = y.float()
-    rms = yf.square().mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-12)
-    y_norm = (yf / rms).reshape(*yf.shape[:-1], D // 4, 4)
-    byte_codes = s4d_encode(y_norm)  # [..., D//4] uint8
+    yf = torch.nan_to_num(y.float(), nan=0.0, posinf=0.0, neginf=0.0)
+    if cosine_search:
+        byte_codes = s4d_encode_cosine_optimal(yf)
+    else:
+        rms = yf.square().mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-12)
+        y_norm = (yf / rms).reshape(*yf.shape[:-1], D // 4, 4)
+        byte_codes = s4d_encode(y_norm)  # [..., D//4] uint8
     q = s4d_decode(byte_codes).reshape_as(yf)
 
     y_norm2 = yf.square().sum(dim=-1)
@@ -447,10 +581,100 @@ def quantize_s4d_2b_rows(
         )
     else:
         raw_sc = torch.where(
-            q_norm2 > 1e-12,
+            (y_norm2 > 1e-12) & (q_norm2 > 1e-12) & (qy > 0.0),
             (qy / q_norm2.clamp_min(1e-12)).clamp(0.0, 65504.0),
-            torch.zeros_like(q_norm2),
+            torch.zeros_like(y_norm2),
         )
     sc_fp16 = raw_sc.to(torch.float16)
     y_hat = q * sc_fp16.float().unsqueeze(-1)
     return byte_codes, sc_fp16, y_hat
+
+
+def quantize_s4d_2b_pp_rows(
+    y: torch.Tensor,
+    proj_exact: bool = True,
+    gain_grid: Tuple[float, ...] = (0.85, 0.93, 1.00, 1.08, 1.18),
+    coord_descent_steps: int = 2,
+    coherence_scale: float | torch.Tensor = 1.0,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``S4D-2b++`` row quantizer: cosine-optimal radial search + optional Value coherence scale.
+
+    Returns ``(byte_codes [..., D//4] uint8, sc_fp16 [...], y_hat [..., D])``.
+    """
+    D = y.shape[-1]
+    if D % 4 != 0:
+        raise ValueError(f"head_dim {D} must be divisible by 4")
+    yf = torch.nan_to_num(y.float(), nan=0.0, posinf=0.0, neginf=0.0)
+    byte_codes = s4d_encode_cosine_optimal(
+        yf, gain_grid=gain_grid, coord_descent_steps=coord_descent_steps
+    )
+    q = s4d_decode(byte_codes).reshape_as(yf)
+    y_norm2 = yf.square().sum(dim=-1)
+    q_norm2 = q.square().sum(dim=-1)
+    qy = (q * yf).sum(dim=-1)
+    if proj_exact:
+        raw_sc = torch.where(
+            (y_norm2 > 1e-12) & (qy > 1e-12),
+            (y_norm2 / qy.clamp_min(1e-12)),
+            torch.zeros_like(y_norm2),
+        )
+    else:
+        raw_sc = torch.where(
+            (y_norm2 > 1e-12) & (q_norm2 > 1e-12) & (qy > 0.0),
+            (qy / q_norm2.clamp_min(1e-12)),
+            torch.zeros_like(y_norm2),
+        )
+    if isinstance(coherence_scale, torch.Tensor):
+        raw_sc = raw_sc * coherence_scale.to(raw_sc.device, dtype=torch.float32)
+    else:
+        raw_sc = raw_sc * float(coherence_scale)
+    sc_fp16 = raw_sc.clamp(0.0, 65504.0).to(torch.float16)
+    y_hat = q * sc_fp16.float().unsqueeze(-1)
+    return byte_codes, sc_fp16, y_hat
+
+
+def build_s4d_query_lut(q_rot: torch.Tensor) -> torch.Tensor:
+    """Build odd-symmetric 128-entry query-precomputed S4D-2b LUT (``2610.15384`` style).
+
+    For ``q_rot`` of shape ``(..., D)`` (``D % 4 == 0``), precomputes
+    ``T_m[code_lo] = <q_{4m:4m+4}, S4D[code_lo]>`` for ``code_lo in [0, 128)`` (4 KB/head at
+    D=128 in FP32, or 128 entries * D//4 groups). Byte codes ``>= 128`` negate the
+    complement index ``code ^ 0xF0`` (all 4 signs flipped -> exact odd symmetry!).
+
+    Returns:
+        ``lut`` of shape ``(..., D // 4, 128)`` float32.
+    """
+    D = q_rot.shape[-1]
+    if D % 4 != 0:
+        raise ValueError(f"head_dim {D} must be divisible by 4")
+    qf = q_rot.float().reshape(*q_rot.shape[:-1], D // 4, 4)
+    codes_128 = torch.arange(128, dtype=torch.uint8, device=qf.device)
+    proto_128 = s4d_decode(codes_128)  # [128, 4] float32
+    return torch.einsum("...mc,bc->...mb", qf, proto_128).contiguous()
+
+
+def s4d_asymmetric_dot(q_lut: torch.Tensor, k_byte_codes: torch.Tensor) -> torch.Tensor:
+    """Exact inner product ``<q_rot, S4D(k_byte_codes)>`` via 128-entry odd-symmetric LUT.
+
+    Args:
+        q_lut: ``(..., D // 4, 128)`` float32 from :func:`build_s4d_query_lut`.
+        k_byte_codes: ``(..., T, D // 4)`` uint8 S4D-2b byte codes (broadcastable lead dims).
+
+    Returns:
+        ``(..., T)`` float32 exact dot products (zero per-token dequant ALU).
+    """
+    b = k_byte_codes.to(torch.int64)
+    flip = (b & 0x80) != 0
+    # Flipping all 4 sign bits (XOR 0xF0) maps [128..255] -> [0..127] with exact negation
+    idx = torch.where(flip, b ^ 0xF0, b)  # in [0, 127]
+    # Gather along last dim of q_lut: expand q_lut to match [..., T, M, 128]
+    lut = q_lut.unsqueeze(-3)  # [..., 1, M, 128]
+    # Broadcast lead dims if needed
+    target_lead = torch.broadcast_shapes(lut.shape[:-3], idx.shape[:-2])
+    T = idx.shape[-2]
+    M = idx.shape[-1]
+    lut_exp = lut.expand(*target_lead, T, M, 128)
+    idx_exp = idx.expand(*target_lead, T, M).unsqueeze(-1)
+    vals = torch.gather(lut_exp, dim=-1, index=idx_exp).squeeze(-1)
+    signed = torch.where(flip.expand(*target_lead, T, M), -vals, vals)
+    return signed.sum(dim=-1)

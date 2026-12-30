@@ -44,7 +44,7 @@ import logging
 import os
 import sys
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, MutableMapping, Optional, Sequence, Tuple
 
 import torch
 
@@ -70,6 +70,215 @@ DTYPE_ALIASES: Mapping[str, str] = {
 
 #: Environment variable read by `manifold-kv-serve`; also the in-tree knob.
 DTYPE_ENV_VAR = "MANIFOLD_KV"
+
+#: One-flag daily-driver serving profiles (env + canonical KV cache dtype).
+PROFILES: Mapping[str, Mapping[str, Any]] = {
+    "agent-parallel-longctx": {
+        "description": (
+            "Parallel long-context (64K-900K, 100+ turns) agentic stack: "
+            "manifold_4b_s4d2b + P=16 APC Anchor-Pages + Value-Coherence + "
+            "hybrid-safe L0 key skip + FP64-reanchored Dual-Band DC + "
+            "automatic KV-pressure Nested Demotion (K4V4->K4V2->K2V2)."
+        ),
+        "kv_cache_dtype": "manifold_4b_s4d2b",
+        "env": {
+            "MANIFOLD_KV": "manifold_4b_s4d2b",
+            "VLLM_MANIFOLD_ANCHOR_PAGE_16": "1",
+            "VLLM_MANIFOLD_VALUE_COHERENCE": "1",
+            "MANIFOLD_KV_SKIP_L0_KEYS": "1",
+            "VLLM_MANIFOLD_DUAL_BAND_DC": "1",
+            "VLLM_MANIFOLD_AUTO_DEMOTE": "1",
+            "VLLM_MANIFOLD_DEMOTE_HIGH_WATER": "0.85",
+            "VLLM_MANIFOLD_DEMOTE_CRITICAL_WATER": "0.95",
+            "VLLM_MANIFOLD_MAX_DEMOTE_TIER": "k4v2",
+            "VLLM_MANIFOLD_ALLOW_K2_DEMOTE": "0",
+            "VLLM_MANIFOLD_PROTECTED_RECENT_TURNS": "8",
+            "VLLM_MANIFOLD_PROTECTED_RECENT_PAGES": "32",
+        },
+    },
+}
+
+
+def available_profiles() -> Tuple[str, ...]:
+    """Return every supported 1-flag daily-driver profile name."""
+    return tuple(PROFILES)
+
+
+def apply_profile(
+    profile_name: str,
+    *,
+    environ: Optional[MutableMapping[str, str]] = None,
+    overwrite: bool = True,
+    kv_cache_dtype_override: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Apply a named ManifoldKV serving profile to `os.environ` (or a supplied mapping).
+
+    Returns a dictionary containing the canonical `profile`, `kv_cache_dtype`, and
+    the exact `env` variables applied.
+    """
+    key = str(profile_name).strip().lower().replace("_", "-")
+    if key not in PROFILES:
+        raise ValueError(
+            "unknown ManifoldKV profile %r; expected one of %s"
+            % (profile_name, ", ".join(sorted(PROFILES)))
+        )
+    spec = PROFILES[key]
+    target_env: MutableMapping[str, str] = os.environ if environ is None else environ
+    applied: Dict[str, str] = {}
+    for k, v in spec["env"].items():
+        if overwrite or k not in target_env:
+            target_env[k] = str(v)
+            applied[k] = str(v)
+        else:
+            applied[k] = str(target_env[k])
+    dtype = str(spec["kv_cache_dtype"])
+    if kv_cache_dtype_override is not None:
+        dtype = preset_name_for_dtype(kv_cache_dtype_override)
+        target_env[DTYPE_ENV_VAR] = dtype
+        applied[DTYPE_ENV_VAR] = dtype
+    return {
+        "profile": key,
+        "description": str(spec["description"]),
+        "kv_cache_dtype": dtype,
+        "env": applied,
+    }
+
+
+def kv_capacity_report(
+    dtype: str,
+    *,
+    num_layers: int = 32,
+    num_kv_heads: int = 8,
+    head_dim: int = 128,
+    kv_budget_gib: float = 16.0,
+    shared_prefix_tokens: int = 8192,
+    context_lengths: Sequence[int] = (65536, 131072, 262144, 900000),
+) -> Dict[str, Any]:
+    """Compute exact counted KV capacity & parallel-agent concurrency headroom."""
+    canon = preset_name_for_dtype(dtype)
+    h = handler_for_dtype(canon)
+    b_h_t = float(h.bytes_per_head_per_token())
+    bf16_b_h_t = 4.0 * float(head_dim)
+    # Adjust proportionally if caller passes non-default head_dim
+    if int(head_dim) != int(h.cfg.head_dim):
+        b_h_t = (
+            float((head_dim * h.num_bits_key) // 8)
+            + float((head_dim * h.num_bits_value) // 8)
+            + 4.0
+            + (4.0 * float(head_dim)) / 64.0
+        )
+    bytes_per_tok_all_layers = b_h_t * float(num_kv_heads) * float(num_layers)
+    bf16_bytes_per_tok = bf16_b_h_t * float(num_kv_heads) * float(num_layers)
+    budget_bytes = max(0.0, float(kv_budget_gib)) * (1024.0 ** 3)
+    max_tokens = int(budget_bytes // bytes_per_tok_all_layers) if bytes_per_tok_all_layers > 0 else 0
+    bf16_max_tokens = int(budget_bytes // bf16_bytes_per_tok) if bf16_bytes_per_tok > 0 else 0
+    # Nested demotion (K2V2 = 76 B/h/t at D=128) emergency headroom ratio
+    k2v2_b_h_t = float((head_dim * 2) // 8 * 2 + 4 + (4 * head_dim) // 64)
+    k2v2_bytes_per_tok = k2v2_b_h_t * float(num_kv_heads) * float(num_layers)
+    max_tokens_demoted = (
+        int(budget_bytes // k2v2_bytes_per_tok) if k2v2_bytes_per_tok > 0 else 0
+    )
+
+    concurrency: Dict[int, Dict[str, int]] = {}
+    for ctx in context_lengths:
+        c = int(ctx)
+        if c <= 0:
+            continue
+        unique_per_agent = max(1, c - max(0, int(shared_prefix_tokens)))
+        no_apc = max_tokens // c
+        with_apc = (
+            max(0, max_tokens - int(shared_prefix_tokens)) // unique_per_agent
+            if max_tokens >= int(shared_prefix_tokens)
+            else 0
+        )
+        with_apc_demote = (
+            max(0, max_tokens_demoted - int(shared_prefix_tokens)) // unique_per_agent
+            if max_tokens_demoted >= int(shared_prefix_tokens)
+            else 0
+        )
+        bf16_no_apc = bf16_max_tokens // c
+        concurrency[c] = {
+            "bf16_agents": int(bf16_no_apc),
+            "manifold_agents": int(no_apc),
+            "manifold_agents_with_apc": int(with_apc),
+            "manifold_agents_with_apc_and_auto_demote": int(with_apc_demote),
+        }
+    return {
+        "dtype": canon,
+        "num_layers": int(num_layers),
+        "num_kv_heads": int(num_kv_heads),
+        "head_dim": int(head_dim),
+        "kv_budget_gib": float(kv_budget_gib),
+        "bytes_per_head_per_token": b_h_t,
+        "bytes_per_token_all_layers": bytes_per_tok_all_layers,
+        "compression_ratio": bf16_b_h_t / b_h_t if b_h_t > 0 else 1.0,
+        "max_total_kv_tokens": max_tokens,
+        "bf16_max_total_kv_tokens": bf16_max_tokens,
+        "max_total_kv_tokens_demoted_k2v2": max_tokens_demoted,
+        "shared_prefix_tokens": int(shared_prefix_tokens),
+        "concurrency": concurrency,
+    }
+
+
+def format_kv_capacity_report(
+    report: Mapping[str, Any],
+    *,
+    profile: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> str:
+    """Render a compact, plain-text KV capacity & concurrency headroom summary."""
+    lines: List[str] = []
+    hdr = "ManifoldKV v4 capacity (%s, %.1f B/h/t, %.2fx vs BF16)" % (
+        report["dtype"],
+        float(report["bytes_per_head_per_token"]),
+        float(report["compression_ratio"]),
+    )
+    if profile:
+        hdr += " [profile=%s]" % profile
+    lines.append(hdr)
+    lines.append(
+        "  geometry: L=%d Hk=%d D=%d | KV budget=%.1f GiB | max tokens=%d (BF16=%d, K2V2-demote=%d)"
+        % (
+            int(report["num_layers"]),
+            int(report["num_kv_heads"]),
+            int(report["head_dim"]),
+            float(report["kv_budget_gib"]),
+            int(report["max_total_kv_tokens"]),
+            int(report["bf16_max_total_kv_tokens"]),
+            int(report["max_total_kv_tokens_demoted_k2v2"]),
+        )
+    )
+    if env:
+        active = [
+            f"{k}={v}"
+            for k, v in env.items()
+            if k.startswith(("VLLM_MANIFOLD_", "MANIFOLD_KV_"))
+        ]
+        if active:
+            lines.append("  active v4 knobs: " + " ".join(active))
+    conc_parts: List[str] = []
+    for ctx, info in report["concurrency"].items():
+        label = "%dK" % (int(ctx) // 1024) if int(ctx) % 1024 == 0 else "%dK" % round(int(ctx) / 1000)
+        conc_parts.append(
+            "%s: %d agents (BF16=%d, +APC=%d, +AutoDemote=%d)"
+            % (
+                label,
+                int(info["manifold_agents"]),
+                int(info["bf16_agents"]),
+                int(info["manifold_agents_with_apc"]),
+                int(info["manifold_agents_with_apc_and_auto_demote"]),
+            )
+        )
+    if conc_parts:
+        lines.append("  concurrency headroom: " + " | ".join(conc_parts))
+    return "\n".join(lines)
+
+
+def absorb_value_rotation_into_model(*args: Any, **kwargs: Any) -> int:
+    """Absorb `R_v`/`R_v^T` into `W_V`/`W_O` for zero online V/O rotation GEMMs."""
+    from .vllm_ops import absorb_value_rotation_into_model as _absorb
+
+    return _absorb(*args, **kwargs)
 
 #: Modules probed for an upstream `register_kv_cache_dtype` hook, in priority order.
 _HOOK_PROBE_PATHS: Tuple[str, ...] = (
@@ -354,6 +563,13 @@ def register(force: bool = False) -> RegistrationResult:
     if _REGISTRATION is not None and not force:
         return _REGISTRATION
 
+    env_profile = os.environ.get("MANIFOLD_KV_PROFILE", "").strip()
+    if env_profile:
+        try:
+            apply_profile(env_profile, overwrite=False)
+        except ValueError as exc:
+            _LOG.warning("ManifoldKV: ignoring invalid MANIFOLD_KV_PROFILE=%r (%s)", env_profile, exc)
+
     registry = handlers()
     dtypes = tuple(registry)
 
@@ -458,7 +674,7 @@ def register(force: bool = False) -> RegistrationResult:
 
 
 #: Out-of-tree vLLM backend enum names per production ManifoldKV preset.
-_BACKEND_ENUM_MAP: Mapping[str, Tuple[str, str]] = {
+_ALL_BACKEND_ENUM_MAP: Mapping[str, Tuple[str, str]] = {
     "manifold_2b2b": (
         "MANIFOLD_2B2B",
         "manifold_kv.vllm_attn_backend.Manifold2B2BBackend",
@@ -467,14 +683,41 @@ _BACKEND_ENUM_MAP: Mapping[str, Tuple[str, str]] = {
         "MANIFOLD_S4D_2B2B",
         "manifold_kv.vllm_attn_backend.ManifoldS4D2B2BBackend",
     ),
+    "manifold_3b2b": (
+        "MANIFOLD_3B2B",
+        "manifold_kv.vllm_attn_backend.Manifold3B2BBackend",
+    ),
+    "manifold_3b3b": (
+        "MANIFOLD_3B3B",
+        "manifold_kv.vllm_attn_backend.Manifold3B3BBackend",
+    ),
+    "manifold_4b2b": (
+        "MANIFOLD_4B2B",
+        "manifold_kv.vllm_attn_backend.Manifold4B2BBackend",
+    ),
+    "manifold_4b_s4d2b": (
+        "MANIFOLD_4B_S4D2B",
+        "manifold_kv.vllm_attn_backend.Manifold4BS4D2BBackend",
+    ),
+    "manifold_4b3b": (
+        "MANIFOLD_4B3B",
+        "manifold_kv.vllm_attn_backend.Manifold4B3BBackend",
+    ),
     "manifold_4b4b": (
         "MANIFOLD_4B4B",
         "manifold_kv.vllm_attn_backend.Manifold4B4BBackend",
+    ),
+    "manifold_5b4b_fp16": (
+        "MANIFOLD_5B4B_FP16",
+        "manifold_kv.vllm_attn_backend.Manifold5B4BFP16Backend",
     ),
     "manifold_5b5b_fp16": (
         "MANIFOLD_5B5B_FP16",
         "manifold_kv.vllm_attn_backend.Manifold5B5BFP16Backend",
     ),
+}
+_BACKEND_ENUM_MAP: Mapping[str, Tuple[str, str]] = {
+    k: v for k, v in _ALL_BACKEND_ENUM_MAP.items() if k in PRESETS
 }
 
 
@@ -595,14 +838,39 @@ def _install_vllm_backend_and_hooks() -> List[str]:
                 )
                 if (
                     isinstance(cache_dtype, str)
-                    and cache_dtype in _BACKEND_ENUM_MAP
+                    and cache_dtype in _ALL_BACKEND_ENUM_MAP
                     and not getattr(vllm_config.model_config, "use_mla", False)
                 ):
                     from manifold_kv.vllm_attn_backend import MANIFOLD_BACKEND_CLASSES
+                    from manifold_kv.vllm_ops import compute_safe_l0_skip_config
 
                     mkv_cls = MANIFOLD_BACKEND_CLASSES.get(cache_dtype)
                     if mkv_cls is not None:
                         backend_cls = mkv_cls
+                    # Guard against vLLM #75841 LCM page-size blowup when L0 skip is requested
+                    skip_l0, sep_grp, reason = compute_safe_l0_skip_config(
+                        is_hybrid=True,
+                        attn_block_size=int(
+                            getattr(
+                                getattr(vllm_config, "cache_config", None),
+                                "block_size",
+                                64,
+                            )
+                            or 64
+                        ),
+                        has_separate_page_groups=bool(
+                            getattr(
+                                getattr(vllm_config, "cache_config", None),
+                                "enable_separate_page_groups",
+                                False,
+                            )
+                        ),
+                    )
+                    if not skip_l0 and reason.startswith("blocked_hybrid"):
+                        _LOG.warning(
+                            "ManifoldKV: %s — keeping Layer-0 quantized on hybrid model to avoid LCM block-size blowup.",
+                            reason,
+                        )
                 return orig_align_hybrid(cls, vllm_config, backend_cls)
 
             plat_cls._align_hybrid_block_size = _mkv_align_hybrid_block_size
@@ -620,14 +888,57 @@ def _install_vllm_backend_and_hooks() -> List[str]:
                 getattr(vllm_config, "cache_config", None), "cache_dtype", ""
             )
             if isinstance(cache_dtype, str) and cache_dtype.startswith("manifold_"):
-                from manifold_kv.vllm_ops import attach_manifold_qk_norm_weights
+                from manifold_kv.vllm_ops import (
+                    _detect_hybrid_attention_model,
+                    attach_manifold_dual_band_carriers,
+                    attach_manifold_qk_norm_weights,
+                    should_skip_layer0_keys,
+                )
 
                 n_qk = attach_manifold_qk_norm_weights(model)
+                n_db = attach_manifold_dual_band_carriers(
+                    model,
+                    block_size=int(
+                        getattr(getattr(vllm_config, "cache_config", None), "block_size", 64)
+                        or 64
+                    ),
+                )
+                is_hybrid = _detect_hybrid_attention_model(model)
+                blk_sz = int(
+                    getattr(getattr(vllm_config, "cache_config", None), "block_size", 64)
+                    or 64
+                )
+                sep_grp = bool(
+                    getattr(
+                        getattr(vllm_config, "cache_config", None),
+                        "enable_separate_page_groups",
+                        False,
+                    )
+                )
+                model_absorbed_rv = bool(getattr(model, "absorbed_manifold_rv", False))
+                for mod_name, mod in model.named_modules():
+                    attn = getattr(mod, "attn", None)
+                    if attn is not None:
+                        if model_absorbed_rv or getattr(mod, "_mkv_absorbed_rv", False):
+                            attn._mkv_absorbed_rv = True
+                        if should_skip_layer0_keys(
+                            layer_name=mod_name,
+                            is_hybrid=is_hybrid,
+                            attn_block_size=blk_sz,
+                            has_separate_page_groups=sep_grp,
+                        ):
+                            attn._mkv_skip_l0_keys = True
                 if n_qk > 0:
                     _LOG.info(
                         "ManifoldKV plugin attached post-RoPE Cauchy-Schwarz "
                         "preconditioning to %d QK-norm attention layers.",
                         n_qk,
+                    )
+                if n_db > 0:
+                    _LOG.info(
+                        "ManifoldKV plugin attached Dual-Band DC k_proj.bias carriers "
+                        "to %d attention layers.",
+                        n_db,
                     )
             return model
 
@@ -742,9 +1053,15 @@ __all__ = [
     "DTYPE_PREFIX",
     "DTYPE_ALIASES",
     "DTYPE_ENV_VAR",
+    "PROFILES",
     "INSTALL_HINT",
     "RegistrationResult",
     "ManifoldKVDTypeHandler",
+    "available_profiles",
+    "apply_profile",
+    "kv_capacity_report",
+    "format_kv_capacity_report",
+    "absorb_value_rotation_into_model",
     "register",
     "registered_dtypes",
     "reset_registration",

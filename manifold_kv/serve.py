@@ -18,17 +18,23 @@ instead of raising `ModuleNotFoundError`.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import sys
-from typing import Any, List, Optional, Sequence
+from pathlib import Path
+from typing import Any, List, Optional, Sequence, Tuple
 
 from . import __version__
 from .plugin import (
     DTYPE_ENV_VAR,
     INSTALL_HINT,
+    apply_profile,
+    available_profiles,
     describe_dtypes,
+    format_kv_capacity_report,
     have_vllm,
+    kv_capacity_report,
     normalize_dtype,
     preset_name_for_dtype,
     supported_dtypes,
@@ -43,13 +49,15 @@ _VLLM_CLI_MODULES = ("vllm.entrypoints.cli.main",)
 
 _EPILOG = """\
 examples:
+  manifold-kv-serve Qwen/Qwen3-4B-Instruct-2507 --profile agent-parallel-longctx
   manifold-kv-serve Qwen/Qwen3-4B-Instruct-2507 --kv-cache-dtype manifold_4b2b
   manifold-kv-serve Qwen/Qwen3-4B-Instruct-2507 --kv-cache-dtype manifold_4b4b --port 8000
   manifold-kv-serve --list-kv-cache-dtypes
   manifold-kv-serve --dry-run Qwen/Qwen3-4B-Instruct-2507 --kv-cache-dtype manifold_2b2b
 
+profiles: %s
 presets: %s
-""" % ", ".join(supported_dtypes())
+""" % (", ".join(available_profiles()), ", ".join(supported_dtypes()))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -65,9 +73,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--version", action="version", version="%s %s" % (PROG, __version__)
     )
     parser.add_argument(
+        "--profile",
+        choices=available_profiles(),
+        default=None,
+        help="1-flag serving profile (e.g. agent-parallel-longctx)",
+    )
+    parser.add_argument(
         "--kv-cache-dtype",
         dest="kv_cache_dtype",
-        default=os.environ.get(DTYPE_ENV_VAR) or DEFAULT_DTYPE,
+        default=None,
         metavar="DTYPE",
         help="ManifoldKV preset to store K/V in (default: %s; env %s)"
         % (DEFAULT_DTYPE, DTYPE_ENV_VAR),
@@ -83,9 +97,113 @@ def build_parser() -> argparse.ArgumentParser:
         help="print the vLLM command line that would run, then exit (works without vLLM)",
     )
     parser.add_argument(
+        "--anchor-page-16",
+        action="store_true",
+        help="enable APC-safe P=16 Causal Anchor-Page mode (M=4, 4x smaller tail)",
+    )
+    parser.add_argument(
+        "--skip-l0-keys",
+        action="store_true",
+        help="keep Layer-0 keys unquantized (guarded against hybrid LCM blowup)",
+    )
+    parser.add_argument(
+        "--value-coherence",
+        action="store_true",
+        help="enable online per-block Value-coherence scaling c_b* (Prop. 1(3))",
+    )
+    parser.add_argument(
+        "--dual-band-dc",
+        action="store_true",
+        help="enable FP64-reanchored Dual-Band DC fast-band pre-RoPE carrier",
+    )
+    parser.add_argument(
+        "--auto-demote",
+        action="store_true",
+        help="enable automatic KV-pressure ManifoldNestedDemotionController (K4V4->K4V2->K2V2)",
+    )
+    parser.add_argument(
+        "--demote-high-water",
+        type=float,
+        default=None,
+        help="KV occupancy high-water mark for automatic demotion (default: 0.85)",
+    )
+    parser.add_argument(
+        "--protected-recent-turns",
+        type=int,
+        default=None,
+        help="recent turns strictly kept at K4V4 under auto-demotion (default: 8)",
+    )
+    parser.add_argument(
+        "--protected-recent-pages",
+        type=int,
+        default=None,
+        help="recent pages strictly kept at K4V4 under auto-demotion (default: 32)",
+    )
+    parser.add_argument(
+        "--max-demote-tier",
+        choices=("k4v2", "k2v2"),
+        default=None,
+        help="deepest auto-demotion tier: k4v2 (default, keeps Keys at 4-bit) or k2v2 (emergency 2-bit Keys)",
+    )
+    parser.add_argument(
+        "--absorbed-rv",
+        action="store_true",
+        help="skip online V/O rotation GEMMs when R_v/R_v^T is pre-absorbed into W_V/W_O (e.g. Frank)",
+    )
+    parser.add_argument(
+        "--kv-budget-gib",
+        type=float,
+        default=None,
+        help="KV-cache VRAM budget (GiB) for capacity/concurrency headroom printout",
+    )
+    parser.add_argument(
+        "--rotation",
+        choices=("haar", "rht2"),
+        default=None,
+        help="rotation transform: dense Haar (default) or fast O(D log D) RHT2",
+    )
+    parser.add_argument(
         "model", nargs="?", metavar="MODEL", help="model path or Hugging Face repo id"
     )
     return parser
+
+
+def _probe_model_kv_geometry(model: str) -> Tuple[int, int, int]:
+    """Best-effort local `config.json` probe returning `(num_layers, num_kv_heads, head_dim)`."""
+    cfg_path: Optional[Path] = None
+    p = Path(model)
+    if p.is_dir() and (p / "config.json").is_file():
+        cfg_path = p / "config.json"
+    elif p.is_file() and p.name == "config.json":
+        cfg_path = p
+    if cfg_path is not None:
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            n_layers = int(cfg.get("num_hidden_layers") or cfg.get("n_layer") or 32)
+            n_heads = int(cfg.get("num_attention_heads") or cfg.get("n_head") or 32)
+            n_kv = int(cfg.get("num_key_value_heads") or n_heads)
+            head_dim = int(
+                cfg.get("head_dim")
+                or (int(cfg.get("hidden_size", 4096)) // max(1, n_heads))
+            )
+            return n_layers, n_kv, head_dim
+        except Exception:
+            pass
+    return 32, 8, 128
+
+
+def _default_kv_budget_gib(explicit_gib: Optional[float]) -> float:
+    if explicit_gib is not None and explicit_gib > 0:
+        return float(explicit_gib)
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            free_b, _ = torch.cuda.mem_get_info()
+            return max(1.0, round(0.75 * float(free_b) / (1024.0 ** 3), 2))
+    except Exception:
+        pass
+    return 16.0
 
 
 def build_vllm_argv(model: str, dtype: str, extra: Sequence[str]) -> List[str]:
@@ -172,8 +290,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if ns.list_kv_cache_dtypes:
         return _print_dtype_table()
 
+    profile_info: Optional[dict[str, Any]] = None
+    if ns.profile is not None:
+        try:
+            profile_info = apply_profile(
+                ns.profile,
+                kv_cache_dtype_override=ns.kv_cache_dtype,
+            )
+        except ValueError as exc:
+            print("error: %s" % exc, file=sys.stderr)
+            print("presets: %s" % ", ".join(supported_dtypes()), file=sys.stderr)
+            return 2
+        raw_dtype = str(profile_info["kv_cache_dtype"])
+    else:
+        raw_dtype = ns.kv_cache_dtype or os.environ.get(DTYPE_ENV_VAR) or DEFAULT_DTYPE
+
     try:
-        dtype = preset_name_for_dtype(ns.kv_cache_dtype)
+        dtype = preset_name_for_dtype(raw_dtype)
     except ValueError as exc:
         print("error: %s" % exc, file=sys.stderr)
         print("presets: %s" % ", ".join(supported_dtypes()), file=sys.stderr)
@@ -183,18 +316,83 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         parser.error("MODEL is required unless --list-kv-cache-dtypes/--dry-run is used")
     assert ns.model is not None
 
+    if ns.anchor_page_16:
+        os.environ["VLLM_MANIFOLD_ANCHOR_PAGE_16"] = "1"
+    if ns.skip_l0_keys:
+        os.environ["MANIFOLD_KV_SKIP_L0_KEYS"] = "1"
+    if ns.value_coherence:
+        os.environ["VLLM_MANIFOLD_VALUE_COHERENCE"] = "1"
+    if ns.dual_band_dc:
+        os.environ["VLLM_MANIFOLD_DUAL_BAND_DC"] = "1"
+    if ns.auto_demote:
+        os.environ["VLLM_MANIFOLD_AUTO_DEMOTE"] = "1"
+    if ns.demote_high_water is not None:
+        os.environ["VLLM_MANIFOLD_DEMOTE_HIGH_WATER"] = str(ns.demote_high_water)
+    if ns.protected_recent_turns is not None:
+        os.environ["VLLM_MANIFOLD_PROTECTED_RECENT_TURNS"] = str(ns.protected_recent_turns)
+    if ns.protected_recent_pages is not None:
+        os.environ["VLLM_MANIFOLD_PROTECTED_RECENT_PAGES"] = str(ns.protected_recent_pages)
+    if ns.max_demote_tier is not None:
+        os.environ["VLLM_MANIFOLD_MAX_DEMOTE_TIER"] = ns.max_demote_tier
+        os.environ["VLLM_MANIFOLD_ALLOW_K2_DEMOTE"] = "1" if ns.max_demote_tier == "k2v2" else "0"
+        if profile_info is not None:
+            profile_info["env"]["VLLM_MANIFOLD_MAX_DEMOTE_TIER"] = ns.max_demote_tier
+            profile_info["env"]["VLLM_MANIFOLD_ALLOW_K2_DEMOTE"] = os.environ["VLLM_MANIFOLD_ALLOW_K2_DEMOTE"]
+    if ns.absorbed_rv:
+        os.environ["MANIFOLD_KV_ABSORBED_RV"] = "1"
+    if ns.rotation is not None:
+        os.environ["VLLM_MANIFOLD_ROTATION"] = ns.rotation
+
     vllm_argv = build_vllm_argv(ns.model, dtype, vllm_passthrough)
-    if ns.dry_run:
-        print(
-            "%s=%s vllm %s"
-            % (DTYPE_ENV_VAR, dtype, " ".join(_shell_quote(a) for a in vllm_argv))
+    if profile_info is not None or not ns.dry_run:
+        n_layers, n_kv_heads, head_dim = _probe_model_kv_geometry(ns.model)
+        budget_gib = _default_kv_budget_gib(ns.kv_budget_gib)
+        rep = kv_capacity_report(
+            dtype,
+            num_layers=n_layers,
+            num_kv_heads=n_kv_heads,
+            head_dim=head_dim,
+            kv_budget_gib=budget_gib,
         )
+        if profile_info is not None:
+            print(
+                format_kv_capacity_report(
+                    rep, profile=profile_info["profile"], env=os.environ
+                )
+            )
+    if ns.dry_run:
+        if profile_info is not None:
+            env_prefix = " ".join(
+                "%s=%s" % (k, _shell_quote(str(v)))
+                for k, v in profile_info["env"].items()
+            )
+            print(
+                "%s vllm %s"
+                % (env_prefix, " ".join(_shell_quote(a) for a in vllm_argv))
+            )
+        else:
+            print(
+                "%s=%s vllm %s"
+                % (DTYPE_ENV_VAR, dtype, " ".join(_shell_quote(a) for a in vllm_argv))
+            )
         return 0
 
     if not have_vllm():
         print(INSTALL_HINT, file=sys.stderr)
         print("presets: %s" % ", ".join(supported_dtypes()), file=sys.stderr)
         return 2
+
+    if profile_info is None:
+        n_layers, n_kv_heads, head_dim = _probe_model_kv_geometry(ns.model)
+        budget_gib = _default_kv_budget_gib(ns.kv_budget_gib)
+        rep = kv_capacity_report(
+            dtype,
+            num_layers=n_layers,
+            num_kv_heads=n_kv_heads,
+            head_dim=head_dim,
+            kv_budget_gib=budget_gib,
+        )
+        print(format_kv_capacity_report(rep, env=os.environ))
 
     return _launch(vllm_argv, dtype)
 

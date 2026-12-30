@@ -97,6 +97,10 @@ try:  # pragma: no cover
     from . import layout as _layout
 except Exception:  # pragma: no cover
     _layout = None  # type: ignore[assignment]
+try:  # pragma: no cover
+    from . import lattice as _lattice
+except Exception:  # pragma: no cover
+    _lattice = None  # type: ignore[assignment]
 
 LOG2E = 1.4426950408889634
 
@@ -121,6 +125,10 @@ __all__ = [
     "dequant_subblocks_torch",
     "decode_manifold_v2",
     "decode_manifold_v2_torch",
+    "decode_manifold_dual_band",
+    "decode_manifold_dual_band_torch",
+    "decode_manifold_causal_anchor",
+    "decode_manifold_causal_anchor_torch",
     "scatter_exact_tokens",
     "scatter_exact_tokens_torch",
     "apply_rope_single_head",
@@ -155,6 +163,8 @@ class RecordSpec:
     block_size: int = 64
     k_pack: str = "auto"
     v_pack: str = "auto"
+    k_use_s4d: bool = False
+    v_use_s4d: bool = False
 
     # -- derived geometry -------------------------------------------------------------
     @property
@@ -210,6 +220,10 @@ class RecordSpec:
         for bits in (self.k_bits, self.v_bits):
             if not 1 <= bits <= 8:
                 raise ValueError(f"bit width must be in 1..8, got {bits}")
+        if self.k_use_s4d and self.k_bits != 2:
+            raise ValueError(f"k_use_s4d requires k_bits=2, got {self.k_bits}")
+        if self.v_use_s4d and self.v_bits != 2:
+            raise ValueError(f"v_use_s4d requires v_bits=2, got {self.v_bits}")
         if self.sub_blk % 8:
             raise ValueError(f"sub_blk must be a multiple of 8, got {self.sub_blk}")
         return self
@@ -220,12 +234,16 @@ class RecordSpec:
 
         ``cfg`` may be a :class:`RecordSpec`, a ``manifold_kv.layout.ManifoldKVConfig``
         (anything exposing ``k_bits``/``v_bits`` and optionally ``head_dim``,
-        ``block_size``/``sub_blk``), or a preset name such as ``"manifold_4b2b"``.
+        ``block_size``/``sub_blk``), or a preset name such as ``"manifold_4b2b"`` or
+        ``"manifold_4b_s4d2b"``.
         """
         if isinstance(cfg, RecordSpec):
             base: Dict[str, object] = {
                 f: getattr(cfg, f)
-                for f in ("head_dim", "k_bits", "v_bits", "sub_blk", "block_size", "k_pack", "v_pack")
+                for f in (
+                    "head_dim", "k_bits", "v_bits", "sub_blk", "block_size",
+                    "k_pack", "v_pack", "k_use_s4d", "v_use_s4d",
+                )
             }
         elif isinstance(cfg, str):
             base = cls._preset_kwargs(cfg)
@@ -240,6 +258,8 @@ class RecordSpec:
                 ("sub_blk", "sub_blk"),
                 ("sub_blk", "sub_block"),  # manifold_kv.layout.ManifoldKVConfig
                 ("block_size", "block_size"),
+                ("k_use_s4d", "k_use_s4d"),
+                ("v_use_s4d", "v_use_s4d"),
             ):
                 if hasattr(cfg, attr) and name not in base:
                     base[name] = getattr(cfg, attr)
@@ -258,8 +278,12 @@ class RecordSpec:
 
     @staticmethod
     def _preset_kwargs(name: str) -> Dict[str, object]:
-        """Parse ``manifold_<k>b<v>b[_fp16]`` names without importing the presets."""
+        """Parse ``manifold_<k>b<v>b[_fp16]``, ``manifold_s4d_2b2b``, ``manifold_4b_s4d2b``."""
         key = name.strip().lower()
+        if key == "manifold_s4d_2b2b":
+            return {"k_bits": 2, "v_bits": 2, "k_use_s4d": True, "v_use_s4d": True}
+        if key == "manifold_4b_s4d2b":
+            return {"k_bits": 4, "v_bits": 2, "k_use_s4d": False, "v_use_s4d": True}
         if key.startswith("manifold_"):
             key = key[len("manifold_") :]
         key = key.split("_")[0]
@@ -560,18 +584,30 @@ def _deq_2b_alg_torch(codes: torch.Tensor) -> torch.Tensor:
     return torch.where((c & 2) != 0, mag, -mag).float()
 
 
+def _deq_s4d_2b_torch(raw_bytes: torch.Tensor, head_dim: int) -> torch.Tensor:
+    """Decode ``[..., D//4]`` uint8 S4D-2b byte codes into ``[..., D]`` FP32 via 16-shape SWAR."""
+    if _lattice is not None:
+        return _lattice.s4d_decode(raw_bytes).reshape(*raw_bytes.shape[:-1], head_dim)
+    raise RuntimeError("manifold_kv.lattice is required for S4D-2b decoding")
+
+
+def _get_s4d_shapes_f32_u32(device: torch.device) -> torch.Tensor:
+    if _lattice is not None:
+        return _lattice.s4d_shapes16_f32_u32(device=device)
+    return torch.zeros((16, 4), dtype=torch.int32, device=device)
+
+
 def dequant_subblocks_torch(
     kv_sub: torch.Tensor,
     spec: RecordSpec,
     codebooks: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     alg_2b: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Dequantise v2 records to ``(k, v)`` in rotated space, ``[..., n_heads, sub_blk, D]``.
+    """Dequantise v2/v4 records to ``(k, v)`` in rotated space, ``[..., n_heads, sub_blk, D]``.
 
     Applies the FP16 sub-block DC mean only where the bit-15 gate is set, exactly as
-    the decode kernel does, and returns FP32.  With ``alg_2b=True`` a 2-bit K or V
-    plane is reconstructed with the same exact fp32 centroid constants as the kernel's
-    zero-LUT path (``_deq_2b_alg_f32``) instead of the lookup table.
+    the decode kernel does, and returns FP32. Supports scalar 1..5-bit Lloyd-Max and
+    Signed-4D 16-shape ``S4D-2b`` (symmetric or asymmetric, e.g. ``manifold_4b_s4d2b``).
     """
     spec = spec.validate()
     cbk, cbv = codebooks if codebooks is not None else (None, None)
@@ -583,15 +619,39 @@ def dequant_subblocks_torch(
     off = record_layout(spec)
     lead = kv_sub.shape[:-1]
     H = lead[-1]
-    k_codes, v_codes, k_sc, k_gate, v_sc, v_gate = unpack_subblock_codes_torch(kv_sub, spec)
+    kv8 = kv_sub if kv_sub.dtype == torch.uint8 else kv_sub.contiguous().view(torch.uint8)
+    k_sc, k_gate = unpack_scale_gate_torch(
+        _slice_bytes(kv8, off["k_sc"], (*lead[:-1], H, spec.sub_blk, SCALE_BYTES))
+        .view(torch.uint16)
+        .reshape(*lead[:-1], H, spec.sub_blk)
+    )
+    v_sc, v_gate = unpack_scale_gate_torch(
+        _slice_bytes(kv8, off["v_sc"], (*lead[:-1], H, spec.sub_blk, SCALE_BYTES))
+        .view(torch.uint16)
+        .reshape(*lead[:-1], H, spec.sub_blk)
+    )
     k_mu = _slice_bytes(
-        kv_sub, off["k_mu"], (*lead[:-1], H, spec.head_dim, MU_BYTES)
+        kv8, off["k_mu"], (*lead[:-1], H, spec.head_dim, MU_BYTES)
     ).view(torch.float16).reshape(*lead[:-1], H, spec.head_dim).float()
     v_mu = _slice_bytes(
-        kv_sub, off["v_mu"], (*lead[:-1], H, spec.head_dim, MU_BYTES)
+        kv8, off["v_mu"], (*lead[:-1], H, spec.head_dim, MU_BYTES)
     ).view(torch.float16).reshape(*lead[:-1], H, spec.head_dim).float()
-    kv_codes = _deq_2b_alg_torch(k_codes) if (alg_2b and spec.k_bits == 2) else cbk.float()[k_codes]
-    vv_codes = _deq_2b_alg_torch(v_codes) if (alg_2b and spec.v_bits == 2) else cbv.float()[v_codes]
+
+    k_raw = _slice_bytes(kv8, off["k_codes"], (*lead[:-1], H, spec.sub_blk, spec.k_row_bytes))
+    v_raw = _slice_bytes(kv8, off["v_codes"], (*lead[:-1], H, spec.sub_blk, spec.v_row_bytes))
+
+    if spec.k_use_s4d:
+        kv_codes = _deq_s4d_2b_torch(k_raw, spec.head_dim)
+    else:
+        k_codes = unpack_codes_torch(k_raw, spec.k_bits, spec.head_dim, spec.k_mode)
+        kv_codes = _deq_2b_alg_torch(k_codes) if (alg_2b and spec.k_bits == 2) else cbk.float()[k_codes]
+
+    if spec.v_use_s4d:
+        vv_codes = _deq_s4d_2b_torch(v_raw, spec.head_dim)
+    else:
+        v_codes = unpack_codes_torch(v_raw, spec.v_bits, spec.head_dim, spec.v_mode)
+        vv_codes = _deq_2b_alg_torch(v_codes) if (alg_2b and spec.v_bits == 2) else cbv.float()[v_codes]
+
     k = kv_codes * k_sc.unsqueeze(-1) + torch.where(
         k_gate.unsqueeze(-1) > 0.0, k_mu.unsqueeze(-2), 0.0
     )
@@ -875,10 +935,32 @@ if HAVE_TRITON:
         return code
 
     @triton.jit
+    def _load_s4d_lane_swar_f32(
+        base_ptr,
+        s4d_shapes_u32_ptr,  # [16, 4] int32 bit patterns of positive FP32 shapes (256 B)
+        offs_t,
+        valid,
+        offs_c,
+        LANE: tl.constexpr,
+        ROW_BYTES: tl.constexpr,
+    ):
+        """16-shape SWAR sign-XOR unpack for S4D-2b lane ``d = 4*offs_c + LANE`` -> FP32."""
+        raw = tl.load(
+            base_ptr + offs_t[:, None] * ROW_BYTES + offs_c[None, :],
+            mask=valid[:, None],
+            other=0,
+        ).to(tl.uint32)
+        shape_idx = raw & 15
+        mag_u32 = tl.load(s4d_shapes_u32_ptr + shape_idx * 4 + LANE).to(tl.uint32, bitcast=True)
+        sign_u32 = ((raw >> (4 + LANE)) & 1) << 31
+        return (mag_u32 ^ sign_u32).to(tl.float32, bitcast=True)
+
+    @triton.jit
     def _key_group(
         q_ptr,
         k_base,
         cbk_ptr,
+        s4d_shapes_ptr,
         kmu_p,
         valid,
         offs_t,
@@ -891,6 +973,7 @@ if HAVE_TRITON:
         PACK_MODE: tl.constexpr,
         HAS_HI: tl.constexpr,
         ALG_2B: tl.constexpr,
+        IS_S4D: tl.constexpr,
     ):
         """One lane of QK^T: returns ``(q . c, q . mu_b)`` for ``logits = dot*s_t + mu*g_t``.
 
@@ -898,13 +981,18 @@ if HAVE_TRITON:
         scaled by the per-token scale -- folding it in before the scale multiply would
         bias every logit (the bug this split exists to prevent).
         """
-        code = _load_codes(
-            k_base, offs_t, valid, offs_c, LANE, BITS, ROW_BYTES, HEAD_DIM, PACK_MODE, HAS_HI
-        )
-        if ALG_2B == 1:
-            kv = _deq_2b_alg_f32(code)
+        if IS_S4D == 1:
+            kv = _load_s4d_lane_swar_f32(
+                k_base, s4d_shapes_ptr, offs_t, valid, offs_c, LANE, ROW_BYTES
+            )
         else:
-            kv = tl.load(cbk_ptr + code).to(tl.float32)
+            code = _load_codes(
+                k_base, offs_t, valid, offs_c, LANE, BITS, ROW_BYTES, HEAD_DIM, PACK_MODE, HAS_HI
+            )
+            if ALG_2B == 1:
+                kv = _deq_2b_alg_f32(code)
+            else:
+                kv = tl.load(cbk_ptr + code).to(tl.float32)
         d = offs_c * 4 + LANE
         q = tl.load(q_ptr + d[None, :]) * scale_log2  # [GPB, NC], pre-scaled by scale*log2(e)
         mu = tl.load(kmu_p + d).to(tl.float32)  # [NC] FP16 rotated sub-block DC mean
@@ -919,6 +1007,7 @@ if HAVE_TRITON:
         v_sc,
         v_gate,
         cbv_ptr,
+        s4d_shapes_ptr,
         vm_p,
         v_base,
         valid,
@@ -931,15 +1020,21 @@ if HAVE_TRITON:
         PACK_MODE: tl.constexpr,
         HAS_HI: tl.constexpr,
         ALG_2B: tl.constexpr,
+        IS_S4D: tl.constexpr,
     ):
         """One lane of the PV term: ``p * s_t^V * c + (sum p) * g_t^V * mu_b``."""
-        code = _load_codes(
-            v_base, offs_t, valid, offs_c, LANE, BITS, ROW_BYTES, HEAD_DIM, PACK_MODE, HAS_HI
-        )
-        if ALG_2B == 1:
-            vv = _deq_2b_alg_f32(code)
+        if IS_S4D == 1:
+            vv = _load_s4d_lane_swar_f32(
+                v_base, s4d_shapes_ptr, offs_t, valid, offs_c, LANE, ROW_BYTES
+            )
         else:
-            vv = tl.load(cbv_ptr + code).to(tl.float32)
+            code = _load_codes(
+                v_base, offs_t, valid, offs_c, LANE, BITS, ROW_BYTES, HEAD_DIM, PACK_MODE, HAS_HI
+            )
+            if ALG_2B == 1:
+                vv = _deq_2b_alg_f32(code)
+            else:
+                vv = tl.load(cbv_ptr + code).to(tl.float32)
         pv = p * v_sc[None, :]
         acc = acc * alpha[:, None] + tl.sum(pv[:, :, None] * vv[None, :, :], axis=1)
         d = offs_c * 4 + LANE
@@ -953,8 +1048,9 @@ if HAVE_TRITON:
         kv_sub_ptr,       # (nsub_total, Hk, record_bytes) uint8
         block_table_ptr,  # (B, max_num_blocks) int32
         seq_lens_ptr,     # (B,) int32
-        cbk_ptr,          # (2**k_bits,) fp16 Lloyd-Max table
-        cbv_ptr,          # (2**v_bits,) fp16 Lloyd-Max table
+        cbk_ptr,          # (2**k_bits,) fp16/fp32 Lloyd-Max table
+        cbv_ptr,          # (2**v_bits,) fp16/fp32 Lloyd-Max table
+        s4d_shapes_ptr,   # (16, 4) int32 bit patterns of positive FP32 S4D-2b shapes
         mid_o_ptr,        # (B, Hq, NUM_SPLITS, D) fp32
         mid_lse_ptr,      # (B, Hq, NUM_SPLITS) fp32 (log2 domain)
         scale_log2,
@@ -984,6 +1080,8 @@ if HAVE_TRITON:
         K_HAS_HI: tl.constexpr,
         V_HAS_HI: tl.constexpr,
         ALG_2B: tl.constexpr,
+        K_IS_S4D: tl.constexpr,
+        V_IS_S4D: tl.constexpr,
         EVICT_FIRST: tl.constexpr,
     ):
         """Split-K FlashDecoding over v2 records with exact-GQA zero padding.
@@ -1067,14 +1165,14 @@ if HAVE_TRITON:
             k_base = sub_base + K_OFF + sub_off0 * K_ROW
             kmu_p = (sub_base + KMU_OFF).to(tl.pointer_type(tl.float16))
 
-            dot0, mu0 = _key_group(q_base, k_base, cbk_ptr, kmu_p, valid, offs_t, offs_c,
-                                   scale_log2, 0, K_BITS, K_ROW, HEAD_DIM, K_MODE, K_HAS_HI, ALG_2B)
-            dot1, mu1 = _key_group(q_base, k_base, cbk_ptr, kmu_p, valid, offs_t, offs_c,
-                                   scale_log2, 1, K_BITS, K_ROW, HEAD_DIM, K_MODE, K_HAS_HI, ALG_2B)
-            dot2, mu2 = _key_group(q_base, k_base, cbk_ptr, kmu_p, valid, offs_t, offs_c,
-                                   scale_log2, 2, K_BITS, K_ROW, HEAD_DIM, K_MODE, K_HAS_HI, ALG_2B)
-            dot3, mu3 = _key_group(q_base, k_base, cbk_ptr, kmu_p, valid, offs_t, offs_c,
-                                   scale_log2, 3, K_BITS, K_ROW, HEAD_DIM, K_MODE, K_HAS_HI, ALG_2B)
+            dot0, mu0 = _key_group(q_base, k_base, cbk_ptr, s4d_shapes_ptr, kmu_p, valid, offs_t, offs_c,
+                                   scale_log2, 0, K_BITS, K_ROW, HEAD_DIM, K_MODE, K_HAS_HI, ALG_2B, K_IS_S4D)
+            dot1, mu1 = _key_group(q_base, k_base, cbk_ptr, s4d_shapes_ptr, kmu_p, valid, offs_t, offs_c,
+                                   scale_log2, 1, K_BITS, K_ROW, HEAD_DIM, K_MODE, K_HAS_HI, ALG_2B, K_IS_S4D)
+            dot2, mu2 = _key_group(q_base, k_base, cbk_ptr, s4d_shapes_ptr, kmu_p, valid, offs_t, offs_c,
+                                   scale_log2, 2, K_BITS, K_ROW, HEAD_DIM, K_MODE, K_HAS_HI, ALG_2B, K_IS_S4D)
+            dot3, mu3 = _key_group(q_base, k_base, cbk_ptr, s4d_shapes_ptr, kmu_p, valid, offs_t, offs_c,
+                                   scale_log2, 3, K_BITS, K_ROW, HEAD_DIM, K_MODE, K_HAS_HI, ALG_2B, K_IS_S4D)
             dot_z = dot0 + dot1 + dot2 + dot3          # [GPB, TILE_T]: q . codes
             mu_z = mu0 + mu1 + mu2 + mu3               # [GPB]: q . mu_b
             logits = tl.where(
@@ -1095,14 +1193,14 @@ if HAVE_TRITON:
 
             v_base = sub_base + V_OFF + sub_off0 * V_ROW
             vmu_p = (sub_base + VMU_OFF).to(tl.pointer_type(tl.float16))
-            acc0 = _value_group(acc0, p, alpha, v_sc, v_gate, cbv_ptr, vmu_p, v_base, valid,
-                                offs_t, offs_c, 0, V_BITS, V_ROW, HEAD_DIM, V_MODE, V_HAS_HI, ALG_2B)
-            acc1 = _value_group(acc1, p, alpha, v_sc, v_gate, cbv_ptr, vmu_p, v_base, valid,
-                                offs_t, offs_c, 1, V_BITS, V_ROW, HEAD_DIM, V_MODE, V_HAS_HI, ALG_2B)
-            acc2 = _value_group(acc2, p, alpha, v_sc, v_gate, cbv_ptr, vmu_p, v_base, valid,
-                                offs_t, offs_c, 2, V_BITS, V_ROW, HEAD_DIM, V_MODE, V_HAS_HI, ALG_2B)
-            acc3 = _value_group(acc3, p, alpha, v_sc, v_gate, cbv_ptr, vmu_p, v_base, valid,
-                                offs_t, offs_c, 3, V_BITS, V_ROW, HEAD_DIM, V_MODE, V_HAS_HI, ALG_2B)
+            acc0 = _value_group(acc0, p, alpha, v_sc, v_gate, cbv_ptr, s4d_shapes_ptr, vmu_p, v_base, valid,
+                                offs_t, offs_c, 0, V_BITS, V_ROW, HEAD_DIM, V_MODE, V_HAS_HI, ALG_2B, V_IS_S4D)
+            acc1 = _value_group(acc1, p, alpha, v_sc, v_gate, cbv_ptr, s4d_shapes_ptr, vmu_p, v_base, valid,
+                                offs_t, offs_c, 1, V_BITS, V_ROW, HEAD_DIM, V_MODE, V_HAS_HI, ALG_2B, V_IS_S4D)
+            acc2 = _value_group(acc2, p, alpha, v_sc, v_gate, cbv_ptr, s4d_shapes_ptr, vmu_p, v_base, valid,
+                                offs_t, offs_c, 2, V_BITS, V_ROW, HEAD_DIM, V_MODE, V_HAS_HI, ALG_2B, V_IS_S4D)
+            acc3 = _value_group(acc3, p, alpha, v_sc, v_gate, cbv_ptr, s4d_shapes_ptr, vmu_p, v_base, valid,
+                                offs_t, offs_c, 3, V_BITS, V_ROW, HEAD_DIM, V_MODE, V_HAS_HI, ALG_2B, V_IS_S4D)
 
         inv_l = (1.0 / tl.maximum(l_i, 1e-12))[:, None]
         mo_base = mid_o_ptr + pid_b * stride_mob + q_heads[:, None] * stride_moh + pid_s * stride_mos
@@ -1445,8 +1543,10 @@ def decode_manifold_v2(
     sc = (1.0 / math.sqrt(D)) if scale is None else float(scale)
     k_mode, v_mode = _mode_code(rspec.k_mode), _mode_code(rspec.v_mode)
 
+    s4d_shapes = _get_s4d_shapes_f32_u32(dev)
+
     _mkv_v2_decode_kernel[(B, Hkv * nq_groups, ns)](
-        qf, kv8, bt, sl, cbk, cbv, mid_o, mid_lse,
+        qf, kv8, bt, sl, cbk, cbv, s4d_shapes, mid_o, mid_lse,
         sc * LOG2E,
         qf.stride(0), qf.stride(1),
         stride_cb, stride_cs, stride_ch,
@@ -1473,7 +1573,9 @@ def decode_manifold_v2(
         V_MODE=v_mode,
         K_HAS_HI=1 if _needs_hi(rspec.k_bits) and k_mode == 0 else 0,
         V_HAS_HI=1 if _needs_hi(rspec.v_bits) and v_mode == 0 else 0,
-        ALG_2B=1 if (alg_2b and rspec.k_bits == 2 and rspec.v_bits == 2) else 0,
+        ALG_2B=1 if (alg_2b and rspec.k_bits == 2 and rspec.v_bits == 2 and not rspec.k_use_s4d and not rspec.v_use_s4d) else 0,
+        K_IS_S4D=1 if rspec.k_use_s4d else 0,
+        V_IS_S4D=1 if rspec.v_use_s4d else 0,
         EVICT_FIRST=1 if evict_first else 0,
         num_warps=num_warps,
         num_stages=num_stages,
@@ -1640,6 +1742,810 @@ def triton_unpack_2bit(
     return out.view(*prefix, D)
 
 
+# --------------------------------------------------------------------------------------
+# ManifoldKV v4 P0/P1 Decode Kernels:
+#   - Dual-Band 2-FMA Phase-Recurrence Carrier Add-Back (FP64 tile-base re-anchored,
+#     zero phase drift up to pos >= 900K, zero SFU trig inside recurrence)
+#   - Causal Anchor-Page DC (P=16, M=4) Paged Decode
+# --------------------------------------------------------------------------------------
+
+
+if HAVE_TRITON:
+
+    @triton.jit
+    def _phase_tile_step(u, v, c_step, s_step, M_PAD: tl.constexpr, CUR_W: tl.constexpr):
+        """MSB-first radix-2 complex-multiply doubling step (2 FMAs/elem, 0 SFU trig!)."""
+        u_rot = u * c_step[:, None] - v * s_step[:, None]
+        v_rot = u * s_step[:, None] + v * c_step[:, None]
+        u_out = tl.reshape(tl.join(u, u_rot), (M_PAD, CUR_W * 2))
+        v_out = tl.reshape(tl.join(v, v_rot), (M_PAD, CUR_W * 2))
+        return u_out, v_out
+
+    @triton.jit
+    def _mkv_v4_dual_band_decode_kernel(
+        q_rot_ptr,        # (B, Hq, D) fp32, rotated basis
+        a_m_ptr,          # (B, Hq, M_PAD) fp32 precomputed a_m(q) * scale_log2
+        b_m_ptr,          # (B, Hq, M_PAD) fp32 precomputed b_m(q) * scale_log2
+        omega_f64_ptr,    # (M_PAD,) fp64 for drift-free pos_base * omega mod 2pi at pos >= 900K
+        cos_pow_ptr,      # (6, M_PAD) fp32: cos(2^k * omega) for k = 0..5
+        sin_pow_ptr,      # (6, M_PAD) fp32: sin(2^k * omega) for k = 0..5
+        kv_sub_ptr,       # (nsub_total, Hk, record_bytes) uint8
+        block_table_ptr,  # (B, max_num_blocks) int32
+        seq_lens_ptr,     # (B,) int32
+        pos_offsets_ptr,  # (B,) int64 starting RoPE position offset per sequence (default 0)
+        cbk_ptr,
+        cbv_ptr,
+        s4d_shapes_ptr,
+        mid_o_ptr,
+        mid_lse_ptr,
+        scale_log2,
+        stride_qb, stride_qh,
+        stride_ab, stride_ah,
+        stride_cb, stride_cs, stride_ch,
+        stride_btb,
+        stride_mob, stride_moh, stride_mos,
+        stride_lb, stride_lh,
+        K_OFF: tl.constexpr,
+        V_OFF: tl.constexpr,
+        KSC_OFF: tl.constexpr,
+        VSC_OFF: tl.constexpr,
+        KMU_OFF: tl.constexpr,
+        VMU_OFF: tl.constexpr,
+        BLOCK_SIZE: tl.constexpr,
+        SUB_BLK: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        NUM_SPLITS: tl.constexpr,
+        TILE_T: tl.constexpr,  # 16, 32, or 64
+        M_PAD: tl.constexpr,   # power-of-two padded fast pairs (<= 16)
+        GPB: tl.constexpr,
+        G_PER_KV: tl.constexpr,
+        NQ_GROUPS: tl.constexpr,
+        K_BITS: tl.constexpr,
+        V_BITS: tl.constexpr,
+        K_MODE: tl.constexpr,
+        V_MODE: tl.constexpr,
+        K_HAS_HI: tl.constexpr,
+        V_HAS_HI: tl.constexpr,
+        ALG_2B: tl.constexpr,
+        K_IS_S4D: tl.constexpr,
+        V_IS_S4D: tl.constexpr,
+    ):
+        """Fused Dual-Band Split-K Decode with FP64 tile-base phase re-anchoring."""
+        NC: tl.constexpr = HEAD_DIM // 4
+        K_ROW: tl.constexpr = HEAD_DIM * K_BITS // 8
+        V_ROW: tl.constexpr = HEAD_DIM * V_BITS // 8
+        TWO_PI_F64: tl.constexpr = 6.28318530717958647692
+        INV_TWO_PI_F64: tl.constexpr = 0.15915494309189533577
+
+        pid_b = tl.program_id(0)
+        pid_hg = tl.program_id(1)
+        pid_s = tl.program_id(2)
+        pid_kv = pid_hg // NQ_GROUPS
+        pid_g = pid_hg % NQ_GROUPS
+
+        seq_len = tl.load(seq_lens_ptr + pid_b)
+        pos_offset = tl.load(pos_offsets_ptr + pid_b).to(tl.int64)
+        n_tiles_tot = (seq_len + TILE_T - 1) // TILE_T
+        tiles_per_split = (n_tiles_tot + NUM_SPLITS - 1) // NUM_SPLITS
+        tile_lo = pid_s * tiles_per_split
+        tile_hi = tl.minimum(tile_lo + tiles_per_split, n_tiles_tot)
+
+        offs_c = tl.arange(0, NC)
+        offs_t = tl.arange(0, TILE_T)
+        offs_m = tl.arange(0, M_PAD)
+        q_heads = pid_kv * G_PER_KV + pid_g * GPB + tl.arange(0, GPB)
+
+        a_m = tl.load(a_m_ptr + pid_b * stride_ab + q_heads[:, None] * stride_ah + offs_m[None, :])
+        b_m = tl.load(b_m_ptr + pid_b * stride_ab + q_heads[:, None] * stride_ah + offs_m[None, :])
+        omega_f64 = tl.load(omega_f64_ptr + offs_m)
+        c1 = tl.load(cos_pow_ptr + 0 * M_PAD + offs_m)
+        s1 = tl.load(sin_pow_ptr + 0 * M_PAD + offs_m)
+        c2 = tl.load(cos_pow_ptr + 1 * M_PAD + offs_m)
+        s2 = tl.load(sin_pow_ptr + 1 * M_PAD + offs_m)
+        c4 = tl.load(cos_pow_ptr + 2 * M_PAD + offs_m)
+        s4 = tl.load(sin_pow_ptr + 2 * M_PAD + offs_m)
+        c8 = tl.load(cos_pow_ptr + 3 * M_PAD + offs_m)
+        s8 = tl.load(sin_pow_ptr + 3 * M_PAD + offs_m)
+        c16 = tl.load(cos_pow_ptr + 4 * M_PAD + offs_m)
+        s16 = tl.load(sin_pow_ptr + 4 * M_PAD + offs_m)
+        c32 = tl.load(cos_pow_ptr + 5 * M_PAD + offs_m)
+        s32 = tl.load(sin_pow_ptr + 5 * M_PAD + offs_m)
+
+        m_i = tl.full((GPB,), -1.0e30, dtype=tl.float32)
+        l_i = tl.zeros((GPB,), dtype=tl.float32)
+        acc0 = tl.zeros((GPB, NC), dtype=tl.float32)
+        acc1 = tl.zeros((GPB, NC), dtype=tl.float32)
+        acc2 = tl.zeros((GPB, NC), dtype=tl.float32)
+        acc3 = tl.zeros((GPB, NC), dtype=tl.float32)
+        q_base = q_rot_ptr + pid_b * stride_qb + q_heads[:, None] * stride_qh
+
+        for tile_idx in range(tile_lo, tile_hi):
+            pos0 = tile_idx * TILE_T
+            pos = pos0 + offs_t
+            valid = pos < seq_len
+
+            blk_idx = pos0 // BLOCK_SIZE
+            blk_off0 = pos0 - blk_idx * BLOCK_SIZE
+            sub_in_blk = blk_off0 // SUB_BLK
+            sub_off0 = blk_off0 - sub_in_blk * SUB_BLK
+            phys_blk = tl.load(block_table_ptr + pid_b * stride_btb + blk_idx).to(tl.int64)
+            valid = valid & (phys_blk >= 0)
+            phys_blk_safe = tl.maximum(phys_blk, 0)
+            sub_base = kv_sub_ptr + phys_blk_safe * stride_cb + sub_in_blk * stride_cs + pid_kv * stride_ch
+
+            ksc_ptr = tl.load(
+                (sub_base + KSC_OFF).to(tl.pointer_type(tl.int16)) + sub_off0 + offs_t,
+                mask=valid,
+                other=0,
+            )
+            vsc_ptr = tl.load(
+                (sub_base + VSC_OFF).to(tl.pointer_type(tl.int16)) + sub_off0 + offs_t,
+                mask=valid,
+                other=0,
+            )
+            k_sc, k_gate = _decode_scale_gate(ksc_ptr)
+            v_sc, v_gate = _decode_scale_gate(vsc_ptr)
+
+            k_base = sub_base + K_OFF + sub_off0 * K_ROW
+            kmu_p = (sub_base + KMU_OFF).to(tl.pointer_type(tl.float16))
+            dot0, mu0 = _key_group(q_base, k_base, cbk_ptr, s4d_shapes_ptr, kmu_p, valid, offs_t, offs_c,
+                                   scale_log2, 0, K_BITS, K_ROW, HEAD_DIM, K_MODE, K_HAS_HI, ALG_2B, K_IS_S4D)
+            dot1, mu1 = _key_group(q_base, k_base, cbk_ptr, s4d_shapes_ptr, kmu_p, valid, offs_t, offs_c,
+                                   scale_log2, 1, K_BITS, K_ROW, HEAD_DIM, K_MODE, K_HAS_HI, ALG_2B, K_IS_S4D)
+            dot2, mu2 = _key_group(q_base, k_base, cbk_ptr, s4d_shapes_ptr, kmu_p, valid, offs_t, offs_c,
+                                   scale_log2, 2, K_BITS, K_ROW, HEAD_DIM, K_MODE, K_HAS_HI, ALG_2B, K_IS_S4D)
+            dot3, mu3 = _key_group(q_base, k_base, cbk_ptr, s4d_shapes_ptr, kmu_p, valid, offs_t, offs_c,
+                                   scale_log2, 3, K_BITS, K_ROW, HEAD_DIM, K_MODE, K_HAS_HI, ALG_2B, K_IS_S4D)
+
+            # Re-anchor phase in FP64 mod 2*pi at every tile base (0 drift even at pos = 900K+)
+            abs_pos0_f64 = (pos_offset + pos0.to(tl.int64)).to(tl.float64)
+            theta_raw = abs_pos0_f64 * omega_f64
+            cycles = tl.floor(theta_raw * INV_TWO_PI_F64)
+            theta0 = (theta_raw - cycles * TWO_PI_F64).to(tl.float32)
+            u = tl.cos(theta0)[:, None]  # [M_PAD, 1]
+            v = tl.sin(theta0)[:, None]  # [M_PAD, 1]
+            if TILE_T == 64:
+                u, v = _phase_tile_step(u, v, c32, s32, M_PAD, 1)
+                u, v = _phase_tile_step(u, v, c16, s16, M_PAD, 2)
+                u, v = _phase_tile_step(u, v, c8, s8, M_PAD, 4)
+                u, v = _phase_tile_step(u, v, c4, s4, M_PAD, 8)
+                u, v = _phase_tile_step(u, v, c2, s2, M_PAD, 16)
+                u, v = _phase_tile_step(u, v, c1, s1, M_PAD, 32)
+            elif TILE_T == 32:
+                u, v = _phase_tile_step(u, v, c16, s16, M_PAD, 1)
+                u, v = _phase_tile_step(u, v, c8, s8, M_PAD, 2)
+                u, v = _phase_tile_step(u, v, c4, s4, M_PAD, 4)
+                u, v = _phase_tile_step(u, v, c2, s2, M_PAD, 8)
+                u, v = _phase_tile_step(u, v, c1, s1, M_PAD, 16)
+            else:
+                u, v = _phase_tile_step(u, v, c8, s8, M_PAD, 1)
+                u, v = _phase_tile_step(u, v, c4, s4, M_PAD, 2)
+                u, v = _phase_tile_step(u, v, c2, s2, M_PAD, 4)
+                u, v = _phase_tile_step(u, v, c1, s1, M_PAD, 8)
+            delta_z = tl.sum(
+                a_m[:, :, None] * u[None, :, :] + b_m[:, :, None] * v[None, :, :],
+                axis=1,
+            )  # [GPB, TILE_T]
+
+            dot_z = dot0 + dot1 + dot2 + dot3
+            mu_z = mu0 + mu1 + mu2 + mu3
+            logits = tl.where(
+                valid[None, :],
+                dot_z * k_sc[None, :]
+                + tl.where(k_gate[None, :] > 0.0, mu_z[:, None], 0.0)
+                + delta_z,
+                -1.0e30,
+            )
+
+            m_new = tl.maximum(m_i, tl.max(logits, axis=1))
+            alpha = tl.where(m_new > -1.0e29, tl.math.exp2(m_i - m_new), 0.0)
+            p = tl.where(
+                valid[None, :] & (m_new[:, None] > -1.0e29),
+                tl.math.exp2(logits - m_new[:, None]),
+                0.0,
+            )
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            m_i = m_new
+
+            v_base = sub_base + V_OFF + sub_off0 * V_ROW
+            vmu_p = (sub_base + VMU_OFF).to(tl.pointer_type(tl.float16))
+            acc0 = _value_group(acc0, p, alpha, v_sc, v_gate, cbv_ptr, s4d_shapes_ptr, vmu_p, v_base, valid,
+                                offs_t, offs_c, 0, V_BITS, V_ROW, HEAD_DIM, V_MODE, V_HAS_HI, ALG_2B, V_IS_S4D)
+            acc1 = _value_group(acc1, p, alpha, v_sc, v_gate, cbv_ptr, s4d_shapes_ptr, vmu_p, v_base, valid,
+                                offs_t, offs_c, 1, V_BITS, V_ROW, HEAD_DIM, V_MODE, V_HAS_HI, ALG_2B, V_IS_S4D)
+            acc2 = _value_group(acc2, p, alpha, v_sc, v_gate, cbv_ptr, s4d_shapes_ptr, vmu_p, v_base, valid,
+                                offs_t, offs_c, 2, V_BITS, V_ROW, HEAD_DIM, V_MODE, V_HAS_HI, ALG_2B, V_IS_S4D)
+            acc3 = _value_group(acc3, p, alpha, v_sc, v_gate, cbv_ptr, s4d_shapes_ptr, vmu_p, v_base, valid,
+                                offs_t, offs_c, 3, V_BITS, V_ROW, HEAD_DIM, V_MODE, V_HAS_HI, ALG_2B, V_IS_S4D)
+
+        inv_l = (1.0 / tl.maximum(l_i, 1e-12))[:, None]
+        mo_base = mid_o_ptr + pid_b * stride_mob + q_heads[:, None] * stride_moh + pid_s * stride_mos
+        tl.store(mo_base + (offs_c * 4 + 0)[None, :], acc0 * inv_l)
+        tl.store(mo_base + (offs_c * 4 + 1)[None, :], acc1 * inv_l)
+        tl.store(mo_base + (offs_c * 4 + 2)[None, :], acc2 * inv_l)
+        tl.store(mo_base + (offs_c * 4 + 3)[None, :], acc3 * inv_l)
+        lse_addrs = mid_lse_ptr + pid_b * stride_lb + q_heads * stride_lh + pid_s
+        tl.store(
+            lse_addrs,
+            tl.where(l_i > 0.0, m_i + tl.math.log2(tl.maximum(l_i, 1e-30)), -1.0e30),
+        )
+
+    @triton.jit
+    def _mkv_v4_causal_anchor_decode_kernel(
+        q_rot_ptr,        # (B, Hq, D) fp32
+        kv_pages_ptr,     # (num_pages, Hk, page_bytes) uint8 (homogeneous P=16 pages)
+        dc_slab_ptr,      # (num_pages, Hk, 2, D) fp16 (indexed by phys_anc = BT[b, anc_idx])
+        block_table_ptr,  # (B, max_pages) int32
+        seq_lens_ptr,     # (B,) int32
+        cbk_ptr,
+        cbv_ptr,
+        s4d_shapes_ptr,
+        mid_o_ptr,
+        mid_lse_ptr,
+        scale_log2,
+        stride_qb, stride_qh,
+        stride_pb, stride_ph,
+        stride_db, stride_dh, stride_ds,
+        stride_btb,
+        stride_mob, stride_moh, stride_mos,
+        stride_lb, stride_lh,
+        K_OFF: tl.constexpr,
+        V_OFF: tl.constexpr,
+        KSC_OFF: tl.constexpr,
+        VSC_OFF: tl.constexpr,
+        PAGE_SIZE: tl.constexpr,
+        MACRO_PERIOD: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        NUM_SPLITS: tl.constexpr,
+        GPB: tl.constexpr,
+        G_PER_KV: tl.constexpr,
+        NQ_GROUPS: tl.constexpr,
+        K_BITS: tl.constexpr,
+        V_BITS: tl.constexpr,
+        K_MODE: tl.constexpr,
+        V_MODE: tl.constexpr,
+        K_HAS_HI: tl.constexpr,
+        V_HAS_HI: tl.constexpr,
+        ALG_2B: tl.constexpr,
+        K_IS_S4D: tl.constexpr,
+        V_IS_S4D: tl.constexpr,
+    ):
+        """P1 Causal Anchor-Page (P=16, M=4) Split-K Decode with causal ancestor DC inheritance."""
+        NC: tl.constexpr = HEAD_DIM // 4
+        K_ROW: tl.constexpr = HEAD_DIM * K_BITS // 8
+        V_ROW: tl.constexpr = HEAD_DIM * V_BITS // 8
+
+        pid_b = tl.program_id(0)
+        pid_hg = tl.program_id(1)
+        pid_s = tl.program_id(2)
+        pid_kv = pid_hg // NQ_GROUPS
+        pid_g = pid_hg % NQ_GROUPS
+
+        seq_len = tl.load(seq_lens_ptr + pid_b)
+        n_pages = (seq_len + PAGE_SIZE - 1) // PAGE_SIZE
+        pages_per_split = (n_pages + NUM_SPLITS - 1) // NUM_SPLITS
+        p_lo = pid_s * pages_per_split
+        p_hi = tl.minimum(p_lo + pages_per_split, n_pages)
+
+        offs_c = tl.arange(0, NC)
+        offs_t = tl.arange(0, PAGE_SIZE)
+        q_heads = pid_kv * G_PER_KV + pid_g * GPB + tl.arange(0, GPB)
+
+        m_i = tl.full((GPB,), -1.0e30, dtype=tl.float32)
+        l_i = tl.zeros((GPB,), dtype=tl.float32)
+        acc0 = tl.zeros((GPB, NC), dtype=tl.float32)
+        acc1 = tl.zeros((GPB, NC), dtype=tl.float32)
+        acc2 = tl.zeros((GPB, NC), dtype=tl.float32)
+        acc3 = tl.zeros((GPB, NC), dtype=tl.float32)
+        q_base = q_rot_ptr + pid_b * stride_qb + q_heads[:, None] * stride_qh
+
+        for page_idx in range(p_lo, p_hi):
+            pos0 = page_idx * PAGE_SIZE
+            pos = pos0 + offs_t
+            valid = pos < seq_len
+
+            phys_page = tl.load(block_table_ptr + pid_b * stride_btb + page_idx).to(tl.int64)
+            anc_idx = (page_idx // MACRO_PERIOD) * MACRO_PERIOD
+            phys_anc = tl.load(block_table_ptr + pid_b * stride_btb + anc_idx).to(tl.int64)
+            valid = valid & (phys_page >= 0) & (phys_anc >= 0)
+            p_safe = tl.maximum(phys_page, 0)
+            a_safe = tl.maximum(phys_anc, 0)
+
+            page_base = kv_pages_ptr + p_safe * stride_pb + pid_kv * stride_ph
+            kmu_p = dc_slab_ptr + a_safe * stride_db + pid_kv * stride_dh + 0 * stride_ds
+            vmu_p = dc_slab_ptr + a_safe * stride_db + pid_kv * stride_dh + 1 * stride_ds
+
+            ksc_i16 = tl.load(
+                (page_base + KSC_OFF).to(tl.pointer_type(tl.int16)) + offs_t,
+                mask=valid,
+                other=0,
+            )
+            vsc_i16 = tl.load(
+                (page_base + VSC_OFF).to(tl.pointer_type(tl.int16)) + offs_t,
+                mask=valid,
+                other=0,
+            )
+            k_sc, k_gate = _decode_scale_gate(ksc_i16)
+            v_sc, v_gate = _decode_scale_gate(vsc_i16)
+
+            k_base = page_base + K_OFF
+            dot0, mu0 = _key_group(q_base, k_base, cbk_ptr, s4d_shapes_ptr, kmu_p, valid, offs_t, offs_c,
+                                   scale_log2, 0, K_BITS, K_ROW, HEAD_DIM, K_MODE, K_HAS_HI, ALG_2B, K_IS_S4D)
+            dot1, mu1 = _key_group(q_base, k_base, cbk_ptr, s4d_shapes_ptr, kmu_p, valid, offs_t, offs_c,
+                                   scale_log2, 1, K_BITS, K_ROW, HEAD_DIM, K_MODE, K_HAS_HI, ALG_2B, K_IS_S4D)
+            dot2, mu2 = _key_group(q_base, k_base, cbk_ptr, s4d_shapes_ptr, kmu_p, valid, offs_t, offs_c,
+                                   scale_log2, 2, K_BITS, K_ROW, HEAD_DIM, K_MODE, K_HAS_HI, ALG_2B, K_IS_S4D)
+            dot3, mu3 = _key_group(q_base, k_base, cbk_ptr, s4d_shapes_ptr, kmu_p, valid, offs_t, offs_c,
+                                   scale_log2, 3, K_BITS, K_ROW, HEAD_DIM, K_MODE, K_HAS_HI, ALG_2B, K_IS_S4D)
+            dot_z = dot0 + dot1 + dot2 + dot3
+            mu_z = mu0 + mu1 + mu2 + mu3
+            logits = tl.where(
+                valid[None, :],
+                dot_z * k_sc[None, :] + tl.where(k_gate[None, :] > 0.0, mu_z[:, None], 0.0),
+                -1.0e30,
+            )
+
+            m_new = tl.maximum(m_i, tl.max(logits, axis=1))
+            alpha = tl.where(m_new > -1.0e29, tl.math.exp2(m_i - m_new), 0.0)
+            p = tl.where(
+                valid[None, :] & (m_new[:, None] > -1.0e29),
+                tl.math.exp2(logits - m_new[:, None]),
+                0.0,
+            )
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            m_i = m_new
+
+            v_base = page_base + V_OFF
+            acc0 = _value_group(acc0, p, alpha, v_sc, v_gate, cbv_ptr, s4d_shapes_ptr, vmu_p, v_base, valid,
+                                offs_t, offs_c, 0, V_BITS, V_ROW, HEAD_DIM, V_MODE, V_HAS_HI, ALG_2B, V_IS_S4D)
+            acc1 = _value_group(acc1, p, alpha, v_sc, v_gate, cbv_ptr, s4d_shapes_ptr, vmu_p, v_base, valid,
+                                offs_t, offs_c, 1, V_BITS, V_ROW, HEAD_DIM, V_MODE, V_HAS_HI, ALG_2B, V_IS_S4D)
+            acc2 = _value_group(acc2, p, alpha, v_sc, v_gate, cbv_ptr, s4d_shapes_ptr, vmu_p, v_base, valid,
+                                offs_t, offs_c, 2, V_BITS, V_ROW, HEAD_DIM, V_MODE, V_HAS_HI, ALG_2B, V_IS_S4D)
+            acc3 = _value_group(acc3, p, alpha, v_sc, v_gate, cbv_ptr, s4d_shapes_ptr, vmu_p, v_base, valid,
+                                offs_t, offs_c, 3, V_BITS, V_ROW, HEAD_DIM, V_MODE, V_HAS_HI, ALG_2B, V_IS_S4D)
+
+        inv_l = (1.0 / tl.maximum(l_i, 1e-12))[:, None]
+        mo_base = mid_o_ptr + pid_b * stride_mob + q_heads[:, None] * stride_moh + pid_s * stride_mos
+        tl.store(mo_base + (offs_c * 4 + 0)[None, :], acc0 * inv_l)
+        tl.store(mo_base + (offs_c * 4 + 1)[None, :], acc1 * inv_l)
+        tl.store(mo_base + (offs_c * 4 + 2)[None, :], acc2 * inv_l)
+        tl.store(mo_base + (offs_c * 4 + 3)[None, :], acc3 * inv_l)
+        lse_addrs = mid_lse_ptr + pid_b * stride_lb + q_heads * stride_lh + pid_s
+        tl.store(
+            lse_addrs,
+            tl.where(l_i > 0.0, m_i + tl.math.log2(tl.maximum(l_i, 1e-30)), -1.0e30),
+        )
+
+
+def decode_manifold_dual_band_torch(
+    q_rot: torch.Tensor,
+    q_post_rope: torch.Tensor,
+    kv_sub: torch.Tensor,
+    block_table: torch.Tensor,
+    seq_lens: torch.Tensor,
+    carrier: object,
+    spec: Optional[RecordSpec] = None,
+    *,
+    pos_offsets: Optional[torch.Tensor] = None,
+    codebooks: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    rv_t: Optional[torch.Tensor] = None,
+    scale: Optional[float] = None,
+    out_dtype: Optional[torch.dtype] = torch.bfloat16,
+    alg_2b: bool = False,
+) -> torch.Tensor:
+    """Pure-PyTorch reference for Dual-Band decode with FP64-anchored 2-FMA phase recurrence."""
+    if _codec is None:
+        raise RuntimeError("manifold_kv.codec is required for Dual-Band decode")
+    rspec = RecordSpec.from_config(spec)
+    if q_rot.dim() == 4:
+        q_rot = q_rot[:, 0]
+    if q_post_rope.dim() == 4:
+        q_post_rope = q_post_rope[:, 0]
+    B, Hq, D = q_rot.shape
+    Hkv = kv_sub.shape[-2]
+    g = _gqa_group(Hq, Hkv)
+    sc = (1.0 / math.sqrt(D)) if scale is None else float(scale)
+    alg = bool(alg_2b) and rspec.k_bits == 2 and rspec.v_bits == 2 and not rspec.k_use_s4d and not rspec.v_use_s4d
+    k_all, v_all = dequant_subblocks_torch(kv_sub, rspec, codebooks, alg_2b=alg)
+    k_all = k_all.reshape(-1, Hkv, rspec.sub_blk, D)
+    v_all = v_all.reshape(-1, Hkv, rspec.sub_blk, D)
+    qf = q_rot.float().reshape(B, Hkv, g, D)
+    q_pr = q_post_rope.float().reshape(B, Hkv, g, D)
+
+    outs = []
+    for b in range(B):
+        L = int(seq_lens.reshape(-1)[b].item())
+        if L == 0:
+            outs.append(torch.zeros(Hq, D, device=q_rot.device, dtype=torch.float32))
+            continue
+        base_off = 0 if pos_offsets is None else int(pos_offsets.reshape(-1)[b].item())
+        k = _tokens_from_blocks(k_all, block_table[b], L, rspec)
+        v = _tokens_from_blocks(v_all, block_table[b], L, rspec)
+        logits = torch.einsum("hgd,thd->hgt", qf[b], k)
+        # Re-anchor in FP64 at every sub-block base so recurrence steps only 0..sub_blk-1
+        dz_chunks = []
+        for pos0 in range(0, L, rspec.sub_blk):
+            tlen = min(rspec.sub_blk, L - pos0)
+            dz_chunks.append(
+                _codec.phase_recurrence_carrier_logits(q_pr[b], base_off + pos0, tlen, carrier)
+            )
+        delta_z = torch.cat(dz_chunks, dim=-1)  # [Hkv, g, L]
+        p = torch.softmax((logits + delta_z) * sc, dim=-1)
+        out_rot = torch.einsum("hgt,thd->hgd", p, v).reshape(Hq, D)
+        if rv_t is not None:
+            out_rot = out_rot @ rv_t.to(torch.float32)
+        outs.append(out_rot)
+    out = torch.stack(outs, dim=0)
+    return out if out_dtype is None else out.to(out_dtype)
+
+
+def decode_manifold_dual_band(
+    q_rot: torch.Tensor,
+    q_post_rope: torch.Tensor,
+    kv_sub: torch.Tensor,
+    block_table: torch.Tensor,
+    seq_lens: torch.Tensor,
+    carrier: object,
+    cfg: Optional[object] = None,
+    *,
+    spec: Optional[RecordSpec] = None,
+    pos_offsets: Optional[torch.Tensor] = None,
+    codebooks: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    rv_t: Optional[torch.Tensor] = None,
+    scale: Optional[float] = None,
+    tile_t: int = 64,
+    num_splits: Optional[int] = None,
+    out_dtype: Optional[torch.dtype] = torch.bfloat16,
+    force_torch: bool = False,
+) -> torch.Tensor:
+    """Fused Split-K Dual-Band decode (Triton GPU with FP64-anchored 2-FMA phase doubling or PyTorch)."""
+    rspec = RecordSpec.from_config(spec if spec is not None else cfg)
+    if q_rot.dim() == 4:
+        q_rot = q_rot[:, 0]
+    if q_post_rope.dim() == 4:
+        q_post_rope = q_post_rope[:, 0]
+    M_fast = int(getattr(carrier, "num_fast_pairs", 0))
+    if M_fast == 0:
+        return decode_manifold_v2(
+            q_rot, kv_sub, block_table, seq_lens, spec=rspec,
+            codebooks=codebooks, rv_t=rv_t, scale=scale, tile_t=tile_t,
+            num_splits=num_splits, out_dtype=out_dtype, force_torch=force_torch,
+        )
+    if (
+        force_torch
+        or not triton_usable()
+        or not q_rot.is_cuda
+        or tile_t not in (16, 32, 64)
+        or M_fast > 16
+        or _codec is None
+    ):
+        return decode_manifold_dual_band_torch(
+            q_rot, q_post_rope, kv_sub, block_table, seq_lens, carrier, rspec,
+            pos_offsets=pos_offsets, codebooks=codebooks, rv_t=rv_t, scale=scale,
+            out_dtype=out_dtype,
+        )
+
+    B, Hq, D = q_rot.shape
+    Hkv = kv_sub.shape[-2]
+    g = _gqa_group(Hq, Hkv)
+    dev = q_rot.device
+    if B == 0:
+        return torch.empty(
+            (0, Hq, D),
+            device=dev,
+            dtype=torch.float32 if out_dtype == torch.float32 else (out_dtype or torch.bfloat16),
+        )
+
+    kv8 = kv_sub if kv_sub.dtype == torch.uint8 else kv_sub.contiguous().view(torch.uint8)
+    if kv8.dim() == 4:
+        stride_cb, stride_cs, stride_ch = kv8.stride(0), kv8.stride(1), kv8.stride(2)
+    else:
+        s_sub, s_h = kv8.stride(0), kv8.stride(1)
+        stride_cs, stride_cb, stride_ch = s_sub, s_sub * rspec.n_sub, s_h
+
+    M_pad = 1
+    while M_pad < M_fast:
+        M_pad *= 2
+    sc = (1.0 / math.sqrt(D)) if scale is None else float(scale)
+    scale_log2 = sc * LOG2E
+
+    q_pr = q_post_rope.float().reshape(B, Hkv, g, D)
+    q_re, q_im = _codec._extract_rope_pairs(
+        q_pr, carrier.fast_pair_indices, carrier.rotary_dim, is_neox_style=carrier.is_neox_style
+    )
+    cf = carrier.c_fast.to(device=dev, dtype=torch.float32)
+    active = carrier.active_mask.to(device=dev).view(Hkv, 1, 1)
+    cf = torch.where(active, cf, torch.zeros_like(cf))
+    c_re = cf[None, :, None, :, 0]
+    c_im = cf[None, :, None, :, 1]
+
+    a_m = torch.zeros((B, Hq, M_pad), dtype=torch.float32, device=dev)
+    b_m = torch.zeros((B, Hq, M_pad), dtype=torch.float32, device=dev)
+    a_m[:, :, :M_fast] = ((q_re * c_re + q_im * c_im) * scale_log2).reshape(B, Hq, M_fast)
+    b_m[:, :, :M_fast] = ((-q_re * c_im + q_im * c_re) * scale_log2).reshape(B, Hq, M_fast)
+
+    omega_f64 = torch.zeros((M_pad,), dtype=torch.float64, device=dev)
+    omega_f64[:M_fast] = carrier.omega_fast.to(device=dev, dtype=torch.float64)
+    pows = torch.tensor([1.0, 2.0, 4.0, 8.0, 16.0, 32.0], dtype=torch.float64, device=dev)
+    angles = pows[:, None] * omega_f64[None, :]  # (6, M_pad)
+    cos_pow = torch.cos(angles).to(torch.float32).contiguous()
+    sin_pow = torch.sin(angles).to(torch.float32).contiguous()
+
+    poff = (
+        torch.zeros((B,), dtype=torch.int64, device=dev)
+        if pos_offsets is None
+        else pos_offsets.reshape(B).to(device=dev, dtype=torch.int64).contiguous()
+    )
+
+    cbk, cbv = codebooks if codebooks is not None else (None, None)
+    cbk = _as_lut(default_codebook(rspec.k_bits, dev) if cbk is None else cbk)
+    cbv = _as_lut(default_codebook(rspec.v_bits, dev) if cbv is None else cbv)
+    rv = torch.eye(D, device=dev, dtype=torch.float16).contiguous() if rv_t is None else _as_fp16(rv_t.reshape(D, D))
+    s4d_shapes = _get_s4d_shapes_f32_u32(dev)
+
+    qf = q_rot.float().contiguous()
+    bt = block_table.to(torch.int32).contiguous()
+    sl = seq_lens.reshape(-1).to(torch.int32).contiguous()
+    max_len = int(sl.max().item()) if sl.numel() else 0
+    n_tiles = max(1, (max_len + tile_t - 1) // tile_t)
+    ns = 1
+    req_splits = max(1, min(16, max_len // 1024 or 1)) if num_splits is None else int(num_splits)
+    while ns < req_splits:
+        ns *= 2
+    ns = min(ns, 1 << max(0, n_tiles).bit_length())
+
+    gpb = 4 if g % 4 == 0 else (2 if g % 2 == 0 else 1)
+    nq_groups = g // gpb
+    out_fp32 = 1 if out_dtype == torch.float32 else 0
+    out = torch.empty((B, Hq, D), device=dev, dtype=torch.float32 if out_fp32 else torch.bfloat16)
+    mid_o = torch.empty((B, Hq, ns, D), device=dev, dtype=torch.float32)
+    mid_lse = torch.empty((B, Hq, ns), device=dev, dtype=torch.float32)
+
+    off = record_layout(rspec)
+    k_mode, v_mode = _mode_code(rspec.k_mode), _mode_code(rspec.v_mode)
+
+    _mkv_v4_dual_band_decode_kernel[(B, Hkv * nq_groups, ns)](
+        qf, a_m, b_m, omega_f64, cos_pow, sin_pow, kv8, bt, sl, poff, cbk, cbv, s4d_shapes, mid_o, mid_lse,
+        scale_log2,
+        qf.stride(0), qf.stride(1),
+        a_m.stride(0), a_m.stride(1),
+        stride_cb, stride_cs, stride_ch,
+        bt.stride(0),
+        mid_o.stride(0), mid_o.stride(1), mid_o.stride(2),
+        mid_lse.stride(0), mid_lse.stride(1),
+        K_OFF=off["k_codes"][0],
+        V_OFF=off["v_codes"][0],
+        KSC_OFF=off["k_sc"][0],
+        VSC_OFF=off["v_sc"][0],
+        KMU_OFF=off["k_mu"][0],
+        VMU_OFF=off["v_mu"][0],
+        BLOCK_SIZE=rspec.block_size,
+        SUB_BLK=rspec.sub_blk,
+        HEAD_DIM=D,
+        NUM_SPLITS=ns,
+        TILE_T=tile_t,
+        M_PAD=M_pad,
+        GPB=gpb,
+        G_PER_KV=g,
+        NQ_GROUPS=nq_groups,
+        K_BITS=rspec.k_bits,
+        V_BITS=rspec.v_bits,
+        K_MODE=k_mode,
+        V_MODE=v_mode,
+        K_HAS_HI=1 if _needs_hi(rspec.k_bits) and k_mode == 0 else 0,
+        V_HAS_HI=1 if _needs_hi(rspec.v_bits) and v_mode == 0 else 0,
+        ALG_2B=1 if (rspec.k_bits == 2 and rspec.v_bits == 2 and not rspec.k_use_s4d and not rspec.v_use_s4d) else 0,
+        K_IS_S4D=1 if rspec.k_use_s4d else 0,
+        V_IS_S4D=1 if rspec.v_use_s4d else 0,
+        num_warps=4,
+        num_stages=2,
+    )
+    _mkv_v2_combine_unrot_kernel[(B, Hq)](
+        mid_o, mid_lse, rv, out,
+        mid_o.stride(0), mid_o.stride(1), mid_o.stride(2),
+        mid_lse.stride(0), mid_lse.stride(1),
+        out.stride(0), out.stride(1),
+        NUM_SPLITS=ns,
+        HEAD_DIM=D,
+        OUT_FP32=out_fp32,
+        num_warps=4,
+    )
+    return out
+
+
+def decode_manifold_causal_anchor_torch(
+    q_rot: torch.Tensor,
+    kv_pages: torch.Tensor,   # [num_pages, Hkv, page_bytes] uint8
+    dc_slab: torch.Tensor,    # [num_pages, Hkv, 2, D] fp16
+    block_table: torch.Tensor,
+    seq_lens: torch.Tensor,
+    anchor_cfg: object,
+    *,
+    codebooks: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    rv_t: Optional[torch.Tensor] = None,
+    scale: Optional[float] = None,
+    out_dtype: Optional[torch.dtype] = torch.bfloat16,
+) -> torch.Tensor:
+    """Pure-PyTorch reference for P1 Causal Anchor-Page (``P=16, M=4``) paged decode."""
+    if q_rot.dim() == 4:
+        q_rot = q_rot[:, 0]
+    B, Hq, D = q_rot.shape
+    Hkv = kv_pages.shape[-2]
+    g = _gqa_group(Hq, Hkv)
+    P = int(anchor_cfg.page_size)
+    M = int(anchor_cfg.macro_period)
+    offs = anchor_cfg.page_payload_layout()
+    sc = (1.0 / math.sqrt(D)) if scale is None else float(scale)
+
+    cbk, cbv = codebooks if codebooks is not None else (None, None)
+    if cbk is None:
+        cbk = default_codebook(anchor_cfg.k_bits, q_rot.device)
+    if cbv is None:
+        cbv = default_codebook(anchor_cfg.v_bits, q_rot.device)
+    k_mode = _default_pack_mode(anchor_cfg.k_bits)
+    v_mode = _default_pack_mode(anchor_cfg.v_bits)
+
+    qf = q_rot.float().reshape(B, Hkv, g, D)
+    outs = []
+    for b in range(B):
+        L = int(seq_lens.reshape(-1)[b].item())
+        if L == 0:
+            outs.append(torch.zeros(Hq, D, device=q_rot.device, dtype=torch.float32))
+            continue
+        n_pages = (L + P - 1) // P
+        ks, vs = [], []
+        for p_idx in range(n_pages):
+            phys_p = int(block_table[b, p_idx].item())
+            anc_idx = (p_idx // M) * M
+            phys_a = int(block_table[b, anc_idx].item())
+            raw_p = kv_pages[phys_p]  # [Hkv, page_bytes]
+            k_raw = raw_p[:, offs["k_codes"][0] : offs["k_codes"][1]].reshape(Hkv, P, anchor_cfg.k_pack_bytes)
+            v_raw = raw_p[:, offs["v_codes"][0] : offs["v_codes"][1]].reshape(Hkv, P, anchor_cfg.v_pack_bytes)
+            k_sc, k_g = unpack_scale_gate_torch(
+                raw_p[:, offs["k_sc"][0] : offs["k_sc"][1]].contiguous().view(torch.uint16).reshape(Hkv, P)
+            )
+            v_sc, v_g = unpack_scale_gate_torch(
+                raw_p[:, offs["v_sc"][0] : offs["v_sc"][1]].contiguous().view(torch.uint16).reshape(Hkv, P)
+            )
+            k_mu = dc_slab[phys_a, :, 0, :].float()  # [Hkv, D]
+            v_mu = dc_slab[phys_a, :, 1, :].float()
+            if anchor_cfg.k_use_s4d:
+                kq = _deq_s4d_2b_torch(k_raw, D)
+            else:
+                kq = cbk.float()[unpack_codes_torch(k_raw, anchor_cfg.k_bits, D, k_mode)]
+            if anchor_cfg.v_use_s4d:
+                vq = _deq_s4d_2b_torch(v_raw, D)
+            else:
+                vq = cbv.float()[unpack_codes_torch(v_raw, anchor_cfg.v_bits, D, v_mode)]
+            k_p = (kq * k_sc.unsqueeze(-1) + torch.where(k_g.unsqueeze(-1) > 0.0, k_mu.unsqueeze(1), 0.0)).transpose(0, 1)
+            v_p = (vq * v_sc.unsqueeze(-1) + torch.where(v_g.unsqueeze(-1) > 0.0, v_mu.unsqueeze(1), 0.0)).transpose(0, 1)
+            ks.append(k_p)
+            vs.append(v_p)
+        k_tok = torch.cat(ks, dim=0)[:L]  # [L, Hkv, D]
+        v_tok = torch.cat(vs, dim=0)[:L]
+        logits = torch.einsum("hgd,thd->hgt", qf[b], k_tok) * sc
+        p = torch.softmax(logits, dim=-1)
+        out_rot = torch.einsum("hgt,thd->hgd", p, v_tok).reshape(Hq, D)
+        if rv_t is not None:
+            out_rot = out_rot @ rv_t.to(torch.float32)
+        outs.append(out_rot)
+    out = torch.stack(outs, dim=0)
+    return out if out_dtype is None else out.to(out_dtype)
+
+
+def decode_manifold_causal_anchor(
+    q_rot: torch.Tensor,
+    kv_pages: torch.Tensor,
+    dc_slab: torch.Tensor,
+    block_table: torch.Tensor,
+    seq_lens: torch.Tensor,
+    anchor_cfg: object,
+    *,
+    codebooks: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    rv_t: Optional[torch.Tensor] = None,
+    scale: Optional[float] = None,
+    num_splits: Optional[int] = None,
+    out_dtype: Optional[torch.dtype] = torch.bfloat16,
+    force_torch: bool = False,
+) -> torch.Tensor:
+    """P1 Causal Anchor-Page (``P=16, M=4``) Split-K Decode (Triton CUDA or PyTorch fallback)."""
+    if q_rot.dim() == 4:
+        q_rot = q_rot[:, 0]
+    if force_torch or not triton_usable() or not q_rot.is_cuda:
+        return decode_manifold_causal_anchor_torch(
+            q_rot, kv_pages, dc_slab, block_table, seq_lens, anchor_cfg,
+            codebooks=codebooks, rv_t=rv_t, scale=scale, out_dtype=out_dtype,
+        )
+    B, Hq, D = q_rot.shape
+    Hkv = kv_pages.shape[-2]
+    g = _gqa_group(Hq, Hkv)
+    dev = q_rot.device
+    P = int(anchor_cfg.page_size)
+    M = int(anchor_cfg.macro_period)
+    if B == 0:
+        return torch.empty(
+            (0, Hq, D),
+            device=dev,
+            dtype=torch.float32 if out_dtype == torch.float32 else (out_dtype or torch.bfloat16),
+        )
+
+    kv8 = kv_pages if kv_pages.dtype == torch.uint8 else kv_pages.contiguous().view(torch.uint8)
+    dc16 = dc_slab.to(torch.float16).contiguous()
+    cbk, cbv = codebooks if codebooks is not None else (None, None)
+    cbk = _as_lut(default_codebook(anchor_cfg.k_bits, dev) if cbk is None else cbk)
+    cbv = _as_lut(default_codebook(anchor_cfg.v_bits, dev) if cbv is None else cbv)
+    rv = torch.eye(D, device=dev, dtype=torch.float16).contiguous() if rv_t is None else _as_fp16(rv_t.reshape(D, D))
+    s4d_shapes = _get_s4d_shapes_f32_u32(dev)
+
+    qf = q_rot.float().contiguous()
+    bt = block_table.to(torch.int32).contiguous()
+    sl = seq_lens.reshape(-1).to(torch.int32).contiguous()
+    max_len = int(sl.max().item()) if sl.numel() else 0
+    n_pages = max(1, (max_len + P - 1) // P)
+    ns = 1
+    req_splits = max(1, min(16, max_len // 1024 or 1)) if num_splits is None else int(num_splits)
+    while ns < req_splits:
+        ns *= 2
+    ns = min(ns, 1 << max(0, n_pages).bit_length())
+
+    gpb = 4 if g % 4 == 0 else (2 if g % 2 == 0 else 1)
+    nq_groups = g // gpb
+    out_fp32 = 1 if out_dtype == torch.float32 else 0
+    out = torch.empty((B, Hq, D), device=dev, dtype=torch.float32 if out_fp32 else torch.bfloat16)
+    mid_o = torch.empty((B, Hq, ns, D), device=dev, dtype=torch.float32)
+    mid_lse = torch.empty((B, Hq, ns), device=dev, dtype=torch.float32)
+
+    offs = anchor_cfg.page_payload_layout()
+    sc = (1.0 / math.sqrt(D)) if scale is None else float(scale)
+    k_mode = _mode_code(_default_pack_mode(anchor_cfg.k_bits))
+    v_mode = _mode_code(_default_pack_mode(anchor_cfg.v_bits))
+
+    _mkv_v4_causal_anchor_decode_kernel[(B, Hkv * nq_groups, ns)](
+        qf, kv8, dc16, bt, sl, cbk, cbv, s4d_shapes, mid_o, mid_lse,
+        sc * LOG2E,
+        qf.stride(0), qf.stride(1),
+        kv8.stride(0), kv8.stride(1),
+        dc16.stride(0), dc16.stride(1), dc16.stride(2),
+        bt.stride(0),
+        mid_o.stride(0), mid_o.stride(1), mid_o.stride(2),
+        mid_lse.stride(0), mid_lse.stride(1),
+        K_OFF=offs["k_codes"][0],
+        V_OFF=offs["v_codes"][0],
+        KSC_OFF=offs["k_sc"][0],
+        VSC_OFF=offs["v_sc"][0],
+        PAGE_SIZE=P,
+        MACRO_PERIOD=M,
+        HEAD_DIM=D,
+        NUM_SPLITS=ns,
+        GPB=gpb,
+        G_PER_KV=g,
+        NQ_GROUPS=nq_groups,
+        K_BITS=anchor_cfg.k_bits,
+        V_BITS=anchor_cfg.v_bits,
+        K_MODE=k_mode,
+        V_MODE=v_mode,
+        K_HAS_HI=1 if _needs_hi(anchor_cfg.k_bits) and k_mode == 0 else 0,
+        V_HAS_HI=1 if _needs_hi(anchor_cfg.v_bits) and v_mode == 0 else 0,
+        ALG_2B=1 if (anchor_cfg.k_bits == 2 and anchor_cfg.v_bits == 2 and not anchor_cfg.k_use_s4d and not anchor_cfg.v_use_s4d) else 0,
+        K_IS_S4D=1 if anchor_cfg.k_use_s4d else 0,
+        V_IS_S4D=1 if anchor_cfg.v_use_s4d else 0,
+        num_warps=4,
+        num_stages=2,
+    )
+    _mkv_v2_combine_unrot_kernel[(B, Hq)](
+        mid_o, mid_lse, rv, out,
+        mid_o.stride(0), mid_o.stride(1), mid_o.stride(2),
+        mid_lse.stride(0), mid_lse.stride(1),
+        out.stride(0), out.stride(1),
+        NUM_SPLITS=ns,
+        HEAD_DIM=D,
+        OUT_FP32=out_fp32,
+        num_warps=4,
+    )
+    return out
+
+
 def triton_unpack_5bit(
     kc_raw: torch.Tensor,
     k_mu: torch.Tensor,
@@ -1689,3 +2595,807 @@ def triton_unpack_5bit(
             gate_f = torch.ones_like(gate_f)
         out = cb_f.float()[codes] * sc_f[:, None] + gate_f[:, None] * mu.float()[:, None]
     return out.view(*prefix, D)
+
+
+# --------------------------------------------------------------------------------------
+# ManifoldKV v4 P0/P1 Decode Kernels:
+#   - Dual-Band 2-FMA Phase-Recurrence Carrier Add-Back (FP64 tile-base re-anchored,
+#     zero phase drift up to pos >= 900K, zero SFU trig inside recurrence)
+#   - Causal Anchor-Page DC (P=16, M=4) Paged Decode
+# --------------------------------------------------------------------------------------
+
+
+if HAVE_TRITON:
+
+    @triton.jit
+    def _phase_tile_step(u, v, c_step, s_step, M_PAD: tl.constexpr, CUR_W: tl.constexpr):
+        """MSB-first radix-2 complex-multiply doubling step (2 FMAs/elem, 0 SFU trig!)."""
+        u_rot = u * c_step[:, None] - v * s_step[:, None]
+        v_rot = u * s_step[:, None] + v * c_step[:, None]
+        u_out = tl.reshape(tl.join(u, u_rot), (M_PAD, CUR_W * 2))
+        v_out = tl.reshape(tl.join(v, v_rot), (M_PAD, CUR_W * 2))
+        return u_out, v_out
+
+    @triton.jit
+    def _mkv_v4_dual_band_decode_kernel(
+        q_rot_ptr,        # (B, Hq, D) fp32, rotated basis
+        a_m_ptr,          # (B, Hq, M_PAD) fp32 precomputed a_m(q) * scale_log2
+        b_m_ptr,          # (B, Hq, M_PAD) fp32 precomputed b_m(q) * scale_log2
+        omega_f64_ptr,    # (M_PAD,) fp64 for drift-free pos_base * omega mod 2pi at pos >= 900K
+        cos_pow_ptr,      # (6, M_PAD) fp32: cos(2^k * omega) for k = 0..5
+        sin_pow_ptr,      # (6, M_PAD) fp32: sin(2^k * omega) for k = 0..5
+        kv_sub_ptr,       # (nsub_total, Hk, record_bytes) uint8
+        block_table_ptr,  # (B, max_num_blocks) int32
+        seq_lens_ptr,     # (B,) int32
+        pos_offsets_ptr,  # (B,) int64 starting RoPE position offset per sequence (default 0)
+        cbk_ptr,
+        cbv_ptr,
+        s4d_shapes_ptr,
+        mid_o_ptr,
+        mid_lse_ptr,
+        scale_log2,
+        stride_qb, stride_qh,
+        stride_ab, stride_ah,
+        stride_cb, stride_cs, stride_ch,
+        stride_btb,
+        stride_mob, stride_moh, stride_mos,
+        stride_lb, stride_lh,
+        K_OFF: tl.constexpr,
+        V_OFF: tl.constexpr,
+        KSC_OFF: tl.constexpr,
+        VSC_OFF: tl.constexpr,
+        KMU_OFF: tl.constexpr,
+        VMU_OFF: tl.constexpr,
+        BLOCK_SIZE: tl.constexpr,
+        SUB_BLK: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        NUM_SPLITS: tl.constexpr,
+        TILE_T: tl.constexpr,  # 16, 32, or 64
+        M_PAD: tl.constexpr,   # power-of-two padded fast pairs (<= 16)
+        GPB: tl.constexpr,
+        G_PER_KV: tl.constexpr,
+        NQ_GROUPS: tl.constexpr,
+        K_BITS: tl.constexpr,
+        V_BITS: tl.constexpr,
+        K_MODE: tl.constexpr,
+        V_MODE: tl.constexpr,
+        K_HAS_HI: tl.constexpr,
+        V_HAS_HI: tl.constexpr,
+        ALG_2B: tl.constexpr,
+        K_IS_S4D: tl.constexpr,
+        V_IS_S4D: tl.constexpr,
+    ):
+        """Fused Dual-Band Split-K Decode with FP64 tile-base phase re-anchoring."""
+        NC: tl.constexpr = HEAD_DIM // 4
+        K_ROW: tl.constexpr = HEAD_DIM * K_BITS // 8
+        V_ROW: tl.constexpr = HEAD_DIM * V_BITS // 8
+        TWO_PI_F64: tl.constexpr = 6.28318530717958647692
+        INV_TWO_PI_F64: tl.constexpr = 0.15915494309189533577
+
+        pid_b = tl.program_id(0)
+        pid_hg = tl.program_id(1)
+        pid_s = tl.program_id(2)
+        pid_kv = pid_hg // NQ_GROUPS
+        pid_g = pid_hg % NQ_GROUPS
+
+        seq_len = tl.load(seq_lens_ptr + pid_b)
+        pos_offset = tl.load(pos_offsets_ptr + pid_b).to(tl.int64)
+        n_tiles_tot = (seq_len + TILE_T - 1) // TILE_T
+        tiles_per_split = (n_tiles_tot + NUM_SPLITS - 1) // NUM_SPLITS
+        tile_lo = pid_s * tiles_per_split
+        tile_hi = tl.minimum(tile_lo + tiles_per_split, n_tiles_tot)
+
+        offs_c = tl.arange(0, NC)
+        offs_t = tl.arange(0, TILE_T)
+        offs_m = tl.arange(0, M_PAD)
+        q_heads = pid_kv * G_PER_KV + pid_g * GPB + tl.arange(0, GPB)
+
+        a_m = tl.load(a_m_ptr + pid_b * stride_ab + q_heads[:, None] * stride_ah + offs_m[None, :])
+        b_m = tl.load(b_m_ptr + pid_b * stride_ab + q_heads[:, None] * stride_ah + offs_m[None, :])
+        omega_f64 = tl.load(omega_f64_ptr + offs_m)
+        c1 = tl.load(cos_pow_ptr + 0 * M_PAD + offs_m)
+        s1 = tl.load(sin_pow_ptr + 0 * M_PAD + offs_m)
+        c2 = tl.load(cos_pow_ptr + 1 * M_PAD + offs_m)
+        s2 = tl.load(sin_pow_ptr + 1 * M_PAD + offs_m)
+        c4 = tl.load(cos_pow_ptr + 2 * M_PAD + offs_m)
+        s4 = tl.load(sin_pow_ptr + 2 * M_PAD + offs_m)
+        c8 = tl.load(cos_pow_ptr + 3 * M_PAD + offs_m)
+        s8 = tl.load(sin_pow_ptr + 3 * M_PAD + offs_m)
+        c16 = tl.load(cos_pow_ptr + 4 * M_PAD + offs_m)
+        s16 = tl.load(sin_pow_ptr + 4 * M_PAD + offs_m)
+        c32 = tl.load(cos_pow_ptr + 5 * M_PAD + offs_m)
+        s32 = tl.load(sin_pow_ptr + 5 * M_PAD + offs_m)
+
+        m_i = tl.full((GPB,), -1.0e30, dtype=tl.float32)
+        l_i = tl.zeros((GPB,), dtype=tl.float32)
+        acc0 = tl.zeros((GPB, NC), dtype=tl.float32)
+        acc1 = tl.zeros((GPB, NC), dtype=tl.float32)
+        acc2 = tl.zeros((GPB, NC), dtype=tl.float32)
+        acc3 = tl.zeros((GPB, NC), dtype=tl.float32)
+        q_base = q_rot_ptr + pid_b * stride_qb + q_heads[:, None] * stride_qh
+
+        for tile_idx in range(tile_lo, tile_hi):
+            pos0 = tile_idx * TILE_T
+            pos = pos0 + offs_t
+            valid = pos < seq_len
+
+            blk_idx = pos0 // BLOCK_SIZE
+            blk_off0 = pos0 - blk_idx * BLOCK_SIZE
+            sub_in_blk = blk_off0 // SUB_BLK
+            sub_off0 = blk_off0 - sub_in_blk * SUB_BLK
+            phys_blk = tl.load(block_table_ptr + pid_b * stride_btb + blk_idx).to(tl.int64)
+            valid = valid & (phys_blk >= 0)
+            phys_blk_safe = tl.maximum(phys_blk, 0)
+            sub_base = kv_sub_ptr + phys_blk_safe * stride_cb + sub_in_blk * stride_cs + pid_kv * stride_ch
+
+            ksc_ptr = tl.load(
+                (sub_base + KSC_OFF).to(tl.pointer_type(tl.int16)) + sub_off0 + offs_t,
+                mask=valid,
+                other=0,
+            )
+            vsc_ptr = tl.load(
+                (sub_base + VSC_OFF).to(tl.pointer_type(tl.int16)) + sub_off0 + offs_t,
+                mask=valid,
+                other=0,
+            )
+            k_sc, k_gate = _decode_scale_gate(ksc_ptr)
+            v_sc, v_gate = _decode_scale_gate(vsc_ptr)
+
+            k_base = sub_base + K_OFF + sub_off0 * K_ROW
+            kmu_p = (sub_base + KMU_OFF).to(tl.pointer_type(tl.float16))
+            dot0, mu0 = _key_group(q_base, k_base, cbk_ptr, s4d_shapes_ptr, kmu_p, valid, offs_t, offs_c,
+                                   scale_log2, 0, K_BITS, K_ROW, HEAD_DIM, K_MODE, K_HAS_HI, ALG_2B, K_IS_S4D)
+            dot1, mu1 = _key_group(q_base, k_base, cbk_ptr, s4d_shapes_ptr, kmu_p, valid, offs_t, offs_c,
+                                   scale_log2, 1, K_BITS, K_ROW, HEAD_DIM, K_MODE, K_HAS_HI, ALG_2B, K_IS_S4D)
+            dot2, mu2 = _key_group(q_base, k_base, cbk_ptr, s4d_shapes_ptr, kmu_p, valid, offs_t, offs_c,
+                                   scale_log2, 2, K_BITS, K_ROW, HEAD_DIM, K_MODE, K_HAS_HI, ALG_2B, K_IS_S4D)
+            dot3, mu3 = _key_group(q_base, k_base, cbk_ptr, s4d_shapes_ptr, kmu_p, valid, offs_t, offs_c,
+                                   scale_log2, 3, K_BITS, K_ROW, HEAD_DIM, K_MODE, K_HAS_HI, ALG_2B, K_IS_S4D)
+
+            # Re-anchor phase in FP64 mod 2*pi at every tile base (0 drift even at pos = 900K+)
+            abs_pos0_f64 = (pos_offset + pos0.to(tl.int64)).to(tl.float64)
+            theta_raw = abs_pos0_f64 * omega_f64
+            cycles = tl.floor(theta_raw * INV_TWO_PI_F64)
+            theta0 = (theta_raw - cycles * TWO_PI_F64).to(tl.float32)
+            u = tl.cos(theta0)[:, None]  # [M_PAD, 1]
+            v = tl.sin(theta0)[:, None]  # [M_PAD, 1]
+            if TILE_T == 64:
+                u, v = _phase_tile_step(u, v, c32, s32, M_PAD, 1)
+                u, v = _phase_tile_step(u, v, c16, s16, M_PAD, 2)
+                u, v = _phase_tile_step(u, v, c8, s8, M_PAD, 4)
+                u, v = _phase_tile_step(u, v, c4, s4, M_PAD, 8)
+                u, v = _phase_tile_step(u, v, c2, s2, M_PAD, 16)
+                u, v = _phase_tile_step(u, v, c1, s1, M_PAD, 32)
+            elif TILE_T == 32:
+                u, v = _phase_tile_step(u, v, c16, s16, M_PAD, 1)
+                u, v = _phase_tile_step(u, v, c8, s8, M_PAD, 2)
+                u, v = _phase_tile_step(u, v, c4, s4, M_PAD, 4)
+                u, v = _phase_tile_step(u, v, c2, s2, M_PAD, 8)
+                u, v = _phase_tile_step(u, v, c1, s1, M_PAD, 16)
+            else:
+                u, v = _phase_tile_step(u, v, c8, s8, M_PAD, 1)
+                u, v = _phase_tile_step(u, v, c4, s4, M_PAD, 2)
+                u, v = _phase_tile_step(u, v, c2, s2, M_PAD, 4)
+                u, v = _phase_tile_step(u, v, c1, s1, M_PAD, 8)
+            delta_z = tl.sum(
+                a_m[:, :, None] * u[None, :, :] + b_m[:, :, None] * v[None, :, :],
+                axis=1,
+            )  # [GPB, TILE_T]
+
+            dot_z = dot0 + dot1 + dot2 + dot3
+            mu_z = mu0 + mu1 + mu2 + mu3
+            logits = tl.where(
+                valid[None, :],
+                dot_z * k_sc[None, :]
+                + tl.where(k_gate[None, :] > 0.0, mu_z[:, None], 0.0)
+                + delta_z,
+                -1.0e30,
+            )
+
+            m_new = tl.maximum(m_i, tl.max(logits, axis=1))
+            alpha = tl.where(m_new > -1.0e29, tl.math.exp2(m_i - m_new), 0.0)
+            p = tl.where(
+                valid[None, :] & (m_new[:, None] > -1.0e29),
+                tl.math.exp2(logits - m_new[:, None]),
+                0.0,
+            )
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            m_i = m_new
+
+            v_base = sub_base + V_OFF + sub_off0 * V_ROW
+            vmu_p = (sub_base + VMU_OFF).to(tl.pointer_type(tl.float16))
+            acc0 = _value_group(acc0, p, alpha, v_sc, v_gate, cbv_ptr, s4d_shapes_ptr, vmu_p, v_base, valid,
+                                offs_t, offs_c, 0, V_BITS, V_ROW, HEAD_DIM, V_MODE, V_HAS_HI, ALG_2B, V_IS_S4D)
+            acc1 = _value_group(acc1, p, alpha, v_sc, v_gate, cbv_ptr, s4d_shapes_ptr, vmu_p, v_base, valid,
+                                offs_t, offs_c, 1, V_BITS, V_ROW, HEAD_DIM, V_MODE, V_HAS_HI, ALG_2B, V_IS_S4D)
+            acc2 = _value_group(acc2, p, alpha, v_sc, v_gate, cbv_ptr, s4d_shapes_ptr, vmu_p, v_base, valid,
+                                offs_t, offs_c, 2, V_BITS, V_ROW, HEAD_DIM, V_MODE, V_HAS_HI, ALG_2B, V_IS_S4D)
+            acc3 = _value_group(acc3, p, alpha, v_sc, v_gate, cbv_ptr, s4d_shapes_ptr, vmu_p, v_base, valid,
+                                offs_t, offs_c, 3, V_BITS, V_ROW, HEAD_DIM, V_MODE, V_HAS_HI, ALG_2B, V_IS_S4D)
+
+        inv_l = (1.0 / tl.maximum(l_i, 1e-12))[:, None]
+        mo_base = mid_o_ptr + pid_b * stride_mob + q_heads[:, None] * stride_moh + pid_s * stride_mos
+        tl.store(mo_base + (offs_c * 4 + 0)[None, :], acc0 * inv_l)
+        tl.store(mo_base + (offs_c * 4 + 1)[None, :], acc1 * inv_l)
+        tl.store(mo_base + (offs_c * 4 + 2)[None, :], acc2 * inv_l)
+        tl.store(mo_base + (offs_c * 4 + 3)[None, :], acc3 * inv_l)
+        lse_addrs = mid_lse_ptr + pid_b * stride_lb + q_heads * stride_lh + pid_s
+        tl.store(
+            lse_addrs,
+            tl.where(l_i > 0.0, m_i + tl.math.log2(tl.maximum(l_i, 1e-30)), -1.0e30),
+        )
+
+    @triton.jit
+    def _mkv_v4_causal_anchor_decode_kernel(
+        q_rot_ptr,        # (B, Hq, D) fp32
+        kv_pages_ptr,     # (num_pages, Hk, page_bytes) uint8 (homogeneous P=16 pages)
+        dc_slab_ptr,      # (num_pages, Hk, 2, D) fp16 (indexed by phys_anc = BT[b, anc_idx])
+        block_table_ptr,  # (B, max_pages) int32
+        seq_lens_ptr,     # (B,) int32
+        cbk_ptr,
+        cbv_ptr,
+        s4d_shapes_ptr,
+        mid_o_ptr,
+        mid_lse_ptr,
+        scale_log2,
+        stride_qb, stride_qh,
+        stride_pb, stride_ph,
+        stride_db, stride_dh, stride_ds,
+        stride_btb,
+        stride_mob, stride_moh, stride_mos,
+        stride_lb, stride_lh,
+        K_OFF: tl.constexpr,
+        V_OFF: tl.constexpr,
+        KSC_OFF: tl.constexpr,
+        VSC_OFF: tl.constexpr,
+        PAGE_SIZE: tl.constexpr,
+        MACRO_PERIOD: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        NUM_SPLITS: tl.constexpr,
+        GPB: tl.constexpr,
+        G_PER_KV: tl.constexpr,
+        NQ_GROUPS: tl.constexpr,
+        K_BITS: tl.constexpr,
+        V_BITS: tl.constexpr,
+        K_MODE: tl.constexpr,
+        V_MODE: tl.constexpr,
+        K_HAS_HI: tl.constexpr,
+        V_HAS_HI: tl.constexpr,
+        ALG_2B: tl.constexpr,
+        K_IS_S4D: tl.constexpr,
+        V_IS_S4D: tl.constexpr,
+    ):
+        """P1 Causal Anchor-Page (P=16, M=4) Split-K Decode with causal ancestor DC inheritance."""
+        NC: tl.constexpr = HEAD_DIM // 4
+        K_ROW: tl.constexpr = HEAD_DIM * K_BITS // 8
+        V_ROW: tl.constexpr = HEAD_DIM * V_BITS // 8
+
+        pid_b = tl.program_id(0)
+        pid_hg = tl.program_id(1)
+        pid_s = tl.program_id(2)
+        pid_kv = pid_hg // NQ_GROUPS
+        pid_g = pid_hg % NQ_GROUPS
+
+        seq_len = tl.load(seq_lens_ptr + pid_b)
+        n_pages = (seq_len + PAGE_SIZE - 1) // PAGE_SIZE
+        pages_per_split = (n_pages + NUM_SPLITS - 1) // NUM_SPLITS
+        p_lo = pid_s * pages_per_split
+        p_hi = tl.minimum(p_lo + pages_per_split, n_pages)
+
+        offs_c = tl.arange(0, NC)
+        offs_t = tl.arange(0, PAGE_SIZE)
+        q_heads = pid_kv * G_PER_KV + pid_g * GPB + tl.arange(0, GPB)
+
+        m_i = tl.full((GPB,), -1.0e30, dtype=tl.float32)
+        l_i = tl.zeros((GPB,), dtype=tl.float32)
+        acc0 = tl.zeros((GPB, NC), dtype=tl.float32)
+        acc1 = tl.zeros((GPB, NC), dtype=tl.float32)
+        acc2 = tl.zeros((GPB, NC), dtype=tl.float32)
+        acc3 = tl.zeros((GPB, NC), dtype=tl.float32)
+        q_base = q_rot_ptr + pid_b * stride_qb + q_heads[:, None] * stride_qh
+
+        for page_idx in range(p_lo, p_hi):
+            pos0 = page_idx * PAGE_SIZE
+            pos = pos0 + offs_t
+            valid = pos < seq_len
+
+            phys_page = tl.load(block_table_ptr + pid_b * stride_btb + page_idx).to(tl.int64)
+            anc_idx = (page_idx // MACRO_PERIOD) * MACRO_PERIOD
+            phys_anc = tl.load(block_table_ptr + pid_b * stride_btb + anc_idx).to(tl.int64)
+            valid = valid & (phys_page >= 0) & (phys_anc >= 0)
+            p_safe = tl.maximum(phys_page, 0)
+            a_safe = tl.maximum(phys_anc, 0)
+
+            page_base = kv_pages_ptr + p_safe * stride_pb + pid_kv * stride_ph
+            kmu_p = dc_slab_ptr + a_safe * stride_db + pid_kv * stride_dh + 0 * stride_ds
+            vmu_p = dc_slab_ptr + a_safe * stride_db + pid_kv * stride_dh + 1 * stride_ds
+
+            ksc_i16 = tl.load(
+                (page_base + KSC_OFF).to(tl.pointer_type(tl.int16)) + offs_t,
+                mask=valid,
+                other=0,
+            )
+            vsc_i16 = tl.load(
+                (page_base + VSC_OFF).to(tl.pointer_type(tl.int16)) + offs_t,
+                mask=valid,
+                other=0,
+            )
+            k_sc, k_gate = _decode_scale_gate(ksc_i16)
+            v_sc, v_gate = _decode_scale_gate(vsc_i16)
+
+            k_base = page_base + K_OFF
+            dot0, mu0 = _key_group(q_base, k_base, cbk_ptr, s4d_shapes_ptr, kmu_p, valid, offs_t, offs_c,
+                                   scale_log2, 0, K_BITS, K_ROW, HEAD_DIM, K_MODE, K_HAS_HI, ALG_2B, K_IS_S4D)
+            dot1, mu1 = _key_group(q_base, k_base, cbk_ptr, s4d_shapes_ptr, kmu_p, valid, offs_t, offs_c,
+                                   scale_log2, 1, K_BITS, K_ROW, HEAD_DIM, K_MODE, K_HAS_HI, ALG_2B, K_IS_S4D)
+            dot2, mu2 = _key_group(q_base, k_base, cbk_ptr, s4d_shapes_ptr, kmu_p, valid, offs_t, offs_c,
+                                   scale_log2, 2, K_BITS, K_ROW, HEAD_DIM, K_MODE, K_HAS_HI, ALG_2B, K_IS_S4D)
+            dot3, mu3 = _key_group(q_base, k_base, cbk_ptr, s4d_shapes_ptr, kmu_p, valid, offs_t, offs_c,
+                                   scale_log2, 3, K_BITS, K_ROW, HEAD_DIM, K_MODE, K_HAS_HI, ALG_2B, K_IS_S4D)
+            dot_z = dot0 + dot1 + dot2 + dot3
+            mu_z = mu0 + mu1 + mu2 + mu3
+            logits = tl.where(
+                valid[None, :],
+                dot_z * k_sc[None, :] + tl.where(k_gate[None, :] > 0.0, mu_z[:, None], 0.0),
+                -1.0e30,
+            )
+
+            m_new = tl.maximum(m_i, tl.max(logits, axis=1))
+            alpha = tl.where(m_new > -1.0e29, tl.math.exp2(m_i - m_new), 0.0)
+            p = tl.where(
+                valid[None, :] & (m_new[:, None] > -1.0e29),
+                tl.math.exp2(logits - m_new[:, None]),
+                0.0,
+            )
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            m_i = m_new
+
+            v_base = page_base + V_OFF
+            acc0 = _value_group(acc0, p, alpha, v_sc, v_gate, cbv_ptr, s4d_shapes_ptr, vmu_p, v_base, valid,
+                                offs_t, offs_c, 0, V_BITS, V_ROW, HEAD_DIM, V_MODE, V_HAS_HI, ALG_2B, V_IS_S4D)
+            acc1 = _value_group(acc1, p, alpha, v_sc, v_gate, cbv_ptr, s4d_shapes_ptr, vmu_p, v_base, valid,
+                                offs_t, offs_c, 1, V_BITS, V_ROW, HEAD_DIM, V_MODE, V_HAS_HI, ALG_2B, V_IS_S4D)
+            acc2 = _value_group(acc2, p, alpha, v_sc, v_gate, cbv_ptr, s4d_shapes_ptr, vmu_p, v_base, valid,
+                                offs_t, offs_c, 2, V_BITS, V_ROW, HEAD_DIM, V_MODE, V_HAS_HI, ALG_2B, V_IS_S4D)
+            acc3 = _value_group(acc3, p, alpha, v_sc, v_gate, cbv_ptr, s4d_shapes_ptr, vmu_p, v_base, valid,
+                                offs_t, offs_c, 3, V_BITS, V_ROW, HEAD_DIM, V_MODE, V_HAS_HI, ALG_2B, V_IS_S4D)
+
+        inv_l = (1.0 / tl.maximum(l_i, 1e-12))[:, None]
+        mo_base = mid_o_ptr + pid_b * stride_mob + q_heads[:, None] * stride_moh + pid_s * stride_mos
+        tl.store(mo_base + (offs_c * 4 + 0)[None, :], acc0 * inv_l)
+        tl.store(mo_base + (offs_c * 4 + 1)[None, :], acc1 * inv_l)
+        tl.store(mo_base + (offs_c * 4 + 2)[None, :], acc2 * inv_l)
+        tl.store(mo_base + (offs_c * 4 + 3)[None, :], acc3 * inv_l)
+        lse_addrs = mid_lse_ptr + pid_b * stride_lb + q_heads * stride_lh + pid_s
+        tl.store(
+            lse_addrs,
+            tl.where(l_i > 0.0, m_i + tl.math.log2(tl.maximum(l_i, 1e-30)), -1.0e30),
+        )
+
+
+def decode_manifold_dual_band_torch(
+    q_rot: torch.Tensor,
+    q_post_rope: torch.Tensor,
+    kv_sub: torch.Tensor,
+    block_table: torch.Tensor,
+    seq_lens: torch.Tensor,
+    carrier: object,
+    spec: Optional[RecordSpec] = None,
+    *,
+    pos_offsets: Optional[torch.Tensor] = None,
+    codebooks: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    rv_t: Optional[torch.Tensor] = None,
+    scale: Optional[float] = None,
+    out_dtype: Optional[torch.dtype] = torch.bfloat16,
+    alg_2b: bool = False,
+) -> torch.Tensor:
+    """Pure-PyTorch reference for Dual-Band decode with FP64-anchored 2-FMA phase recurrence."""
+    if _codec is None:
+        raise RuntimeError("manifold_kv.codec is required for Dual-Band decode")
+    rspec = RecordSpec.from_config(spec)
+    if q_rot.dim() == 4:
+        q_rot = q_rot[:, 0]
+    if q_post_rope.dim() == 4:
+        q_post_rope = q_post_rope[:, 0]
+    B, Hq, D = q_rot.shape
+    Hkv = kv_sub.shape[-2]
+    g = _gqa_group(Hq, Hkv)
+    sc = (1.0 / math.sqrt(D)) if scale is None else float(scale)
+    alg = bool(alg_2b) and rspec.k_bits == 2 and rspec.v_bits == 2 and not rspec.k_use_s4d and not rspec.v_use_s4d
+    k_all, v_all = dequant_subblocks_torch(kv_sub, rspec, codebooks, alg_2b=alg)
+    k_all = k_all.reshape(-1, Hkv, rspec.sub_blk, D)
+    v_all = v_all.reshape(-1, Hkv, rspec.sub_blk, D)
+    qf = q_rot.float().reshape(B, Hkv, g, D)
+    q_pr = q_post_rope.float().reshape(B, Hkv, g, D)
+
+    outs = []
+    for b in range(B):
+        L = int(seq_lens.reshape(-1)[b].item())
+        if L == 0:
+            outs.append(torch.zeros(Hq, D, device=q_rot.device, dtype=torch.float32))
+            continue
+        base_off = 0 if pos_offsets is None else int(pos_offsets.reshape(-1)[b].item())
+        k = _tokens_from_blocks(k_all, block_table[b], L, rspec)
+        v = _tokens_from_blocks(v_all, block_table[b], L, rspec)
+        logits = torch.einsum("hgd,thd->hgt", qf[b], k)
+        # Re-anchor in FP64 at every sub-block base so recurrence steps only 0..sub_blk-1
+        dz_chunks = []
+        for pos0 in range(0, L, rspec.sub_blk):
+            tlen = min(rspec.sub_blk, L - pos0)
+            dz_chunks.append(
+                _codec.phase_recurrence_carrier_logits(q_pr[b], base_off + pos0, tlen, carrier)
+            )
+        delta_z = torch.cat(dz_chunks, dim=-1)  # [Hkv, g, L]
+        p = torch.softmax((logits + delta_z) * sc, dim=-1)
+        out_rot = torch.einsum("hgt,thd->hgd", p, v).reshape(Hq, D)
+        if rv_t is not None:
+            out_rot = out_rot @ rv_t.to(torch.float32)
+        outs.append(out_rot)
+    out = torch.stack(outs, dim=0)
+    return out if out_dtype is None else out.to(out_dtype)
+
+
+def decode_manifold_dual_band(
+    q_rot: torch.Tensor,
+    q_post_rope: torch.Tensor,
+    kv_sub: torch.Tensor,
+    block_table: torch.Tensor,
+    seq_lens: torch.Tensor,
+    carrier: object,
+    cfg: Optional[object] = None,
+    *,
+    spec: Optional[RecordSpec] = None,
+    pos_offsets: Optional[torch.Tensor] = None,
+    codebooks: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    rv_t: Optional[torch.Tensor] = None,
+    scale: Optional[float] = None,
+    tile_t: int = 64,
+    num_splits: Optional[int] = None,
+    out_dtype: Optional[torch.dtype] = torch.bfloat16,
+    force_torch: bool = False,
+) -> torch.Tensor:
+    """Fused Split-K Dual-Band decode (Triton GPU with FP64-anchored 2-FMA phase doubling or PyTorch)."""
+    rspec = RecordSpec.from_config(spec if spec is not None else cfg)
+    if q_rot.dim() == 4:
+        q_rot = q_rot[:, 0]
+    if q_post_rope.dim() == 4:
+        q_post_rope = q_post_rope[:, 0]
+    M_fast = int(getattr(carrier, "num_fast_pairs", 0))
+    if M_fast == 0:
+        return decode_manifold_v2(
+            q_rot, kv_sub, block_table, seq_lens, spec=rspec,
+            codebooks=codebooks, rv_t=rv_t, scale=scale, tile_t=tile_t,
+            num_splits=num_splits, out_dtype=out_dtype, force_torch=force_torch,
+        )
+    if (
+        force_torch
+        or not triton_usable()
+        or not q_rot.is_cuda
+        or tile_t not in (16, 32, 64)
+        or M_fast > 16
+        or _codec is None
+    ):
+        return decode_manifold_dual_band_torch(
+            q_rot, q_post_rope, kv_sub, block_table, seq_lens, carrier, rspec,
+            pos_offsets=pos_offsets, codebooks=codebooks, rv_t=rv_t, scale=scale,
+            out_dtype=out_dtype,
+        )
+
+    B, Hq, D = q_rot.shape
+    Hkv = kv_sub.shape[-2]
+    g = _gqa_group(Hq, Hkv)
+    dev = q_rot.device
+    if B == 0:
+        return torch.empty(
+            (0, Hq, D),
+            device=dev,
+            dtype=torch.float32 if out_dtype == torch.float32 else (out_dtype or torch.bfloat16),
+        )
+
+    kv8 = kv_sub if kv_sub.dtype == torch.uint8 else kv_sub.contiguous().view(torch.uint8)
+    if kv8.dim() == 4:
+        stride_cb, stride_cs, stride_ch = kv8.stride(0), kv8.stride(1), kv8.stride(2)
+    else:
+        s_sub, s_h = kv8.stride(0), kv8.stride(1)
+        stride_cs, stride_cb, stride_ch = s_sub, s_sub * rspec.n_sub, s_h
+
+    M_pad = 1
+    while M_pad < M_fast:
+        M_pad *= 2
+    sc = (1.0 / math.sqrt(D)) if scale is None else float(scale)
+    scale_log2 = sc * LOG2E
+
+    q_pr = q_post_rope.float().reshape(B, Hkv, g, D)
+    q_re, q_im = _codec._extract_rope_pairs(
+        q_pr, carrier.fast_pair_indices, carrier.rotary_dim, is_neox_style=carrier.is_neox_style
+    )
+    cf = carrier.c_fast.to(device=dev, dtype=torch.float32)
+    active = carrier.active_mask.to(device=dev).view(Hkv, 1, 1)
+    cf = torch.where(active, cf, torch.zeros_like(cf))
+    c_re = cf[None, :, None, :, 0]
+    c_im = cf[None, :, None, :, 1]
+
+    a_m = torch.zeros((B, Hq, M_pad), dtype=torch.float32, device=dev)
+    b_m = torch.zeros((B, Hq, M_pad), dtype=torch.float32, device=dev)
+    a_m[:, :, :M_fast] = ((q_re * c_re + q_im * c_im) * scale_log2).reshape(B, Hq, M_fast)
+    b_m[:, :, :M_fast] = ((-q_re * c_im + q_im * c_re) * scale_log2).reshape(B, Hq, M_fast)
+
+    omega_f64 = torch.zeros((M_pad,), dtype=torch.float64, device=dev)
+    omega_f64[:M_fast] = carrier.omega_fast.to(device=dev, dtype=torch.float64)
+    pows = torch.tensor([1.0, 2.0, 4.0, 8.0, 16.0, 32.0], dtype=torch.float64, device=dev)
+    angles = pows[:, None] * omega_f64[None, :]  # (6, M_pad)
+    cos_pow = torch.cos(angles).to(torch.float32).contiguous()
+    sin_pow = torch.sin(angles).to(torch.float32).contiguous()
+
+    poff = (
+        torch.zeros((B,), dtype=torch.int64, device=dev)
+        if pos_offsets is None
+        else pos_offsets.reshape(B).to(device=dev, dtype=torch.int64).contiguous()
+    )
+
+    cbk, cbv = codebooks if codebooks is not None else (None, None)
+    cbk = _as_lut(default_codebook(rspec.k_bits, dev) if cbk is None else cbk)
+    cbv = _as_lut(default_codebook(rspec.v_bits, dev) if cbv is None else cbv)
+    rv = torch.eye(D, device=dev, dtype=torch.float16).contiguous() if rv_t is None else _as_fp16(rv_t.reshape(D, D))
+    s4d_shapes = _get_s4d_shapes_f32_u32(dev)
+
+    qf = q_rot.float().contiguous()
+    bt = block_table.to(torch.int32).contiguous()
+    sl = seq_lens.reshape(-1).to(torch.int32).contiguous()
+    max_len = int(sl.max().item()) if sl.numel() else 0
+    n_tiles = max(1, (max_len + tile_t - 1) // tile_t)
+    ns = 1
+    req_splits = max(1, min(16, max_len // 1024 or 1)) if num_splits is None else int(num_splits)
+    while ns < req_splits:
+        ns *= 2
+    ns = min(ns, 1 << max(0, n_tiles).bit_length())
+
+    gpb = 4 if g % 4 == 0 else (2 if g % 2 == 0 else 1)
+    nq_groups = g // gpb
+    out_fp32 = 1 if out_dtype == torch.float32 else 0
+    out = torch.empty((B, Hq, D), device=dev, dtype=torch.float32 if out_fp32 else torch.bfloat16)
+    mid_o = torch.empty((B, Hq, ns, D), device=dev, dtype=torch.float32)
+    mid_lse = torch.empty((B, Hq, ns), device=dev, dtype=torch.float32)
+
+    off = record_layout(rspec)
+    k_mode, v_mode = _mode_code(rspec.k_mode), _mode_code(rspec.v_mode)
+
+    _mkv_v4_dual_band_decode_kernel[(B, Hkv * nq_groups, ns)](
+        qf, a_m, b_m, omega_f64, cos_pow, sin_pow, kv8, bt, sl, poff, cbk, cbv, s4d_shapes, mid_o, mid_lse,
+        scale_log2,
+        qf.stride(0), qf.stride(1),
+        a_m.stride(0), a_m.stride(1),
+        stride_cb, stride_cs, stride_ch,
+        bt.stride(0),
+        mid_o.stride(0), mid_o.stride(1), mid_o.stride(2),
+        mid_lse.stride(0), mid_lse.stride(1),
+        K_OFF=off["k_codes"][0],
+        V_OFF=off["v_codes"][0],
+        KSC_OFF=off["k_sc"][0],
+        VSC_OFF=off["v_sc"][0],
+        KMU_OFF=off["k_mu"][0],
+        VMU_OFF=off["v_mu"][0],
+        BLOCK_SIZE=rspec.block_size,
+        SUB_BLK=rspec.sub_blk,
+        HEAD_DIM=D,
+        NUM_SPLITS=ns,
+        TILE_T=tile_t,
+        M_PAD=M_pad,
+        GPB=gpb,
+        G_PER_KV=g,
+        NQ_GROUPS=nq_groups,
+        K_BITS=rspec.k_bits,
+        V_BITS=rspec.v_bits,
+        K_MODE=k_mode,
+        V_MODE=v_mode,
+        K_HAS_HI=1 if _needs_hi(rspec.k_bits) and k_mode == 0 else 0,
+        V_HAS_HI=1 if _needs_hi(rspec.v_bits) and v_mode == 0 else 0,
+        ALG_2B=1 if (rspec.k_bits == 2 and rspec.v_bits == 2 and not rspec.k_use_s4d and not rspec.v_use_s4d) else 0,
+        K_IS_S4D=1 if rspec.k_use_s4d else 0,
+        V_IS_S4D=1 if rspec.v_use_s4d else 0,
+        num_warps=4,
+        num_stages=2,
+    )
+    _mkv_v2_combine_unrot_kernel[(B, Hq)](
+        mid_o, mid_lse, rv, out,
+        mid_o.stride(0), mid_o.stride(1), mid_o.stride(2),
+        mid_lse.stride(0), mid_lse.stride(1),
+        out.stride(0), out.stride(1),
+        NUM_SPLITS=ns,
+        HEAD_DIM=D,
+        OUT_FP32=out_fp32,
+        num_warps=4,
+    )
+    return out
+
+
+def decode_manifold_causal_anchor_torch(
+    q_rot: torch.Tensor,
+    kv_pages: torch.Tensor,   # [num_pages, Hkv, page_bytes] uint8
+    dc_slab: torch.Tensor,    # [num_pages, Hkv, 2, D] fp16
+    block_table: torch.Tensor,
+    seq_lens: torch.Tensor,
+    anchor_cfg: object,
+    *,
+    codebooks: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    rv_t: Optional[torch.Tensor] = None,
+    scale: Optional[float] = None,
+    out_dtype: Optional[torch.dtype] = torch.bfloat16,
+) -> torch.Tensor:
+    """Pure-PyTorch reference for P1 Causal Anchor-Page (``P=16, M=4``) paged decode."""
+    if q_rot.dim() == 4:
+        q_rot = q_rot[:, 0]
+    B, Hq, D = q_rot.shape
+    Hkv = kv_pages.shape[-2]
+    g = _gqa_group(Hq, Hkv)
+    P = int(anchor_cfg.page_size)
+    M = int(anchor_cfg.macro_period)
+    offs = anchor_cfg.page_payload_layout()
+    sc = (1.0 / math.sqrt(D)) if scale is None else float(scale)
+
+    cbk, cbv = codebooks if codebooks is not None else (None, None)
+    if cbk is None:
+        cbk = default_codebook(anchor_cfg.k_bits, q_rot.device)
+    if cbv is None:
+        cbv = default_codebook(anchor_cfg.v_bits, q_rot.device)
+    k_mode = _default_pack_mode(anchor_cfg.k_bits)
+    v_mode = _default_pack_mode(anchor_cfg.v_bits)
+
+    qf = q_rot.float().reshape(B, Hkv, g, D)
+    outs = []
+    for b in range(B):
+        L = int(seq_lens.reshape(-1)[b].item())
+        if L == 0:
+            outs.append(torch.zeros(Hq, D, device=q_rot.device, dtype=torch.float32))
+            continue
+        n_pages = (L + P - 1) // P
+        ks, vs = [], []
+        for p_idx in range(n_pages):
+            phys_p = int(block_table[b, p_idx].item())
+            anc_idx = (p_idx // M) * M
+            phys_a = int(block_table[b, anc_idx].item())
+            raw_p = kv_pages[phys_p]  # [Hkv, page_bytes]
+            k_raw = raw_p[:, offs["k_codes"][0] : offs["k_codes"][1]].reshape(Hkv, P, anchor_cfg.k_pack_bytes)
+            v_raw = raw_p[:, offs["v_codes"][0] : offs["v_codes"][1]].reshape(Hkv, P, anchor_cfg.v_pack_bytes)
+            k_sc, k_g = unpack_scale_gate_torch(
+                raw_p[:, offs["k_sc"][0] : offs["k_sc"][1]].contiguous().view(torch.uint16).reshape(Hkv, P)
+            )
+            v_sc, v_g = unpack_scale_gate_torch(
+                raw_p[:, offs["v_sc"][0] : offs["v_sc"][1]].contiguous().view(torch.uint16).reshape(Hkv, P)
+            )
+            k_mu = dc_slab[phys_a, :, 0, :].float()  # [Hkv, D]
+            v_mu = dc_slab[phys_a, :, 1, :].float()
+            if anchor_cfg.k_use_s4d:
+                kq = _deq_s4d_2b_torch(k_raw, D)
+            else:
+                kq = cbk.float()[unpack_codes_torch(k_raw, anchor_cfg.k_bits, D, k_mode)]
+            if anchor_cfg.v_use_s4d:
+                vq = _deq_s4d_2b_torch(v_raw, D)
+            else:
+                vq = cbv.float()[unpack_codes_torch(v_raw, anchor_cfg.v_bits, D, v_mode)]
+            k_p = (kq * k_sc.unsqueeze(-1) + torch.where(k_g.unsqueeze(-1) > 0.0, k_mu.unsqueeze(1), 0.0)).transpose(0, 1)
+            v_p = (vq * v_sc.unsqueeze(-1) + torch.where(v_g.unsqueeze(-1) > 0.0, v_mu.unsqueeze(1), 0.0)).transpose(0, 1)
+            ks.append(k_p)
+            vs.append(v_p)
+        k_tok = torch.cat(ks, dim=0)[:L]  # [L, Hkv, D]
+        v_tok = torch.cat(vs, dim=0)[:L]
+        logits = torch.einsum("hgd,thd->hgt", qf[b], k_tok) * sc
+        p = torch.softmax(logits, dim=-1)
+        out_rot = torch.einsum("hgt,thd->hgd", p, v_tok).reshape(Hq, D)
+        if rv_t is not None:
+            out_rot = out_rot @ rv_t.to(torch.float32)
+        outs.append(out_rot)
+    out = torch.stack(outs, dim=0)
+    return out if out_dtype is None else out.to(out_dtype)
+
+
+def decode_manifold_causal_anchor(
+    q_rot: torch.Tensor,
+    kv_pages: torch.Tensor,
+    dc_slab: torch.Tensor,
+    block_table: torch.Tensor,
+    seq_lens: torch.Tensor,
+    anchor_cfg: object,
+    *,
+    codebooks: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    rv_t: Optional[torch.Tensor] = None,
+    scale: Optional[float] = None,
+    num_splits: Optional[int] = None,
+    out_dtype: Optional[torch.dtype] = torch.bfloat16,
+    force_torch: bool = False,
+) -> torch.Tensor:
+    """P1 Causal Anchor-Page (``P=16, M=4``) Split-K Decode (Triton CUDA or PyTorch fallback)."""
+    if q_rot.dim() == 4:
+        q_rot = q_rot[:, 0]
+    if force_torch or not triton_usable() or not q_rot.is_cuda:
+        return decode_manifold_causal_anchor_torch(
+            q_rot, kv_pages, dc_slab, block_table, seq_lens, anchor_cfg,
+            codebooks=codebooks, rv_t=rv_t, scale=scale, out_dtype=out_dtype,
+        )
+    B, Hq, D = q_rot.shape
+    Hkv = kv_pages.shape[-2]
+    g = _gqa_group(Hq, Hkv)
+    dev = q_rot.device
+    P = int(anchor_cfg.page_size)
+    M = int(anchor_cfg.macro_period)
+    if B == 0:
+        return torch.empty(
+            (0, Hq, D),
+            device=dev,
+            dtype=torch.float32 if out_dtype == torch.float32 else (out_dtype or torch.bfloat16),
+        )
+
+    kv8 = kv_pages if kv_pages.dtype == torch.uint8 else kv_pages.contiguous().view(torch.uint8)
+    dc16 = dc_slab.to(torch.float16).contiguous()
+    cbk, cbv = codebooks if codebooks is not None else (None, None)
+    cbk = _as_lut(default_codebook(anchor_cfg.k_bits, dev) if cbk is None else cbk)
+    cbv = _as_lut(default_codebook(anchor_cfg.v_bits, dev) if cbv is None else cbv)
+    rv = torch.eye(D, device=dev, dtype=torch.float16).contiguous() if rv_t is None else _as_fp16(rv_t.reshape(D, D))
+    s4d_shapes = _get_s4d_shapes_f32_u32(dev)
+
+    qf = q_rot.float().contiguous()
+    bt = block_table.to(torch.int32).contiguous()
+    sl = seq_lens.reshape(-1).to(torch.int32).contiguous()
+    max_len = int(sl.max().item()) if sl.numel() else 0
+    n_pages = max(1, (max_len + P - 1) // P)
+    ns = 1
+    req_splits = max(1, min(16, max_len // 1024 or 1)) if num_splits is None else int(num_splits)
+    while ns < req_splits:
+        ns *= 2
+    ns = min(ns, 1 << max(0, n_pages).bit_length())
+
+    gpb = 4 if g % 4 == 0 else (2 if g % 2 == 0 else 1)
+    nq_groups = g // gpb
+    out_fp32 = 1 if out_dtype == torch.float32 else 0
+    out = torch.empty((B, Hq, D), device=dev, dtype=torch.float32 if out_fp32 else torch.bfloat16)
+    mid_o = torch.empty((B, Hq, ns, D), device=dev, dtype=torch.float32)
+    mid_lse = torch.empty((B, Hq, ns), device=dev, dtype=torch.float32)
+
+    offs = anchor_cfg.page_payload_layout()
+    sc = (1.0 / math.sqrt(D)) if scale is None else float(scale)
+    k_mode = _mode_code(_default_pack_mode(anchor_cfg.k_bits))
+    v_mode = _mode_code(_default_pack_mode(anchor_cfg.v_bits))
+
+    _mkv_v4_causal_anchor_decode_kernel[(B, Hkv * nq_groups, ns)](
+        qf, kv8, dc16, bt, sl, cbk, cbv, s4d_shapes, mid_o, mid_lse,
+        sc * LOG2E,
+        qf.stride(0), qf.stride(1),
+        kv8.stride(0), kv8.stride(1),
+        dc16.stride(0), dc16.stride(1), dc16.stride(2),
+        bt.stride(0),
+        mid_o.stride(0), mid_o.stride(1), mid_o.stride(2),
+        mid_lse.stride(0), mid_lse.stride(1),
+        K_OFF=offs["k_codes"][0],
+        V_OFF=offs["v_codes"][0],
+        KSC_OFF=offs["k_sc"][0],
+        VSC_OFF=offs["v_sc"][0],
+        PAGE_SIZE=P,
+        MACRO_PERIOD=M,
+        HEAD_DIM=D,
+        NUM_SPLITS=ns,
+        GPB=gpb,
+        G_PER_KV=g,
+        NQ_GROUPS=nq_groups,
+        K_BITS=anchor_cfg.k_bits,
+        V_BITS=anchor_cfg.v_bits,
+        K_MODE=k_mode,
+        V_MODE=v_mode,
+        K_HAS_HI=1 if _needs_hi(anchor_cfg.k_bits) and k_mode == 0 else 0,
+        V_HAS_HI=1 if _needs_hi(anchor_cfg.v_bits) and v_mode == 0 else 0,
+        ALG_2B=1 if (anchor_cfg.k_bits == 2 and anchor_cfg.v_bits == 2 and not anchor_cfg.k_use_s4d and not anchor_cfg.v_use_s4d) else 0,
+        K_IS_S4D=1 if anchor_cfg.k_use_s4d else 0,
+        V_IS_S4D=1 if anchor_cfg.v_use_s4d else 0,
+        num_warps=4,
+        num_stages=2,
+    )
+    _mkv_v2_combine_unrot_kernel[(B, Hq)](
+        mid_o, mid_lse, rv, out,
+        mid_o.stride(0), mid_o.stride(1), mid_o.stride(2),
+        mid_lse.stride(0), mid_lse.stride(1),
+        out.stride(0), out.stride(1),
+        NUM_SPLITS=ns,
+        HEAD_DIM=D,
+        OUT_FP32=out_fp32,
+        num_warps=4,
+    )
+    return out

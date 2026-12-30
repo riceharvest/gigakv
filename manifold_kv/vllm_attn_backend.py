@@ -51,31 +51,74 @@ from vllm.v1.attention.backends.turboquant_attn import (
     TurboQuantMetadataBuilder,
 )
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
+from manifold_kv.vllm_backend import ManifoldNestedDemotionController
+from manifold_kv.vllm_ops import (
+    ANCHOR_MACRO_PERIOD as _ANCHOR_MACRO_PERIOD,
+)
+from manifold_kv.vllm_ops import (
+    ANCHOR_PAGE_SIZE as _ANCHOR_PAGE_SIZE,
+)
 from manifold_kv.vllm_ops import (
     HAVE_TRITON as _HAVE_MANIFOLD_TRITON,
 )
 from manifold_kv.vllm_ops import (
+    DEFAULT_DEQUANT_SLAB_TOKENS as _DEFAULT_DEQUANT_SLAB_TOKENS,
     MANIFOLD_PRESETS,
+    MAX_DEQUANT_SLAB_TOKENS as _MAX_DEQUANT_SLAB_TOKENS,
     NUM_EXACT_SINKS,
+    TIER_K2V2,
+    TIER_K4V2,
+    TIER_K4V4,
+    TwoPageCommitTailRing,
+    _cast_r,
+    _cast_r_t,
+    _is_dual_band_active,
+    _is_graph_capturing,
+    _strip_dual_band_keys,
+    anchor_page_slot_size,
     bp_tail_read_slice,
     bp_tail_write_slice,
+    build_rht2_matrix,
     build_rht_matrix,
     compute_bp_tail_layout,
     compute_postrope_cs_precond,
+    compute_safe_l0_skip_config,
     dc_subblock_size,
+    dual_band_carrier_logit_addback_heads,
     find_contiguous_full_subblocks,
+    get_auto_demote_config,
     get_lloyd_max_codebook,
     get_manifold_preset,
+    is_absorbed_rv_enabled,
+    is_anchor_page_16_enabled,
+    is_auto_demote_enabled,
+    is_dual_band_dc_enabled,
+    is_rht2_enabled,
+    manifold_anchor_page_dequant,
+    manifold_anchor_page_dequant_slice,
+    manifold_anchor_page_store,
+    manifold_anchor_page_store_batch,
     manifold_dequant_kv,
+    manifold_dequant_kv_slice,
+    manifold_nested_decode_attention,
+    manifold_nested_encode_page,
+    manifold_nested_encode_rotated_block,
+    manifold_paged_batched_verify_attention,
+    manifold_paged_compressed_prefill_attention,
     manifold_paged_decode_attention,
     manifold_paged_verify_attention,
     manifold_store,
     manifold_tail_flush_subblock,
     manifold_tail_update_and_flush,
+    manifold_tail_write_verify,
     manifold_unpack_paged_to_bf16,
     prewarm_manifold_device_caches,
+    resolve_dequant_slab_tokens,
+    should_skip_layer0_keys,
     slot_size,
-    _is_graph_capturing,
+)
+from manifold_kv.vllm_ops import (
+    MAX_BP_SPEC_TAIL_BLOCKS as _MAX_BP_SPEC_TAIL_BLOCKS,
 )
 from manifold_kv.vllm_ops import (
     MAX_BP_TAIL_BLOCKS as _MAX_BP_TAIL_BLOCKS,
@@ -90,7 +133,13 @@ logger = init_logger(__name__)
 _MANIFOLD_DTYPES: list[CacheDType] = [
     "manifold_2b2b",
     "manifold_s4d_2b2b",
+    "manifold_3b2b",
+    "manifold_3b3b",
+    "manifold_4b2b",
+    "manifold_4b_s4d2b",
+    "manifold_4b3b",
     "manifold_4b4b",
+    "manifold_5b4b_fp16",
     "manifold_5b5b_fp16",
 ]
 _MAX_SINK_SLOTS = 256
@@ -101,25 +150,70 @@ _ACTIVE_LAYERS: weakref.WeakSet[Any] = weakref.WeakSet()
 
 @dataclass
 class ManifoldMetadata(TurboQuantMetadata):
-    """Per-step attention metadata for ManifoldKV-v2 with BlockPool or local tail blocks."""
+    """Per-step attention metadata for ManifoldKV v4 with BlockPool/local 2-page commit tail rings."""
 
     tail_slots: int = _DEFAULT_TAIL_SLOTS
     tail_blk_table: torch.Tensor | None = None
     has_spec_decode: bool = False
     use_local_tail: bool = False
     local_tail_cap: int = 0
+    tail_sub_blk: int = _TAIL_SUB_BLK
+    tail_ring_pages: int = 1
+    use_anchor_page_16: bool = False
+    uniform_query_len: int = 0
+    positions: torch.Tensor | None = None
+    pos_offset: int = 0
+    kv_usage_ratio: float | None = None
+    dequant_slab_tokens: int = _DEFAULT_DEQUANT_SLAB_TOKENS
 
 
 _SCRATCH_KV: dict[tuple[str, int, int], tuple[torch.Tensor, torch.Tensor]] = {}
 
 
+def clear_scratch_kv() -> None:
+    """Release all cached fallback dequant scratch slabs."""
+    _SCRATCH_KV.clear()
+
+
+def scratch_kv_bytes(device: torch.device | str | None = None) -> int:
+    """Total BF16 bytes currently allocated across `_SCRATCH_KV` fallback slabs."""
+    target = torch.device(device) if device is not None else None
+    total = 0
+    for (k_dev, _, _), (k_buf, v_buf) in _SCRATCH_KV.items():
+        kd = torch.device(k_dev)
+        if target is None or (
+            kd.type == target.type
+            and (target.index is None or kd.index == target.index)
+        ):
+            total += k_buf.numel() * k_buf.element_size()
+            total += v_buf.numel() * v_buf.element_size()
+    return total
+
+
 def _get_scratch_kv(
-    device: torch.device, kv_len: int, Hk: int, D: int
+    device: torch.device,
+    kv_len: int,
+    Hk: int,
+    D: int,
+    *,
+    max_slab_tokens: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return a strictly bounded BF16 `(k_slab, v_slab)` buffer for fallback unpack.
+
+    NEVER sizes to `max_model_len`: capped strictly to
+    `resolve_dequant_slab_tokens(max_slab_tokens)` (`<= 4096` tokens, e.g. `<= 8-16 MiB`).
+    Callers with `kv_len > cap` MUST chunk-and-merge over compressed history slabs.
+    """
+    cap = resolve_dequant_slab_tokens(max_slab_tokens)
+    if kv_len > cap:
+        raise ValueError(
+            f"ManifoldKV scratch slab request kv_len={kv_len} exceeds bounded slab cap={cap}; "
+            "chunk-and-merge over bounded slabs <= max_num_batched_tokens (<= 4096)."
+        )
     key = (str(device), Hk, D)
     pair = _SCRATCH_KV.get(key)
-    if pair is None or pair[0].shape[0] < kv_len:
-        alloc_len = ((max(kv_len, 8192) + 8191) // 8192) * 8192
+    if pair is None or pair[0].shape[0] < kv_len or pair[0].shape[0] > cap:
+        alloc_len = min(cap, max(kv_len, ((max(kv_len, 256) + 255) // 256) * 256))
         pair = (
             torch.empty((alloc_len, Hk, D), device=device, dtype=torch.bfloat16),
             torch.empty((alloc_len, Hk, D), device=device, dtype=torch.bfloat16),
@@ -157,8 +251,8 @@ class ManifoldAttentionBackend(TurboQuantAttentionBackend):
 
     @classmethod
     def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
-        """Compute exact per-head packed slot size (and BlockPool tail count when
-        supported by the host vLLM build)."""
+        """Compute exact per-head packed slot size (and 1-page / 2-page commit BlockPool
+        tail count, supporting both `B=64` and APC-safe `P=16` Causal Anchor-Page mode)."""
         if spec.state_content_bytes is not None:
             return spec
         if spec.dtype != torch.uint8:
@@ -169,8 +263,19 @@ class ManifoldAttentionBackend(TurboQuantAttentionBackend):
         preset_name = cls._resolve_preset_name(spec)
         if preset_name is None or preset_name not in MANIFOLD_PRESETS:
             return spec
-        eff_block_size = 64 if spec.block_size == 1 else spec.block_size
-        ss = slot_size(spec.head_size, preset_name, block_size=eff_block_size)
+
+        use_anchor16 = (spec.block_size == _ANCHOR_PAGE_SIZE) or (
+            is_anchor_page_16_enabled() and spec.block_size % _ANCHOR_PAGE_SIZE == 0
+        )
+        tail_sub_blk = _ANCHOR_PAGE_SIZE if use_anchor16 else _TAIL_SUB_BLK
+        if use_anchor16 and spec.block_size == _ANCHOR_PAGE_SIZE:
+            ss = anchor_page_slot_size(
+                spec.head_size, preset_name, page_size=_ANCHOR_PAGE_SIZE
+            )
+        else:
+            eff_block_size = 64 if spec.block_size == 1 else spec.block_size
+            ss = slot_size(spec.head_size, preset_name, block_size=eff_block_size)
+
         if hasattr(spec, "extra_blocks_per_req"):
             has_spec_decode = False
             try:
@@ -180,9 +285,18 @@ class ManifoldAttentionBackend(TurboQuantAttentionBackend):
                 has_spec_decode = getattr(cfg, "speculative_config", None) is not None
             except Exception:
                 pass
+            # v4: NEVER disable BlockPool tails under speculative decode!
+            # Use a 2-page commit tail ring so uncommitted draft tokens are never flushed.
+            ring_pages = 2 if has_spec_decode else 1
             extra_blks = (
-                compute_bp_tail_layout(spec.block_size, ss, spec.head_size)[0]
-                if (spec.block_size >= _TAIL_SUB_BLK and not has_spec_decode)
+                compute_bp_tail_layout(
+                    spec.block_size,
+                    ss,
+                    spec.head_size,
+                    tail_sub_blk=tail_sub_blk,
+                    tail_ring_pages=ring_pages,
+                )[0]
+                if spec.block_size >= tail_sub_blk
                 else 0
             )
             return replace(spec, state_content_bytes=ss, extra_blocks_per_req=extra_blks)
@@ -194,6 +308,8 @@ class ManifoldAttentionBackend(TurboQuantAttentionBackend):
 
     @classmethod
     def get_preferred_block_size(cls, default_block_size: int) -> int:
+        if is_anchor_page_16_enabled():
+            return _ANCHOR_PAGE_SIZE
         return max(64, default_block_size)
 
     @staticmethod
@@ -234,27 +350,97 @@ class ManifoldAttentionMetadataBuilder(TurboQuantMetadataBuilder):
 
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        # Defensively release any max_model_len dequant scratch buffers a parent
+        # TurboQuantMetadataBuilder may have allocated during super().__init__().
+        for _attr in ("_dequant_k", "_dequant_v", "_scratch_k", "_scratch_v", "_kv_dequant_buf"):
+            if getattr(self, _attr, None) is not None:
+                setattr(self, _attr, None)
         max_num_seqs = max(1, int(self.vllm_config.scheduler_config.max_num_seqs))
+        raw_batched = int(
+            getattr(
+                getattr(self.vllm_config, "scheduler_config", None),
+                "max_num_batched_tokens",
+                0,
+            )
+            or 0
+        )
+        self._dequant_slab_tokens = resolve_dequant_slab_tokens(
+            max_num_batched_tokens=raw_batched if raw_batched > 0 else None,
+            block_size=self.kv_cache_spec.block_size,
+        )
         self._has_spec_decode = (
             getattr(self.vllm_config, "speculative_config", None) is not None
         )
+        self._use_anchor_page_16 = (
+            self.kv_cache_spec.block_size == _ANCHOR_PAGE_SIZE
+            or (
+                is_anchor_page_16_enabled()
+                and self.kv_cache_spec.block_size % _ANCHOR_PAGE_SIZE == 0
+            )
+        )
+        self._tail_sub_blk = (
+            _ANCHOR_PAGE_SIZE if self._use_anchor_page_16 else _TAIL_SUB_BLK
+        )
+        self._tail_ring_pages = 2 if self._has_spec_decode else 1
+        self._max_tbt_cols = (
+            _MAX_BP_SPEC_TAIL_BLOCKS if self._has_spec_decode else _MAX_BP_TAIL_BLOCKS
+        )
         self._use_bp_tail = (
-            self.kv_cache_spec.block_size >= _TAIL_SUB_BLK
+            self.kv_cache_spec.block_size >= self._tail_sub_blk
             and getattr(self.kv_cache_spec, "extra_blocks_per_req", 0) > 0
         )
-        local_tail_env = os.environ.get("VLLM_MANIFOLD_LOCAL_TAIL", "1").strip().lower()
+        local_tail_env = (
+            os.environ.get("VLLM_MANIFOLD_LOCAL_TAIL", "auto").strip().lower()
+        )
+        if local_tail_env in ("0", "false", "no"):
+            want_local_tail = False
+        elif local_tail_env in ("1", "true", "yes"):
+            want_local_tail = True
+        else:
+            # Default ("auto"): enable the per-layer BF16 local tail ring only where
+            # it helps (<=2-bit K or V presets, spec-decode rollback, auto-demotion),
+            # avoiding unnecessary VRAM overhead on 3b+/4b+/5b+ presets.
+            preset_name = None
+            qmode = getattr(self.kv_cache_spec, "kv_quant_mode", None)
+            if qmode is not None and getattr(qmode, "is_manifold", False):
+                preset_name = qmode.name.lower()
+            if preset_name is None:
+                cache_dtype = getattr(
+                    getattr(self.vllm_config, "cache_config", None),
+                    "cache_dtype",
+                    None,
+                )
+                if isinstance(cache_dtype, str) and cache_dtype in MANIFOLD_PRESETS:
+                    preset_name = cache_dtype
+            if preset_name is not None and preset_name in MANIFOLD_PRESETS:
+                preset_obj = get_manifold_preset(preset_name)
+                want_local_tail = (
+                    preset_obj.k_bits <= 2
+                    or preset_obj.v_bits <= 2
+                    or self._has_spec_decode
+                    or is_auto_demote_enabled()
+                )
+            else:
+                want_local_tail = True
         self._use_local_tail = (
             (not self._use_bp_tail)
-            and self.kv_cache_spec.block_size >= _TAIL_SUB_BLK
-            and local_tail_env not in ("0", "false", "no")
-            and not self._has_spec_decode
+            and self.kv_cache_spec.block_size >= self._tail_sub_blk
+            and want_local_tail
         )
+        sched_cfg = getattr(self.vllm_config, "scheduler_config", None)
+        cache_cfg = getattr(self.vllm_config, "cache_config", None)
+        can_cont = bool(
+            getattr(sched_cfg, "enable_chunked_prefill", False)
+            or getattr(cache_cfg, "enable_prefix_caching", False)
+            or self._has_spec_decode
+        )
+        slack = min(max_num_seqs, 4) if can_cont else min(max_num_seqs, 2)
         slots_override = os.environ.get("VLLM_MANIFOLD_LOCAL_TAIL_SLOTS", "").strip()
         if slots_override.isdigit() and int(slots_override) > 0:
             self._local_tail_cap = int(slots_override)
         else:
-            self._local_tail_cap = max(16, max_num_seqs + 16)
-        self._tail_slots = max(max_num_seqs + 16, self._local_tail_cap)
+            self._local_tail_cap = max(2, max_num_seqs + slack)
+        self._tail_slots = max(max_num_seqs + slack, self._local_tail_cap)
         self._local_tail_lru: OrderedDict[int, int] = OrderedDict()
         self._local_tail_free: list[int] = list(range(self._local_tail_cap, 0, -1))
         comp_cfg = getattr(self.vllm_config, "compilation_config", None)
@@ -264,7 +450,7 @@ class ManifoldAttentionMetadataBuilder(TurboQuantMetadataBuilder):
             max_cg = max(max_cg, max(int(x) for x in cg_sizes))
         buf_cap = max(self._tail_slots + 64, max_cg, 512)
         self._bp_tail_blk_table = torch.zeros(
-            (buf_cap, _MAX_BP_TAIL_BLOCKS), device=self.device, dtype=torch.int32
+            (buf_cap, self._max_tbt_cols), device=self.device, dtype=torch.int32
         )
         pin = is_pin_memory_available()
         self._local_tail_cpu_ring = [
@@ -278,8 +464,21 @@ class ManifoldAttentionMetadataBuilder(TurboQuantMetadataBuilder):
     def get_cudagraph_support(
         cls, vllm_config: Any, kv_cache_spec: KVCacheSpec
     ) -> AttentionCGSupport:
+        # Live physical 2-plane NestedBlockEncoding auto-demotion (VLLM_MANIFOLD_AUTO_DEMOTE=1,
+        # e.g. agent-parallel-longctx) manages per-page Plane-1 tensors & mixed-tier dispatch in
+        # Python on every step: return NEVER so vLLM captures PIECEWISE CUDA graphs for the full
+        # model backbone (Frank GEMVs, RMSNorm, RoPE, LM head) while executing ManifoldAttentionImpl
+        # eagerly with full P=16 Anchor-Page + Dual-Band DC + live physical Plane-1 freeing.
+        if is_auto_demote_enabled() or os.environ.get(
+            "VLLM_MANIFOLD_CUDAGRAPH_NEVER", ""
+        ).strip().lower() in ("1", "true", "yes"):
+            return getattr(AttentionCGSupport, "NEVER", cls._cudagraph_support)
         if getattr(vllm_config, "speculative_config", None) is not None:
-            return AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
+            return getattr(
+                AttentionCGSupport,
+                "UNIFORM_BATCH",
+                AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE,
+            )
         return cls._cudagraph_support
 
     def _ensure_tail_buf(self, num_reqs: int) -> None:
@@ -292,7 +491,7 @@ class ManifoldAttentionMetadataBuilder(TurboQuantMetadataBuilder):
                 cap,
             )
             self._bp_tail_blk_table = torch.zeros(
-                (cap, _MAX_BP_TAIL_BLOCKS),
+                (cap, self._max_tbt_cols),
                 device=self.device,
                 dtype=torch.int32,
             )
@@ -338,7 +537,30 @@ class ManifoldAttentionMetadataBuilder(TurboQuantMetadataBuilder):
                 and b2s.device.type == self.device.type
                 and (self.device.index is None or b2s.device.index == self.device.index)
             ):
-                b2s.fill_(-1)
+                # If vLLM bound the real KV cache after profile_run's dummy cache,
+                # size _mkv_blk_to_sink to the exact final block count BEFORE graph capture
+                # so captured graphs hold a permanent, pointer-stable map without a
+                # 262144-entry over-allocation.
+                real_num_blocks = 0
+                kv_bound = getattr(layer, "kv_cache", None)
+                if isinstance(kv_bound, torch.Tensor) and kv_bound.ndim >= 1:
+                    if kv_bound.device == b2s.device:
+                        real_num_blocks = int(kv_bound.shape[0])
+                elif isinstance(kv_bound, (list, tuple)):
+                    for t in kv_bound:
+                        if (
+                            isinstance(t, torch.Tensor)
+                            and t.ndim >= 1
+                            and t.device == b2s.device
+                        ):
+                            real_num_blocks = max(real_num_blocks, int(t.shape[0]))
+                if real_num_blocks > b2s.shape[0]:
+                    b2s = torch.full(
+                        (real_num_blocks,), -1, device=b2s.device, dtype=torch.int32
+                    )
+                    layer._mkv_blk_to_sink = b2s
+                else:
+                    b2s.fill_(-1)
                 sink_map = getattr(layer, "_mkv_blk_to_sink_map", None)
                 if isinstance(sink_map, dict):
                     sink_map.clear()
@@ -354,6 +576,7 @@ class ManifoldAttentionMetadataBuilder(TurboQuantMetadataBuilder):
         num_decodes: int,
         num_decode_tokens: int,
         tail_blk_table: torch.Tensor | None,
+        uniform_query_len: int = 0,
     ) -> ManifoldMetadata:
         return ManifoldMetadata(
             seq_lens=cam.seq_lens,
@@ -367,12 +590,19 @@ class ManifoldAttentionMetadataBuilder(TurboQuantMetadataBuilder):
             num_decodes=num_decodes,
             num_decode_tokens=num_decode_tokens,
             query_start_loc_cpu=cam.query_start_loc_cpu,
-            seq_lens_cpu=cam.seq_lens_cpu_upper_bound,
+            # Under speculative decoding, cam.seq_lens_cpu_upper_bound is only an upper bound
+            # assuming 100% draft acceptance; leave None so exact GPU seq_lens is read once/step.
+            seq_lens_cpu=(None if self._has_spec_decode else cam.seq_lens_cpu_upper_bound),
             tail_slots=self._tail_slots,
             tail_blk_table=tail_blk_table,
             has_spec_decode=self._has_spec_decode,
             use_local_tail=self._use_local_tail,
             local_tail_cap=self._local_tail_cap,
+            tail_sub_blk=self._tail_sub_blk,
+            tail_ring_pages=self._tail_ring_pages,
+            use_anchor_page_16=self._use_anchor_page_16,
+            uniform_query_len=uniform_query_len,
+            dequant_slab_tokens=self._dequant_slab_tokens,
         )
 
     def build_for_cudagraph_capture(
@@ -389,13 +619,20 @@ class ManifoldAttentionMetadataBuilder(TurboQuantMetadataBuilder):
         num_reqs = int(cam.seq_lens.shape[0])
         self._ensure_tail_buf(num_reqs)
         self._bp_tail_blk_table[:num_reqs].zero_()
-        cam.seq_lens.fill_(1)
+        u_qlen = 0
+        if num_reqs > 0 and cam.max_query_len > 1 and cam.num_actual_tokens == num_reqs * cam.max_query_len:
+            u_qlen = int(cam.max_query_len)
+            cam.seq_lens.fill_(u_qlen)
+        else:
+            cam.seq_lens.fill_(1)
         bp_view = (
             self._bp_tail_blk_table[:num_reqs]
             if (self._use_bp_tail or self._use_local_tail)
             else None
         )
-        return self._make_metadata(cam, num_decodes, num_decode_tokens, bp_view)
+        return self._make_metadata(
+            cam, num_decodes, num_decode_tokens, bp_view, uniform_query_len=u_qlen
+        )
 
     def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
         self._in_cg_capture = False
@@ -407,13 +644,26 @@ class ManifoldAttentionMetadataBuilder(TurboQuantMetadataBuilder):
         num_reqs = int(cam.seq_lens.shape[0])
         bp_view: torch.Tensor | None = None
         src = getattr(cam, "tail_block_table", None)
+        tail_mask = self._tail_sub_blk - 1
+        u_qlen = 0
+        if (
+            num_reqs > 0
+            and 2 <= cam.max_query_len <= 16
+            and cam.query_start_loc_cpu is not None
+        ):
+            q_lens_chk = (
+                cam.query_start_loc_cpu[1 : num_reqs + 1]
+                - cam.query_start_loc_cpu[:num_reqs]
+            )
+            if bool((q_lens_chk == cam.max_query_len).all()):
+                u_qlen = int(cam.max_query_len)
         if self._use_bp_tail:
             self._ensure_tail_buf(num_reqs)
             bp_view = self._bp_tail_blk_table[:num_reqs]
             bp_view.zero_()
             if src is not None and num_reqs > 0:
                 r_n = min(num_reqs, src.shape[0])
-                c_n = min(_MAX_BP_TAIL_BLOCKS, src.shape[1])
+                c_n = min(self._max_tbt_cols, src.shape[1])
                 bp_view[:r_n, :c_n].copy_(src[:r_n, :c_n], non_blocking=True)
         elif self._use_local_tail:
             self._ensure_tail_buf(num_reqs)
@@ -437,7 +687,7 @@ class ManifoldAttentionMetadataBuilder(TurboQuantMetadataBuilder):
                         sl_list = sl_c[:r_n].tolist()
                         req_need_prev = [
                             (sl_list[r] - q_lens[r]) > 0
-                            and ((sl_list[r] - q_lens[r]) & 63) != 0
+                            and ((sl_list[r] - q_lens[r]) & tail_mask) != 0
                             for r in range(r_n)
                         ]
                         if any(req_need_prev):
@@ -508,29 +758,48 @@ class ManifoldAttentionMetadataBuilder(TurboQuantMetadataBuilder):
                 bp_view[:, :2].copy_(cpu_view, non_blocking=cpu_buf.is_pinned())
             else:
                 bp_view.zero_()
-        return self._make_metadata(cam, num_decodes, num_decode_tokens, bp_view)
+        return self._make_metadata(
+            cam, num_decodes, num_decode_tokens, bp_view, uniform_query_len=u_qlen
+        )
 
     def _reserve_workspace(self) -> None:
-        sched_cfg = self.vllm_config.scheduler_config
-        cache_cfg = self.vllm_config.cache_config
-        model_cfg = self.vllm_config.model_config
-        can_continuation = (
-            sched_cfg.enable_chunked_prefill
-            or cache_cfg.enable_prefix_caching
+        # v4 uses direct compressed-history prefill (`manifold_paged_compressed_prefill_attention`),
+        # which allocates 0 B of BF16 history scratch (even during profile_run() at 1M context!).
+        # Even if legacy scratch mode is explicitly requested, cap the slab strictly to
+        # `min(max_num_batched_tokens, 4096)` — NEVER `max_model_len` (which would allocate 2+ GiB)!
+        if os.environ.get("VLLM_MANIFOLD_USE_SCRATCH_PREFILL", "").strip().lower() not in (
+            "1",
+            "true",
+            "yes",
+        ):
+            return
+        sched_cfg = getattr(self.vllm_config, "scheduler_config", None)
+        cache_cfg = getattr(self.vllm_config, "cache_config", None)
+        model_cfg = getattr(self.vllm_config, "model_config", None)
+        can_continuation = bool(
+            getattr(sched_cfg, "enable_chunked_prefill", False)
+            or getattr(cache_cfg, "enable_prefix_caching", False)
             or getattr(self.vllm_config, "speculative_config", None) is not None
         )
+        max_model_len = int(getattr(model_cfg, "max_model_len", 0) or 0)
         if (
             can_continuation
             and is_flash_attn_varlen_func_available()
-            and model_cfg.max_model_len > 0
+            and max_model_len > 0
         ):
             bs = self.kv_cache_spec.block_size
-            alloc_len = ((model_cfg.max_model_len + bs - 1) // bs) * bs
+            raw_batched = int(getattr(sched_cfg, "max_num_batched_tokens", 0) or 0)
+            slab_cap = resolve_dequant_slab_tokens(
+                max_num_batched_tokens=raw_batched if raw_batched > 0 else None,
+                block_size=bs,
+            )
+            alloc_len = min(((max_model_len + bs - 1) // bs) * bs, slab_cap)
             _get_scratch_kv(
                 self.device,
                 alloc_len,
                 self.kv_cache_spec.num_kv_heads,
                 self.kv_cache_spec.head_size,
+                max_slab_tokens=slab_cap,
             )
 
 
@@ -584,47 +853,84 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
         num_blocks: int = 0,
         use_local_tail: bool = False,
         local_tail_cap: int = 0,
+        tail_sub_blk: int = _TAIL_SUB_BLK,
+        tail_ring_pages: int = 1,
+        use_anchor_page_16: bool = False,
+        active_dtype: torch.dtype | None = None,
     ) -> None:
         dev = torch.device(device)
         with contextlib.suppress(TypeError):
             _ACTIVE_LAYERS.add(layer)
-        eff_tail_slots = int(tail_slots)
-        if eff_tail_slots <= _DEFAULT_TAIL_SLOTS:
-            try:
-                from vllm.config import get_current_vllm_config
+        cfg = None
+        try:
+            from vllm.config import get_current_vllm_config
 
-                cfg = get_current_vllm_config()
-                cfg_seqs = int(getattr(getattr(cfg, "scheduler_config", None), "max_num_seqs", 0) or 0)
-                if cfg_seqs > 0:
-                    eff_tail_slots = max(eff_tail_slots, cfg_seqs + 16)
-            except Exception:
-                pass
-        n_loc_req = max(
-            16, int(local_tail_cap) if local_tail_cap > 0 else eff_tail_slots
+            cfg = get_current_vllm_config()
+        except Exception:
+            cfg = None
+        eff_tail_slots = int(tail_slots)
+        if eff_tail_slots <= 0:
+            eff_tail_slots = _DEFAULT_TAIL_SLOTS
+            cfg_seqs = int(
+                getattr(getattr(cfg, "scheduler_config", None), "max_num_seqs", 0) or 0
+            )
+            if cfg_seqs > 0:
+                eff_tail_slots = max(2, cfg_seqs + min(cfg_seqs, 4))
+        n_loc_req = (
+            max(1, int(local_tail_cap))
+            if local_tail_cap > 0
+            else max(2, eff_tail_slots)
         )
+        tail_tok_cap = int(tail_sub_blk) * max(1, int(tail_ring_pages))
         if hasattr(layer, "_tq_cached"):
             if num_blocks > 0 and self.sinks is None:
                 self._ensure_sink_map(layer, num_blocks, dev)
+            if use_anchor_page_16 and num_blocks > 0:
+                cur_adc = getattr(layer, "_mkv_anchor_dc_slab", None)
+                if cur_adc is None or (
+                    cur_adc.shape[0] < num_blocks and not _is_graph_capturing(dev)
+                ):
+                    layer._mkv_anchor_dc_slab = torch.zeros(
+                        (num_blocks, self.num_kv_heads, 2, self.head_size),
+                        device=dev,
+                        dtype=torch.float16,
+                    )
             if use_local_tail:
                 cur_loc = getattr(layer, "_mkv_local_tail_kv", None)
+                need_cols = tail_tok_cap * 2 * self.num_kv_heads * self.head_size
                 if cur_loc is None or (
-                    cur_loc.shape[0] < n_loc_req + 1 and not _is_graph_capturing(dev)
+                    (cur_loc.shape[0] < n_loc_req + 1 or cur_loc.shape[1] < need_cols)
+                    and not _is_graph_capturing(dev)
                 ):
                     layer._mkv_local_tail_kv = torch.zeros(
-                        (
-                            n_loc_req + 1,
-                            _TAIL_SUB_BLK * 2 * self.num_kv_heads * self.head_size,
-                        ),
+                        (n_loc_req + 1, need_cols),
                         device=dev,
                         dtype=torch.bfloat16,
                     )
+            if num_blocks > 0 and not _is_graph_capturing(dev):
+                ctrl = getattr(layer, "_mkv_nested_controller", None)
+                if ctrl is None and is_auto_demote_enabled():
+                    cfg_d = get_auto_demote_config()
+                    layer._mkv_nested_controller = ManifoldNestedDemotionController(
+                        max_pages=max(num_blocks, 64),
+                        device=dev,
+                        high_water_mark=float(cfg_d["high_water_mark"]),
+                        critical_water_mark=float(cfg_d["critical_water_mark"]),
+                        protected_recent_turns=int(cfg_d["protected_recent_turns"]),
+                        protected_recent_pages=int(cfg_d["protected_recent_pages"]),
+                        max_demote_tier=int(cfg_d["max_demote_tier"]),
+                    )
+                elif ctrl is not None:
+                    ctrl.ensure_capacity(num_blocks)
+            if not hasattr(layer, "_mkv_nested_staging"):
+                layer._mkv_nested_staging = {}
             return
         self.preset = get_manifold_preset(
             self.kv_cache_dtype,
             is_hybrid=bool(getattr(layer, "_mkv_is_hybrid", False)),
         )
         D = self.head_size
-        R = build_rht_matrix(D, dev)
+        R = build_rht2_matrix(D, dev) if is_rht2_enabled() else build_rht_matrix(D, dev)
         layer._tq_PiT = R
         layer._tq_Pi = R
         layer._tq_centroids = get_lloyd_max_codebook(self.preset.k_bits, dev)[0]
@@ -644,19 +950,65 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
         else:
             layer._mkv_R_k = R
             layer._mkv_R_q = R
-        layer._mkv_R_k_bf16 = layer._mkv_R_k.to(torch.bfloat16).contiguous()
-        layer._mkv_R_q_bf16 = layer._mkv_R_q.to(torch.bfloat16).contiguous()
-        layer._mkv_R_v_bf16 = R.to(torch.bfloat16).contiguous()
-        layer._mkv_R_vT_bf16 = R.T.to(torch.bfloat16).contiguous()
+        eff_dtype = active_dtype
+        if eff_dtype not in (torch.bfloat16, torch.float16):
+            cfg_dt = getattr(getattr(cfg, "model_config", None), "dtype", None)
+            if cfg_dt in (torch.bfloat16, torch.float16):
+                eff_dtype = cfg_dt
+            else:
+                eff_dtype = torch.bfloat16
         prewarm_manifold_device_caches(
-            dev, self.preset, R, layer._mkv_R_k, layer._mkv_R_q
+            dev,
+            self.preset,
+            R,
+            layer._mkv_R_k,
+            layer._mkv_R_q,
+            active_dtype=eff_dtype,
         )
+        if eff_dtype == torch.bfloat16:
+            # Reuse the prewarmed _R_CAST_CACHE / _R_T_CAST_CACHE tensors (zero duplication).
+            layer._mkv_R_k_bf16 = _cast_r(layer._mkv_R_k, dev, torch.bfloat16)
+            layer._mkv_R_q_bf16 = _cast_r(layer._mkv_R_q, dev, torch.bfloat16)
+            layer._mkv_R_v_bf16 = _cast_r(R, dev, torch.bfloat16)
+            layer._mkv_R_vT_bf16 = _cast_r_t(R, dev, torch.bfloat16)
+        else:
+            layer._mkv_R_k_bf16 = None
+            layer._mkv_R_q_bf16 = None
+            layer._mkv_R_v_bf16 = None
+            layer._mkv_R_vT_bf16 = None
         layer._mkv_prefill_rot = None
         layer._mkv_blk_to_sink_map = {}
+        if getattr(layer, "_mkv_nested_controller", None) is None and is_auto_demote_enabled():
+            cfg_d = get_auto_demote_config()
+            layer._mkv_nested_controller = ManifoldNestedDemotionController(
+                max_pages=max(num_blocks, 64),
+                device=dev,
+                high_water_mark=float(cfg_d["high_water_mark"]),
+                critical_water_mark=float(cfg_d["critical_water_mark"]),
+                protected_recent_turns=int(cfg_d["protected_recent_turns"]),
+                protected_recent_pages=int(cfg_d["protected_recent_pages"]),
+                max_demote_tier=int(cfg_d["max_demote_tier"]),
+            )
+        else:
+            layer._mkv_nested_controller = getattr(layer, "_mkv_nested_controller", None)
+        if not hasattr(layer, "_mkv_nested_staging"):
+            layer._mkv_nested_staging = {}
+        if not hasattr(layer, "_mkv_dual_band_carrier"):
+            layer._mkv_dual_band_carrier = None
+        if not hasattr(layer, "_mkv_rope_params"):
+            layer._mkv_rope_params = (D, 10000.0, True)
+        if use_anchor_page_16 and num_blocks > 0:
+            layer._mkv_anchor_dc_slab = torch.zeros(
+                (num_blocks, self.num_kv_heads, 2, D),
+                device=dev,
+                dtype=torch.float16,
+            )
+        else:
+            layer._mkv_anchor_dc_slab = None
 
         if use_local_tail:
             layer._mkv_local_tail_kv = torch.zeros(
-                (n_loc_req + 1, _TAIL_SUB_BLK * 2 * self.num_kv_heads * D),
+                (n_loc_req + 1, tail_tok_cap * 2 * self.num_kv_heads * D),
                 device=dev,
                 dtype=torch.bfloat16,
             )
@@ -664,7 +1016,19 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             layer._mkv_local_tail_kv = None
 
         if self.sinks is None:
-            n_sink_slots = max(256, min(2048, eff_tail_slots))
+            sink_override = os.environ.get("VLLM_MANIFOLD_SINK_SLOTS", "").strip()
+            if sink_override.isdigit() and int(sink_override) > 0:
+                n_sink_slots = int(sink_override)
+            else:
+                prefix_cache_on = bool(
+                    getattr(
+                        getattr(cfg, "cache_config", None),
+                        "enable_prefix_caching",
+                        False,
+                    )
+                )
+                sink_mult = 2 if prefix_cache_on else 1
+                n_sink_slots = max(8, min(2048, eff_tail_slots * sink_mult))
             layer._mkv_sink_slots = n_sink_slots
             layer._mkv_sink_k = torch.zeros(
                 (n_sink_slots, NUM_EXACT_SINKS, self.num_kv_heads, D),
@@ -688,6 +1052,708 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             layer._mkv_blk_to_sink = None
         layer._tq_cached = True
 
+    def attach_nested_demotion_controller(self, layer: Any, controller: Any) -> None:
+        """Attach a `ManifoldNestedDemotionController` to `layer` for O(1) K4V4->K4V2->K2V2 demotion."""
+        layer._mkv_nested_controller = controller
+
+    def attach_dual_band_carrier(self, layer: Any, carrier: Any) -> None:
+        """Attach a precomputed `DualBandCarrier` (`c_fast`) to `layer`."""
+        layer._mkv_dual_band_carrier = carrier
+
+    def attach_nope_high_gain_policy(
+        self,
+        layer: Any,
+        *,
+        rope_theta: float | None = None,
+        qk_scale_factor: float = 1.0,
+        gqa_ratio: float | None = None,
+    ) -> Any:
+        """Attach a ManifoldKV v5 NoPE / High-Gain Erasure-Zeroing policy to `layer`."""
+        from manifold_kv.layout import detect_nope_high_gain_sensitivity
+
+        gqa = float(self.num_kv_groups) if gqa_ratio is None else float(gqa_ratio)
+        policy = detect_nope_high_gain_sensitivity(
+            rope_theta=rope_theta,
+            qk_scale_factor=qk_scale_factor,
+            gqa_ratio=gqa,
+            head_dim=self.head_size,
+        )
+        layer._mkv_nope_high_gain_policy = policy
+        ctrl = getattr(layer, "_mkv_nested_controller", None)
+        if ctrl is not None and policy.max_demote_tier < ctrl.max_demote_tier:
+            ctrl.max_demote_tier = policy.max_demote_tier
+        return policy
+
+    def _dual_band_explicitly_disabled(self) -> bool:
+        raw = os.environ.get("VLLM_MANIFOLD_DUAL_BAND_DC", "").strip().lower()
+        return raw in ("0", "false", "no")
+
+    def _resolve_dual_band_carrier(
+        self,
+        layer: Any,
+        *,
+        key: torch.Tensor | None = None,
+        positions: torch.Tensor | None = None,
+        sub_blk: int = 64,
+    ) -> Any:
+        """Return active `DualBandCarrier` for `layer`, lazily extracting Case-A (from
+        `k_proj.bias`) or Case-B (from Block 0) when `VLLM_MANIFOLD_DUAL_BAND_DC=1`.
+        Skips fast-band RoPE phase ALU on NoPE layers (`rope_theta == 0`)."""
+        if layer is None or self._dual_band_explicitly_disabled():
+            return None
+        nope_pol = getattr(layer, "_mkv_nope_high_gain_policy", None)
+        if nope_pol is not None and getattr(nope_pol, "skip_fast_band_phase_alu", False):
+            return None
+        rot_params = getattr(layer, "_mkv_rope_params", None)
+        if rot_params is not None and len(rot_params) >= 2 and float(rot_params[1]) == 0.0:
+            return None
+        carrier = getattr(layer, "_mkv_dual_band_carrier", None)
+        if carrier is None and is_dual_band_dc_enabled():
+            rot_dim, rope_base, is_neox = getattr(
+                layer, "_mkv_rope_params", (self.head_size, 10000.0, True)
+            )
+            # Case A: extract from k_proj.bias if attached to layer
+            k_bias = getattr(layer, "_mkv_k_proj_bias", None)
+            if k_bias is None:
+                kp = getattr(layer, "k_proj", None)
+                if kp is not None:
+                    k_bias = getattr(kp, "bias", None)
+            if k_bias is not None and k_bias.numel() % self.head_size == 0:
+                from manifold_kv.codec import estimate_fast_carrier_from_bias
+
+                carrier = estimate_fast_carrier_from_bias(
+                    k_bias.detach().reshape(k_bias.numel() // self.head_size, self.head_size),
+                    rotary_dim=rot_dim,
+                    block_size=sub_blk,
+                    base=rope_base,
+                    is_neox_style=is_neox,
+                )
+                layer._mkv_dual_band_carrier = carrier
+                layer._mkv_dual_band_source = "bias"
+            elif (
+                key is not None
+                and positions is not None
+                and key.shape[0] >= max(NUM_EXACT_SINKS + 4, 16)
+                and not _is_graph_capturing(key.device)
+            ):
+                # Case B: lazy extraction strictly from Block 0 (APC-invariant root block)
+                p0_min = int(positions.min().item())
+                blk0_mask = (positions >= p0_min) & (positions < p0_min + max(sub_blk, 16))
+                n_blk0 = int(blk0_mask.sum().item())
+                if n_blk0 >= max(NUM_EXACT_SINKS + 4, 16):
+                    from manifold_kv.codec import estimate_fast_carrier_from_block0
+
+                    k_b0 = key[blk0_mask][: max(sub_blk, 16)]
+                    p_b0 = positions[blk0_mask][: max(sub_blk, 16)]
+                    carrier = estimate_fast_carrier_from_block0(
+                        k_b0,
+                        positions0=p_b0,
+                        rotary_dim=rot_dim,
+                        block_size=sub_blk,
+                        base=rope_base,
+                        is_neox_style=is_neox,
+                    )
+                    layer._mkv_dual_band_carrier = carrier
+                    layer._mkv_dual_band_source = "block0"
+        if carrier is not None and _is_dual_band_active(carrier):
+            return carrier
+        return None
+
+    @staticmethod
+    def _exact_seq_lens_list(meta: ManifoldMetadata) -> list[int]:
+        """Exact per-request seq_lens cached once per step on `meta` (avoids stale
+        `seq_lens_cpu_upper_bound` under speculative decoding AND avoids 28x GPU syncs)."""
+        cached = getattr(meta, "_mkv_exact_sl_list", None)
+        if cached is not None:
+            return cached
+        if not getattr(meta, "has_spec_decode", False) and meta.seq_lens_cpu is not None:
+            sl_l = meta.seq_lens_cpu.tolist()
+        else:
+            sl_l = meta.seq_lens.tolist()
+        with contextlib.suppress(Exception):
+            meta._mkv_exact_sl_list = sl_l  # type: ignore[attr-defined]
+        return sl_l
+
+    def _derive_batch_positions(
+        self,
+        meta: ManifoldMetadata | None,
+        n_total: int,
+        start_tok: int,
+        device: torch.device,
+    ) -> torch.Tensor | None:
+        if meta is None or n_total <= start_tok:
+            return None
+        need_len = n_total - start_tok
+        pos_off = int(getattr(meta, "pos_offset", 0))
+        if getattr(meta, "positions", None) is not None and meta.positions is not None:
+            p = meta.positions[start_tok:n_total].to(device=device, dtype=torch.int64) + pos_off
+            if p.shape[0] < need_len:
+                pad = torch.full((need_len - p.shape[0],), pos_off, device=device, dtype=torch.int64)
+                p = torch.cat([p, pad], dim=0)
+            return p
+        if not meta.is_prefill:
+            p = (meta.seq_lens[:need_len].to(device=device, dtype=torch.int64) - 1 + pos_off).clamp_min(0)
+            if p.shape[0] < need_len:
+                pad = torch.full((need_len - p.shape[0],), pos_off, device=device, dtype=torch.int64)
+                p = torch.cat([p, pad], dim=0)
+            return p
+        qsl = (
+            meta.query_start_loc_cpu.tolist()
+            if meta.query_start_loc_cpu is not None
+            else meta.query_start_loc.tolist()
+        )
+        sl = self._exact_seq_lens_list(meta)
+        num_reqs = min(len(qsl) - 1, len(sl))
+        pos_parts: list[torch.Tensor] = []
+        for r in range(num_reqs):
+            s, e = int(qsl[r]), int(qsl[r + 1])
+            q_len = e - s
+            if q_len <= 0:
+                continue
+            cached = max(0, int(sl[r]) - q_len)
+            pos_parts.append(
+                torch.arange(
+                    cached + pos_off, cached + q_len + pos_off, device=device, dtype=torch.int64
+                )
+            )
+        if not pos_parts:
+            return None
+        all_pos = torch.cat(pos_parts, dim=0)
+        if all_pos.shape[0] >= n_total:
+            return all_pos[start_tok:n_total]
+        p = all_pos[start_tok:]
+        if p.shape[0] < need_len:
+            pad = torch.full((need_len - p.shape[0],), pos_off, device=device, dtype=torch.int64)
+            p = torch.cat([p, pad], dim=0)
+        return p
+
+    def store_nested_pages(
+        self,
+        layer: Any,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        block_table_row: torch.Tensor,
+        start_pos: int,
+        page_size: int,
+        *,
+        pos_offset: int = 0,
+        num_blocks: int = 0,
+    ) -> list[int]:
+        """Encode full pages into 2-plane `Manifold-Nested` storage managed by the layer's
+        `ManifoldNestedDemotionController`, enabling live mixed-tier `K4V4->K4V2->K2V2` decode."""
+        self._ensure_on_device(layer, key.device, num_blocks=max(num_blocks, int(block_table_row.max().item()) + 1))
+        ctrl = getattr(layer, "_mkv_nested_controller", None)
+        if ctrl is None:
+            cfg_d = get_auto_demote_config()
+            ctrl = ManifoldNestedDemotionController(
+                max_pages=max(num_blocks, int(block_table_row.max().item()) + 1, 64),
+                device=key.device,
+                high_water_mark=float(cfg_d["high_water_mark"]),
+                critical_water_mark=float(cfg_d["critical_water_mark"]),
+                protected_recent_turns=int(cfg_d["protected_recent_turns"]),
+                protected_recent_pages=int(cfg_d["protected_recent_pages"]),
+                max_demote_tier=int(cfg_d["max_demote_tier"]),
+            )
+            layer._mkv_nested_controller = ctrl
+        carrier = self._resolve_dual_band_carrier(
+            layer,
+            key=key,
+            positions=torch.arange(
+                start_pos + pos_offset,
+                start_pos + pos_offset + key.shape[0],
+                device=key.device,
+                dtype=torch.int64,
+            ),
+            sub_blk=page_size,
+        )
+        absorbed_rv = is_absorbed_rv_enabled(layer)
+        R = layer._tq_PiT
+        R_k = getattr(layer, "_mkv_R_k", R)
+        stored_pids: list[int] = []
+        N = key.shape[0]
+        base_blk_id = max(num_blocks, ctrl.max_pages)
+        staging = getattr(layer, "_mkv_nested_staging", None)
+        cur = 0
+        while cur < N:
+            take = min(page_size, N - cur)
+            logical_p = (start_pos + cur) // page_size
+            pid = int(block_table_row[logical_p].item())
+            ctrl.ensure_capacity(pid + 1)
+            sink_mask = (
+                (torch.arange(take, device=key.device) < NUM_EXACT_SINKS)
+                if (start_pos + cur == 0)
+                else None
+            )
+            enc = manifold_nested_encode_page(
+                key[cur : cur + take],
+                value[cur : cur + take],
+                R,
+                R_k_mat=R_k,
+                sink_mask=sink_mask,
+                dual_band_carrier=carrier,
+                start_pos=start_pos + cur + pos_offset,
+                absorbed_rv=absorbed_rv,
+                as_block=True,
+            )
+            ctrl.register_page(
+                pid,
+                enc,
+                k1_blk_id=base_blk_id + pid,
+                v1_blk_id=2 * base_blk_id + pid,
+                tier=TIER_K4V4,
+            )
+            if isinstance(staging, dict):
+                staging.pop(pid, None)
+            stored_pids.append(pid)
+            cur += take
+        return stored_pids
+
+    def _register_nested_page_from_kv(
+        self,
+        layer: Any,
+        ctrl: ManifoldNestedDemotionController,
+        pid: int,
+        k_blk: torch.Tensor,
+        v_blk: torch.Tensor,
+        *,
+        num_blocks: int,
+        already_rotated: bool = False,
+        carrier: Any = None,
+        start_pos: int = 0,
+        positions: torch.Tensor | None = None,
+        absorbed_rv: bool = False,
+        sink_mask: torch.Tensor | None = None,
+    ) -> None:
+        """Encode one sealed physical block into a 2-plane `NestedBlockEncoding` in `ctrl._pages`."""
+        ctrl.ensure_capacity(pid + 1)
+        if already_rotated:
+            enc = manifold_nested_encode_rotated_block(
+                k_blk, v_blk, sink_mask=sink_mask
+            )
+        else:
+            R = layer._tq_PiT
+            R_k = getattr(layer, "_mkv_R_k", R)
+            enc = manifold_nested_encode_page(
+                k_blk,
+                v_blk,
+                R,
+                R_k_mat=R_k,
+                sink_mask=sink_mask,
+                dual_band_carrier=carrier,
+                start_pos=start_pos,
+                positions=positions,
+                absorbed_rv=absorbed_rv,
+                as_block=True,
+            )
+        base_blk_id = max(num_blocks, ctrl.max_pages)
+        ctrl.register_page(
+            pid,
+            enc,
+            k1_blk_id=base_blk_id + pid,
+            v1_blk_id=2 * base_blk_id + pid,
+            tier=TIER_K4V4,
+        )
+        staging = getattr(layer, "_mkv_nested_staging", None)
+        if isinstance(staging, dict):
+            staging.pop(pid, None)
+
+    def _stage_nested_rotated_tokens(
+        self,
+        layer: Any,
+        ctrl: ManifoldNestedDemotionController,
+        pid: int,
+        offs: torch.Tensor,
+        k_rot: torch.Tensor,
+        v_rot: torch.Tensor,
+        *,
+        block_size: int,
+        num_blocks: int,
+        sink_flags: torch.Tensor | None = None,
+        off_list: list[int] | None = None,
+    ) -> bool:
+        """Stage partial rotated tokens for unsealed block `pid`; seals into `ctrl._pages`
+        and releases the staging buffer as soon as all `block_size` slots are populated.
+        Uses a pure-Python `filled_mask` bitmask so normal decode steps have ZERO GPU syncs."""
+        staging: dict[int, dict[str, Any]] = getattr(layer, "_mkv_nested_staging", None)
+        if staging is None:
+            staging = {}
+            layer._mkv_nested_staging = staging
+        ol = off_list if off_list is not None else offs.tolist()
+        has_zero = 0 in ol
+        st = staging.get(pid)
+        if st is None and not has_zero and pid in ctrl._pages:
+            # Partial speculative-verify overwrite of an already-sealed page (e.g. rejected draft at
+            # offset 15 re-verified on the next step): patch rotated tokens and re-seal cleanly!
+            from manifold_kv.vllm_ops import manifold_nested_dequant_page
+
+            old_pg = ctrl.get_page(pid)
+            k_old, v_old = manifold_nested_dequant_page(
+                old_pg,
+                ctrl.get_tier(pid),
+                layer._tq_PiT,
+                rotated_space=True,
+                out_dtype=torch.float32,
+            )
+            if k_old.shape[0] == block_size:
+                k_old = k_old.clone()
+                v_old = v_old.clone()
+                if offs is None and len(ol) == 1:
+                    k_old[int(ol[0])] = k_rot[0].to(torch.float32)
+                    v_old[int(ol[0])] = v_rot[0].to(torch.float32)
+                else:
+                    k_old[offs] = k_rot.to(torch.float32)
+                    v_old[offs] = v_rot.to(torch.float32)
+                self._register_nested_page_from_kv(
+                    layer,
+                    ctrl,
+                    pid,
+                    k_old,
+                    v_old,
+                    num_blocks=num_blocks,
+                    already_rotated=True,
+                    sink_mask=None,
+                )
+                return True
+        if (
+            st is None
+            or st["block_size"] != block_size
+            or (has_zero and (st["filled_mask"] & 1) == 0 and pid in ctrl._pages)
+            or (has_zero and (st["filled_mask"] & 1) != 0)
+        ):
+            if has_zero and pid in ctrl._pages:
+                ctrl.evict_page(pid)
+            st = {
+                "block_size": block_size,
+                "k_rot": torch.zeros(
+                    (block_size, self.num_kv_heads, self.head_size),
+                    device=k_rot.device,
+                    dtype=torch.bfloat16,
+                ),
+                "v_rot": torch.zeros(
+                    (block_size, self.num_kv_heads, self.head_size),
+                    device=v_rot.device,
+                    dtype=torch.bfloat16,
+                ),
+                "filled_mask": 0,
+                "has_sink": False,
+                "sink_mask": torch.zeros((block_size,), device=k_rot.device, dtype=torch.bool),
+            }
+            staging[pid] = st
+        if len(ol) == 1 and offs is None:
+            o0 = int(ol[0])
+            st["k_rot"][o0] = k_rot[0].to(torch.bfloat16)
+            st["v_rot"][o0] = v_rot[0].to(torch.bfloat16)
+            if sink_flags is not None:
+                st["sink_mask"][o0] = bool(sink_flags)
+                st["has_sink"] = True
+        else:
+            st["k_rot"][offs] = k_rot.to(torch.bfloat16)
+            st["v_rot"][offs] = v_rot.to(torch.bfloat16)
+            if sink_flags is not None:
+                st["sink_mask"][offs] = sink_flags.to(device=k_rot.device, dtype=torch.bool)
+                st["has_sink"] = True
+        fm = st["filled_mask"]
+        for o_i in ol:
+            if 0 <= o_i < block_size:
+                fm |= 1 << o_i
+        st["filled_mask"] = fm
+        full_mask = (1 << block_size) - 1
+        if fm == full_mask:
+            st_done = staging.pop(pid)
+            sm_done = st_done["sink_mask"] if st_done["has_sink"] else None
+            self._register_nested_page_from_kv(
+                layer,
+                ctrl,
+                pid,
+                st_done["k_rot"],
+                st_done["v_rot"],
+                num_blocks=num_blocks,
+                already_rotated=True,
+                sink_mask=sm_done,
+            )
+            return True
+        return False
+
+    def _update_nested_pages_from_slots(
+        self,
+        layer: Any,
+        ctrl: ManifoldNestedDemotionController,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        sm_slice: torch.Tensor,
+        *,
+        block_size: int,
+        num_blocks: int,
+        subblock_plan: tuple[
+            torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, bool
+        ]
+        | None = None,
+        positions: torch.Tensor | None = None,
+        pos_offset: int = 0,
+        carrier: Any = None,
+        absorbed_rv: bool = False,
+        rot_pair: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> None:
+        """Physically encode and register 2-plane `NestedBlockEncoding` pages into `ctrl._pages`
+        whenever full `block_size` blocks seal inside `do_kv_cache_update()`."""
+        if k.shape[0] == 0 or block_size <= 0:
+            return
+        dev = k.device
+        have_rot = (
+            rot_pair is not None
+            and rot_pair[0] is not None
+            and rot_pair[1] is not None
+            and rot_pair[0].shape[0] == k.shape[0]
+        )
+        if (
+            subblock_plan is not None
+            and dc_subblock_size(block_size) == block_size
+            and subblock_plan[0] is not None
+        ):
+            tok_starts, blk_ids, rem_idx, _ = subblock_plan
+        elif (
+            block_size >= 2
+            and (block_size & (block_size - 1)) == 0
+            and k.shape[0] >= block_size
+        ):
+            tok_starts, blk_ids, rem_idx, _ = find_contiguous_full_subblocks(
+                sm_slice, block_size
+            )
+        else:
+            tok_starts, blk_ids, rem_idx = None, None, None
+
+        if tok_starts is not None and blk_ids is not None:
+            for ts, pid in zip(tok_starts.tolist(), blk_ids.tolist()):
+                if pid < 0:
+                    continue
+                pos_blk = (
+                    positions[ts : ts + block_size]
+                    if (positions is not None and ts + block_size <= positions.shape[0])
+                    else None
+                )
+                sink_mask = None
+                start_pos_abs = pos_offset
+                if pos_blk is not None:
+                    start_pos_abs = int(pos_blk[0].item())
+                    rel_pos = pos_blk - pos_offset
+                    if bool(((rel_pos >= 0) & (rel_pos < NUM_EXACT_SINKS)).any().item()):
+                        sink_mask = (rel_pos >= 0) & (rel_pos < NUM_EXACT_SINKS)
+                if have_rot:
+                    assert rot_pair is not None
+                    self._register_nested_page_from_kv(
+                        layer,
+                        ctrl,
+                        int(pid),
+                        rot_pair[0][ts : ts + block_size],
+                        rot_pair[1][ts : ts + block_size],
+                        num_blocks=num_blocks,
+                        already_rotated=True,
+                        sink_mask=sink_mask,
+                    )
+                else:
+                    self._register_nested_page_from_kv(
+                        layer,
+                        ctrl,
+                        int(pid),
+                        k[ts : ts + block_size],
+                        v[ts : ts + block_size],
+                        num_blocks=num_blocks,
+                        already_rotated=False,
+                        carrier=carrier,
+                        start_pos=start_pos_abs,
+                        positions=pos_blk,
+                        absorbed_rv=absorbed_rv,
+                        sink_mask=sink_mask,
+                    )
+        else:
+            rem_idx = (sm_slice >= 0).nonzero(as_tuple=False).squeeze(-1)
+
+        if rem_idx is not None and rem_idx.numel() > 0:
+            sm_rem = sm_slice[rem_idx].to(torch.int64)
+            pos_rem = (
+                positions[rem_idx]
+                if (positions is not None and int(rem_idx.max().item()) < positions.shape[0])
+                else None
+            )
+            if have_rot:
+                assert rot_pair is not None
+                k_rem_rot = rot_pair[0][rem_idx]
+                v_rem_rot = rot_pair[1][rem_idx]
+            else:
+                k_rem = k[rem_idx]
+                v_rem = v[rem_idx]
+                k_rem_eff = k_rem
+                if _is_dual_band_active(carrier) and pos_rem is not None:
+                    k_rem_eff = _strip_dual_band_keys(k_rem, pos_rem, carrier)
+                R = layer._tq_PiT
+                R_k = getattr(layer, "_mkv_R_k", R)
+                k_rem_rot = torch.matmul(k_rem_eff.float(), R_k.to(device=dev, dtype=torch.float32))
+                v_rem_rot = (
+                    v_rem.float()
+                    if absorbed_rv
+                    else torch.matmul(v_rem.float(), R.to(device=dev, dtype=torch.float32))
+                )
+            pids_rem = (sm_rem // block_size).tolist()
+            offs_rem = (sm_rem % block_size).tolist()
+            by_pid: dict[int, tuple[list[int], list[int]]] = {}
+            for idx_local, (pid_i, off_i) in enumerate(zip(pids_rem, offs_rem)):
+                if pid_i < 0:
+                    continue
+                entry = by_pid.get(pid_i)
+                if entry is None:
+                    entry = ([], [])
+                    by_pid[pid_i] = entry
+                entry[0].append(idx_local)
+                entry[1].append(off_i)
+            for pid_i, (loc_idxs, off_list) in by_pid.items():
+                loc_t = torch.tensor(loc_idxs, device=dev, dtype=torch.int64)
+                off_t = torch.tensor(off_list, device=dev, dtype=torch.int64)
+                sink_flags = None
+                if pos_rem is not None:
+                    rel_p = pos_rem[loc_t] - pos_offset
+                    sink_flags = (rel_p >= 0) & (rel_p < NUM_EXACT_SINKS)
+                self._stage_nested_rotated_tokens(
+                    layer,
+                    ctrl,
+                    pid_i,
+                    off_t,
+                    k_rem_rot[loc_t],
+                    v_rem_rot[loc_t],
+                    block_size=block_size,
+                    num_blocks=num_blocks,
+                    sink_flags=sink_flags,
+                    off_list=off_list,
+                )
+
+    def _read_tail_rot_for_req(
+        self,
+        kv_cache: torch.Tensor,
+        attn_metadata: TurboQuantMetadata,
+        req_idx: int,
+        start_t: int,
+        end_t: int,
+        layer: Any,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Read rotated BF16 tail tokens `[start_t..end_t)` from local/BlockPool tail ring."""
+        tail_blk_table = getattr(attn_metadata, "tail_blk_table", None)
+        tail_sub_blk = int(getattr(attn_metadata, "tail_sub_blk", _TAIL_SUB_BLK))
+        tail_ring_pages = int(getattr(attn_metadata, "tail_ring_pages", 1))
+        n_tok = end_t - start_t
+        if (
+            tail_blk_table is None
+            or n_tok <= 0
+            or req_idx >= tail_blk_table.shape[0]
+            or kv_cache.shape[1] < tail_sub_blk
+        ):
+            return None
+        use_local = bool(getattr(attn_metadata, "use_local_tail", False))
+        tail_kv_buf = (
+            getattr(layer, "_mkv_local_tail_kv", None)
+            if (use_local and layer is not None)
+            else None
+        )
+        if use_local:
+            if tail_kv_buf is None:
+                return None
+            row_use = tail_blk_table[req_idx, 0:1]
+            if int(row_use[0].item()) <= 0:
+                return None
+            toks_per_blk = tail_sub_blk * tail_ring_pages
+        else:
+            row_use = tail_blk_table[req_idx]
+            if int(row_use[0].item()) <= 0:
+                return None
+            _, toks_per_blk = compute_bp_tail_layout(
+                kv_cache.shape[1],
+                kv_cache.shape[3],
+                self.head_size,
+                tail_sub_blk=tail_sub_blk,
+                tail_ring_pages=tail_ring_pages,
+            )
+        if toks_per_blk <= 0:
+            return None
+        k_t = torch.empty(
+            (n_tok, self.num_kv_heads, self.head_size),
+            device=kv_cache.device,
+            dtype=torch.bfloat16,
+        )
+        v_t = torch.empty_like(k_t)
+        ok = bp_tail_read_slice(
+            kv_cache,
+            row_use,
+            start_t,
+            end_t,
+            k_t,
+            v_t,
+            toks_per_blk,
+            tail_kv_buf=tail_kv_buf,
+        )
+        if not ok:
+            return None
+        return k_t, v_t
+
+    def _maybe_auto_demote(
+        self,
+        layer: Any,
+        kv_cache: torch.Tensor,
+        attn_metadata: TurboQuantMetadata,
+    ) -> list[int]:
+        """Run automatic KV-pressure `ManifoldNestedDemotionController` live in `forward()`.
+        Caches `(sl_list, bt_list, max_blk)` once per step on `attn_metadata` across all layers."""
+        ctrl = getattr(layer, "_mkv_nested_controller", None)
+        if ctrl is None or _is_graph_capturing(kv_cache.device):
+            return []
+        num_blocks = int(kv_cache.shape[0])
+        block_size = int(kv_cache.shape[1])
+        cached_tb = getattr(attn_metadata, "_mkv_cached_track_batch", None)
+        if cached_tb is None:
+            sl_l = (
+                self._exact_seq_lens_list(attn_metadata)
+                if isinstance(attn_metadata, ManifoldMetadata)
+                else attn_metadata.seq_lens.tolist()
+            )
+            B = min(int(attn_metadata.block_table.shape[0]), len(sl_l))
+            bt_l = attn_metadata.block_table[:B].tolist() if B > 0 else []
+            max_blk = 0
+            for r in range(B):
+                sl_r = int(sl_l[r])
+                if sl_r <= 0:
+                    continue
+                n_p = min(len(bt_l[r]), (sl_r + block_size - 1) // block_size)
+                for p in bt_l[r][:n_p]:
+                    if p > max_blk:
+                        max_blk = p
+            cached_tb = (sl_l, bt_l, max_blk)
+            with contextlib.suppress(Exception):
+                attn_metadata._mkv_cached_track_batch = cached_tb  # type: ignore[attr-defined]
+        sl_l, bt_l, max_blk = cached_tb
+        ctrl.track_batch(
+            attn_metadata.block_table,
+            attn_metadata.seq_lens,
+            block_size=block_size,
+            num_blocks=num_blocks,
+            is_prefill=bool(attn_metadata.is_prefill),
+            sl_list=sl_l,
+            bt_list=bt_l,
+            max_blk=max_blk,
+        )
+        return ctrl.check_and_demote(
+            total_blocks=num_blocks,
+            usage_ratio=getattr(attn_metadata, "kv_usage_ratio", None),
+        )
+
+    def demote_kv_pages(
+        self,
+        layer: Any,
+        page_indices: list[int],
+        target_tier: int = TIER_K4V2,
+    ) -> list[int]:
+        """In-place O(1) Manifold-Nested demotion hook returning freed Plane-1 block IDs."""
+        ctrl = getattr(layer, "_mkv_nested_controller", None)
+        if ctrl is None:
+            return []
+        return ctrl.demote_pages(page_indices, target_tier)
+
     def _ensure_sink_map(
         self, layer: Any, num_blocks: int, device: torch.device
     ) -> None:
@@ -696,18 +1762,25 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
         if not hasattr(layer, "_mkv_blk_to_sink_map"):
             layer._mkv_blk_to_sink_map = {}
         b2s = getattr(layer, "_mkv_blk_to_sink", None)
-        if b2s is None or b2s.shape[0] < num_blocks:
-            # Pre-allocate generous fixed capacity so extensible KV cache growth
-            # does not reallocate and invalidate pointers captured in CUDA graphs.
-            cap = max(num_blocks, 262144)
-            if b2s is not None:
+        cap_override = os.environ.get("VLLM_MANIFOLD_SINK_MAP_CAP", "").strip()
+        env_cap = int(cap_override) if (cap_override.isdigit() and int(cap_override) > 0) else 0
+        need_cap = max(int(num_blocks), env_cap, 16)
+        if b2s is None or b2s.shape[0] < need_cap:
+            if b2s is not None and _is_graph_capturing(device):
+                logger.warning(
+                    "ManifoldKV cannot resize _mkv_blk_to_sink from %d to %d during CUDA graph capture.",
+                    b2s.shape[0],
+                    need_cap,
+                )
+                return
+            if b2s is not None and b2s.shape[0] > 16:
                 logger.warning(
                     "ManifoldKV reallocating _mkv_blk_to_sink from %d to %d; "
                     "captured CUDA graphs may hold stale pointers if capture already ran.",
                     b2s.shape[0],
-                    cap,
+                    need_cap,
                 )
-            new_b2s = torch.full((cap,), -1, device=device, dtype=torch.int32)
+            new_b2s = torch.full((need_cap,), -1, device=device, dtype=torch.int32)
             if b2s is not None:
                 new_b2s[: b2s.shape[0]].copy_(b2s)
             layer._mkv_blk_to_sink = new_b2s
@@ -748,6 +1821,10 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
         key: torch.Tensor,
         value: torch.Tensor,
         num_blocks: int,
+        *,
+        dual_band_carrier: Any = None,
+        pos_offset: int = 0,
+        absorbed_rv: bool = False,
     ) -> None:
         if not items or self.sinks is not None or layer is None:
             return
@@ -763,8 +1840,34 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             if len(items) == 1
             else torch.cat([value[s : s + ns] for s, _, ns, _ in items], dim=0)
         )
-        k_rot = torch.matmul(k_cat.float(), layer._mkv_R_k).to(torch.bfloat16)
-        v_rot = torch.matmul(v_cat.float(), layer._tq_PiT).to(torch.bfloat16)
+        if _is_dual_band_active(dual_band_carrier):
+            pos_s = torch.cat(
+                [
+                    torch.arange(
+                        dst_start + int(pos_offset),
+                        dst_start + ns + int(pos_offset),
+                        device=key.device,
+                        dtype=torch.int64,
+                    )
+                    for _, dst_start, ns, _ in items
+                ],
+                dim=0,
+            )
+            k_cat = _strip_dual_band_keys(k_cat, pos_s, dual_band_carrier)
+        k_rot = torch.nan_to_num(
+            torch.matmul(k_cat.float(), layer._mkv_R_k),
+            nan=0.0,
+            posinf=0.0,
+            neginf=0.0,
+        ).to(torch.bfloat16)
+        v_rot = torch.nan_to_num(
+            v_cat.float()
+            if absorbed_rv
+            else torch.matmul(v_cat.float(), layer._tq_PiT),
+            nan=0.0,
+            posinf=0.0,
+            neginf=0.0,
+        ).to(torch.bfloat16)
         off = 0
         for s_slot, (_, dst_start, ns, _) in zip(slots, items):
             if s_slot >= 0:
@@ -816,24 +1919,58 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
         except Exception:  # noqa: BLE001
             meta = None
 
+        tail_sub_blk = int(getattr(meta, "tail_sub_blk", _TAIL_SUB_BLK)) if meta is not None else _TAIL_SUB_BLK
+        tail_ring_pages = int(getattr(meta, "tail_ring_pages", 1)) if meta is not None else 1
+        is_anchor_phys = (
+            kv_cache.shape[2] == _ANCHOR_PAGE_SIZE
+            and kv_cache.shape[3]
+            < slot_size(self.head_size, self.preset, block_size=kv_cache.shape[2])
+        )
+        use_anchor16 = (
+            bool(getattr(meta, "use_anchor_page_16", False)) if meta is not None else False
+        ) or is_anchor_phys
         self._ensure_on_device(
             layer,
             device,
-            tail_slots=meta.tail_slots if meta is not None else _DEFAULT_TAIL_SLOTS,
+            tail_slots=meta.tail_slots if meta is not None else 0,
             num_blocks=kv_cache.shape[0],
             use_local_tail=bool(getattr(meta, "use_local_tail", False)),
             local_tail_cap=int(getattr(meta, "local_tail_cap", 0)),
+            tail_sub_blk=tail_sub_blk,
+            tail_ring_pages=tail_ring_pages,
+            use_anchor_page_16=use_anchor16,
+            active_dtype=key.dtype,
         )
 
         block_size = kv_cache.shape[2]
+        anchor_dc_slab_chk = getattr(layer, "_mkv_anchor_dc_slab", None)
+        is_anchor_cache_pre = (
+            anchor_dc_slab_chk is not None
+            and block_size == _ANCHOR_PAGE_SIZE
+            and (
+                use_anchor16
+                or kv_cache.shape[3] < slot_size(self.head_size, self.preset, block_size=block_size)
+            )
+        )
         d = 0
         if (
-            meta is not None
-            and block_size >= _TAIL_SUB_BLK
+            not is_anchor_cache_pre
+            and meta is not None
+            and block_size >= tail_sub_blk
             and meta.tail_blk_table is not None
-            and not meta.has_spec_decode
         ):
             if not meta.is_prefill:
+                return
+            # Under speculative verify with uniform_query_len <= 16 and 2-page commit tail ring,
+            # candidate tokens are written to the tail ring in _prefill_attention (never flushed!)
+            # during CUDA graph capture; in eager stock vLLM runs without external commit_accepted(),
+            # let do_kv_cache_update persist tokens cleanly so pages crossing boundaries are never lost.
+            if (
+                meta.has_spec_decode
+                and 2 <= getattr(meta, "uniform_query_len", 0) <= 16
+                and meta.num_decodes == 0
+                and _is_graph_capturing(device)
+            ):
                 return
             d = int(meta.num_decode_tokens)
             if d > 0 and d >= N:
@@ -867,15 +2004,354 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             and meta.is_prefill
             and meta.max_query_len < meta.max_seq_len
         )
-        rot_pair = self._store_kv(
-            k,
-            v,
-            kv_cache,
-            sm_slice,
-            layer,
-            subblock_plan=subblock_plan,
-            return_rotated=need_rot,
+        positions = self._derive_batch_positions(meta, N, d, device)
+        sub_blk_eff = _ANCHOR_PAGE_SIZE if use_anchor16 else dc_subblock_size(block_size)
+        carrier = self._resolve_dual_band_carrier(
+            layer, key=k, positions=positions, sub_blk=sub_blk_eff
         )
+        absorbed_rv = is_absorbed_rv_enabled(layer)
+        anchor_dc_slab = getattr(layer, "_mkv_anchor_dc_slab", None)
+        ctrl = getattr(layer, "_mkv_nested_controller", None)
+        pos_off = int(getattr(meta, "pos_offset", 0)) if meta is not None else 0
+        is_anchor_cache = (
+            anchor_dc_slab is not None
+            and block_size == _ANCHOR_PAGE_SIZE
+            and (
+                use_anchor16
+                or kv_cache.shape[3] < slot_size(self.head_size, self.preset, block_size=block_size)
+            )
+        )
+        if is_anchor_cache and anchor_dc_slab is not None:
+            P = _ANCHOR_PAGE_SIZE
+            k_rot_parts: list[torch.Tensor] = []
+            v_rot_parts: list[torch.Tensor] = []
+            u_qlen_upd = int(getattr(meta, "uniform_query_len", 0)) if meta is not None else 0
+            if (
+                meta is not None
+                and meta.is_prefill
+                and 2 <= u_qlen_upd < P
+                and k.shape[0] >= u_qlen_upd
+                and not need_rot
+                and meta.num_decodes == 0
+                and (k.shape[0] == meta.block_table.shape[0] * u_qlen_upd or meta.num_actual_tokens == meta.block_table.shape[0] * u_qlen_upd)
+            ):
+                # Fast vectorized GPU batched P=16 Anchor-Page verify store (q_len < P, e.g. UniSpec q_len=5)!
+                # Uses exact GPU seq_lens & slot_mapping -> 1 batched rotate, 1 quantize, 4 scatters!
+                B_v = min(meta.block_table.shape[0], k.shape[0] // u_qlen_upd)
+                n_act_v = B_v * u_qlen_upd
+                sl_g = meta.seq_lens[:B_v].to(torch.int64)
+                q_offs = torch.arange(u_qlen_upd, device=device, dtype=torch.int64)
+                pos_2d = (sl_g[:, None] - u_qlen_upd + q_offs[None, :]).clamp_min(0)
+                anc_lp = ((pos_2d // P) // _ANCHOR_MACRO_PERIOD) * _ANCHOR_MACRO_PERIOD
+                anc_lp = anc_lp.clamp(0, meta.block_table.shape[1] - 1)
+                phys_ancs_v = meta.block_table[:B_v].gather(1, anc_lp).reshape(n_act_v)
+                pos_1d = pos_2d.reshape(n_act_v) + pos_off
+                kr_b, vr_b = manifold_anchor_page_store_batch(
+                    k[:n_act_v],
+                    v[:n_act_v],
+                    kv_cache,
+                    sm_slice[:n_act_v],
+                    phys_ancs_v,
+                    layer._tq_PiT,
+                    self.preset,
+                    anchor_dc_slab,
+                    R_k_mat=getattr(layer, "_mkv_R_k", layer._tq_PiT),
+                    dual_band_carrier=carrier,
+                    positions=pos_1d,
+                    absorbed_rv=absorbed_rv,
+                )
+                if ctrl is not None and not _is_graph_capturing(device):
+                    # Cache slot decomposition once per step on meta across all layers
+                    sm_cached = getattr(meta, "_mkv_v_sm_list", None)
+                    if sm_cached is None:
+                        sm_cached = (sm_slice[:n_act_v].tolist(), pos_2d.reshape(n_act_v).tolist())
+                        with contextlib.suppress(Exception):
+                            meta._mkv_v_sm_list = sm_cached  # type: ignore[attr-defined]
+                    sm_l, rel_pos_l = sm_cached
+                    by_p_v: dict[int, tuple[list[int], list[int], list[bool]]] = {}
+                    for gi, (s_i, rp_i) in enumerate(zip(sm_l, rel_pos_l)):
+                        if s_i < 0:
+                            continue
+                        pi_v = s_i // P
+                        oi_v = s_i % P
+                        ent = by_p_v.get(pi_v)
+                        if ent is None:
+                            ent = ([], [], [])
+                            by_p_v[pi_v] = ent
+                        ent[0].append(gi)
+                        ent[1].append(oi_v)
+                        ent[2].append(rp_i < NUM_EXACT_SINKS)
+                    for pi_v, (g_idxs, o_list, sf_list) in by_p_v.items():
+                        gt = torch.tensor(g_idxs, device=device, dtype=torch.int64)
+                        ot = torch.tensor(o_list, device=device, dtype=torch.int64)
+                        sf_t = torch.tensor(sf_list, device=device, dtype=torch.bool) if any(sf_list) else None
+                        self._stage_nested_rotated_tokens(
+                            layer,
+                            ctrl,
+                            pi_v,
+                            ot,
+                            kr_b[gt],
+                            vr_b[gt],
+                            block_size=P,
+                            num_blocks=kv_cache.shape[0],
+                            sink_flags=sf_t,
+                            off_list=o_list,
+                        )
+            elif meta is not None and meta.is_prefill:
+                # Live P=16 Causal Anchor-Page prefill store per request (using EXACT seq_lens!)
+                qsl = (
+                    meta.query_start_loc_cpu.tolist()
+                    if meta.query_start_loc_cpu is not None
+                    else meta.query_start_loc.tolist()
+                )
+                sl = self._exact_seq_lens_list(meta)
+                start_req = int(meta.num_decodes) if d > 0 else 0
+                for r in range(start_req, min(len(qsl) - 1, len(sl))):
+                    rs = int(qsl[r]) - d
+                    re_ = int(qsl[r + 1]) - d
+                    if re_ <= rs or rs < 0 or re_ > k.shape[0]:
+                        continue
+                    q_len_r = re_ - rs
+                    start_pos_r = max(0, int(sl[r]) - q_len_r)
+                    kr_r, vr_r = manifold_anchor_page_store(
+                        k[rs:re_],
+                        v[rs:re_],
+                        kv_cache,
+                        meta.block_table[r],
+                        start_pos_r,
+                        layer._tq_PiT,
+                        self.preset,
+                        anchor_dc_slab,
+                        R_k_mat=getattr(layer, "_mkv_R_k", layer._tq_PiT),
+                        dual_band_carrier=carrier,
+                        pos_offset=pos_off,
+                        absorbed_rv=absorbed_rv,
+                    )
+                    if ctrl is not None and not _is_graph_capturing(device):
+                        bt_r = meta.block_table[r]
+                        end_pos_r = start_pos_r + q_len_r
+                        lp_start = start_pos_r // P
+                        lp_end = (end_pos_r + P - 1) // P
+                        for lp in range(lp_start, lp_end):
+                            if lp >= bt_r.shape[0]:
+                                break
+                            pid = int(bt_r[lp].item())
+                            if pid < 0:
+                                continue
+                            p_lo = max(start_pos_r, lp * P)
+                            p_hi = min(end_pos_r, (lp + 1) * P)
+                            s_off = p_lo - start_pos_r
+                            e_off = p_hi - start_pos_r
+                            if p_lo == lp * P and p_hi == (lp + 1) * P:
+                                sm_p = (
+                                    (torch.arange(P, device=device) < NUM_EXACT_SINKS)
+                                    if lp == 0
+                                    else None
+                                )
+                                self._register_nested_page_from_kv(
+                                    layer,
+                                    ctrl,
+                                    pid,
+                                    kr_r[s_off:e_off],
+                                    vr_r[s_off:e_off],
+                                    num_blocks=kv_cache.shape[0],
+                                    already_rotated=True,
+                                    sink_mask=sm_p,
+                                )
+                            else:
+                                off_list_p = list(range(p_lo - lp * P, p_hi - lp * P))
+                                off_t = torch.arange(
+                                    p_lo - lp * P, p_hi - lp * P, device=device, dtype=torch.int64
+                                )
+                                sf = (
+                                    (torch.arange(p_lo, p_hi, device=device) < NUM_EXACT_SINKS)
+                                    if lp == 0
+                                    else None
+                                )
+                                self._stage_nested_rotated_tokens(
+                                    layer,
+                                    ctrl,
+                                    pid,
+                                    off_t,
+                                    kr_r[s_off:e_off],
+                                    vr_r[s_off:e_off],
+                                    block_size=P,
+                                    num_blocks=kv_cache.shape[0],
+                                    sink_flags=sf,
+                                    off_list=off_list_p,
+                                )
+                    if need_rot:
+                        k_rot_parts.append(kr_r)
+                        v_rot_parts.append(vr_r)
+            elif meta is not None:
+                # Fast vectorized GPU batched P=16 single-token decode store (1 rotate, 1 quantize, 4 scatters!)
+                n_dec_r = min(meta.seq_lens.shape[0], k.shape[0], meta.block_table.shape[0])
+                if n_dec_r > 0:
+                    pos_dec_rel = (meta.seq_lens[:n_dec_r].to(torch.int64) - 1).clamp_min(0)
+                    anc_lp = (((pos_dec_rel // P) // _ANCHOR_MACRO_PERIOD) * _ANCHOR_MACRO_PERIOD).clamp(
+                        0, meta.block_table.shape[1] - 1
+                    )
+                    phys_ancs_d = meta.block_table[:n_dec_r].gather(1, anc_lp.unsqueeze(1)).squeeze(1)
+                    kr_d, vr_d = manifold_anchor_page_store_batch(
+                        k[:n_dec_r],
+                        v[:n_dec_r],
+                        kv_cache,
+                        sm_slice[:n_dec_r],
+                        phys_ancs_d,
+                        layer._tq_PiT,
+                        self.preset,
+                        anchor_dc_slab,
+                        R_k_mat=getattr(layer, "_mkv_R_k", layer._tq_PiT),
+                        dual_band_carrier=carrier,
+                        positions=(pos_dec_rel + pos_off),
+                        absorbed_rv=absorbed_rv,
+                    )
+                    if ctrl is not None and not _is_graph_capturing(device):
+                        # Cache slot decomposition once per step on meta across all 28 layers!
+                        dec_sm_c = getattr(meta, "_mkv_d_sm_list", None)
+                        if dec_sm_c is None:
+                            dec_sm_c = (sm_slice[:n_dec_r].tolist(), pos_dec_rel.tolist())
+                            with contextlib.suppress(Exception):
+                                meta._mkv_d_sm_list = dec_sm_c  # type: ignore[attr-defined]
+                        sm_dl, rp_dl = dec_sm_c
+                        for r in range(n_dec_r):
+                            s_i = int(sm_dl[r])
+                            if s_i < 0:
+                                continue
+                            pid_r = s_i // P
+                            off_r = s_i % P
+                            rp_r = int(rp_dl[r])
+                            self._stage_nested_rotated_tokens(
+                                layer,
+                                ctrl,
+                                pid_r,
+                                None,
+                                kr_d[r : r + 1],
+                                vr_d[r : r + 1],
+                                block_size=P,
+                                num_blocks=kv_cache.shape[0],
+                                sink_flags=(rp_r < NUM_EXACT_SINKS) if rp_r < P else None,
+                                off_list=[off_r],
+                            )
+            else:
+                # Direct meta=None slot_mapping store into P=16 Anchor-Page cache
+                valid_idx = (sm_slice >= 0).nonzero(as_tuple=False).squeeze(-1)
+                if valid_idx.numel() > 0:
+                    sm_v = sm_slice[valid_idx].to(torch.int64)
+                    pids_v = (sm_v // P).tolist()
+                    offs_v = (sm_v % P).tolist()
+                    by_p: dict[int, tuple[list[int], list[int]]] = {}
+                    for loc_i, (pi, oi) in enumerate(zip(pids_v, offs_v)):
+                        ent = by_p.get(pi)
+                        if ent is None:
+                            ent = ([], [])
+                            by_p[pi] = ent
+                        ent[0].append(int(valid_idx[loc_i].item()))
+                        ent[1].append(oi)
+                    for pi, (idx_list, off_list) in by_p.items():
+                        bt_1 = torch.tensor([pi], device=device, dtype=torch.int32)
+                        idx_t = torch.tensor(idx_list, device=device, dtype=torch.int64)
+                        off_t = torch.tensor(off_list, device=device, dtype=torch.int64)
+                        # Store contiguous runs or individual slots
+                        is_contig = (
+                            len(off_list) > 0
+                            and off_list == list(range(off_list[0], off_list[0] + len(off_list)))
+                        )
+                        if is_contig:
+                            kr_p, vr_p = manifold_anchor_page_store(
+                                k[idx_t],
+                                v[idx_t],
+                                kv_cache,
+                                bt_1,
+                                off_list[0],
+                                layer._tq_PiT,
+                                self.preset,
+                                anchor_dc_slab,
+                                R_k_mat=getattr(layer, "_mkv_R_k", layer._tq_PiT),
+                                dual_band_carrier=carrier,
+                                pos_offset=pos_off,
+                                absorbed_rv=absorbed_rv,
+                            )
+                        else:
+                            kr_l, vr_l = [], []
+                            for gi, oi in zip(idx_list, off_list):
+                                kr_i, vr_i = manifold_anchor_page_store(
+                                    k[gi : gi + 1],
+                                    v[gi : gi + 1],
+                                    kv_cache,
+                                    bt_1,
+                                    oi,
+                                    layer._tq_PiT,
+                                    self.preset,
+                                    anchor_dc_slab,
+                                    R_k_mat=getattr(layer, "_mkv_R_k", layer._tq_PiT),
+                                    dual_band_carrier=carrier,
+                                    pos_offset=pos_off,
+                                    absorbed_rv=absorbed_rv,
+                                )
+                                kr_l.append(kr_i)
+                                vr_l.append(vr_i)
+                            kr_p = torch.cat(kr_l, dim=0)
+                            vr_p = torch.cat(vr_l, dim=0)
+                        if ctrl is not None and not _is_graph_capturing(device):
+                            if len(off_list) == P and is_contig:
+                                self._register_nested_page_from_kv(
+                                    layer,
+                                    ctrl,
+                                    pi,
+                                    kr_p,
+                                    vr_p,
+                                    num_blocks=kv_cache.shape[0],
+                                    already_rotated=True,
+                                )
+                            else:
+                                self._stage_nested_rotated_tokens(
+                                    layer,
+                                    ctrl,
+                                    pi,
+                                    off_t,
+                                    kr_p,
+                                    vr_p,
+                                    block_size=P,
+                                    num_blocks=kv_cache.shape[0],
+                                    off_list=off_list,
+                                )
+            rot_pair = (
+                (torch.cat(k_rot_parts, dim=0), torch.cat(v_rot_parts, dim=0))
+                if (need_rot and k_rot_parts)
+                else None
+            )
+        else:
+            want_nested = ctrl is not None and not _is_graph_capturing(device)
+            rot_pair = self._store_kv(
+                k,
+                v,
+                kv_cache,
+                sm_slice,
+                layer,
+                subblock_plan=subblock_plan,
+                return_rotated=(need_rot or want_nested),
+                dual_band_carrier=carrier,
+                positions=positions,
+                absorbed_rv=absorbed_rv,
+            )
+            if want_nested:
+                assert ctrl is not None
+                self._update_nested_pages_from_slots(
+                    layer,
+                    ctrl,
+                    k,
+                    v,
+                    sm_slice,
+                    block_size=block_size,
+                    num_blocks=kv_cache.shape[0],
+                    subblock_plan=subblock_plan,
+                    positions=positions,
+                    pos_offset=pos_off,
+                    carrier=carrier,
+                    absorbed_rv=absorbed_rv,
+                    rot_pair=rot_pair,
+                )
         layer._mkv_prefill_rot = (
             (rot_pair[0], rot_pair[1], key[d:N].data_ptr(), d)
             if (need_rot and rot_pair is not None)
@@ -895,7 +2371,14 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, bool
         ]
         | None = None,
+        *,
+        dual_band_carrier: Any = None,
+        positions: torch.Tensor | None = None,
+        absorbed_rv: bool | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        eff_absorbed = (
+            is_absorbed_rv_enabled(layer) if absorbed_rv is None else bool(absorbed_rv)
+        )
         return manifold_store(
             key=key,
             value=value,
@@ -907,6 +2390,9 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             contig_hint=contig_hint,
             return_rotated=return_rotated,
             subblock_plan=subblock_plan,
+            dual_band_carrier=dual_band_carrier,
+            positions=positions,
+            absorbed_rv=eff_absorbed,
         )
 
     def _get_tail_blk0_list(
@@ -933,21 +2419,21 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
         k_buf: torch.Tensor,
         v_buf: torch.Tensor,
         layer: Any = None,
+        slab_start: int = 0,
     ) -> None:
-        tail_blk_table = (
-            None
-            if getattr(attn_metadata, "has_spec_decode", False)
-            else getattr(attn_metadata, "tail_blk_table", None)
-        )
+        tail_blk_table = getattr(attn_metadata, "tail_blk_table", None)
+        tail_sub_blk = int(getattr(attn_metadata, "tail_sub_blk", _TAIL_SUB_BLK))
+        tail_mask = tail_sub_blk - 1
         if (
             tail_blk_table is None
-            or kv_cache.shape[1] < _TAIL_SUB_BLK
+            or kv_cache.shape[1] < tail_sub_blk
             or cached_len <= 0
-            or (cached_len & 63) == 0
+            or (cached_len & tail_mask) == 0
             or req_idx >= tail_blk_table.shape[0]
         ):
             return
         use_local = bool(getattr(attn_metadata, "use_local_tail", False))
+        tail_ring_pages = int(getattr(attn_metadata, "tail_ring_pages", 1))
         tail_kv_buf = (
             getattr(layer, "_mkv_local_tail_kv", None)
             if (use_local and layer is not None)
@@ -961,7 +2447,7 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             row_use = t_row[1:2] if prev_slot > 0 else t_row[0:1]
             if int(row_use[0].item()) <= 0:
                 return
-            toks_per_blk = _TAIL_SUB_BLK
+            toks_per_blk = tail_sub_blk * tail_ring_pages
         else:
             if (
                 int(self._get_tail_blk0_list(attn_metadata, tail_blk_table)[req_idx])
@@ -970,10 +2456,14 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                 return
             row_use = tail_blk_table[req_idx]
             _, toks_per_blk = compute_bp_tail_layout(
-                kv_cache.shape[1], kv_cache.shape[3], self.head_size
+                kv_cache.shape[1],
+                kv_cache.shape[3],
+                self.head_size,
+                tail_sub_blk=tail_sub_blk,
+                tail_ring_pages=tail_ring_pages,
             )
-        c_sub = (cached_len - 1) // 64
-        c_rem = cached_len & 63
+        c_sub = (cached_len - 1) // tail_sub_blk
+        c_rem = cached_len & tail_mask
         has_seq_sink = False
         if c_sub == 0 and self.sinks is None and layer is not None:
             sink_k = getattr(layer, "_mkv_sink_k", None)
@@ -1003,21 +2493,33 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
         c0 = 4 if has_seq_sink else 0
         if c_rem <= c0 or toks_per_blk <= 0:
             return
-        t_start = c_sub * 64
+        t_start = c_sub * tail_sub_blk
+        tail_lo = t_start + c0
+        tail_hi = cached_len
+        slab_lo = max(0, int(slab_start))
+        slab_hi = slab_lo + int(k_buf.shape[0])
+        ov_lo = max(slab_lo, tail_lo)
+        ov_hi = min(slab_hi, tail_hi)
+        if ov_hi <= ov_lo:
+            return
+        r0 = ov_lo - t_start
+        r1 = ov_hi - t_start
+        dst_lo = ov_lo - slab_lo
+        dst_hi = ov_hi - slab_lo
         if k_buf.dtype == torch.bfloat16:
             bp_tail_read_slice(
                 kv_cache,
                 row_use,
-                c0,
-                c_rem,
-                k_buf[t_start + c0 : cached_len],
-                v_buf[t_start + c0 : cached_len],
+                r0,
+                r1,
+                k_buf[dst_lo:dst_hi],
+                v_buf[dst_lo:dst_hi],
                 toks_per_blk,
                 tail_kv_buf=tail_kv_buf,
             )
         else:
             kt = torch.empty(
-                (c_rem - c0, self.num_kv_heads, self.head_size),
+                (r1 - r0, self.num_kv_heads, self.head_size),
                 device=k_buf.device,
                 dtype=torch.bfloat16,
             )
@@ -1025,15 +2527,15 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             if bp_tail_read_slice(
                 kv_cache,
                 row_use,
-                c0,
-                c_rem,
+                r0,
+                r1,
                 kt,
                 vt,
                 toks_per_blk,
                 tail_kv_buf=tail_kv_buf,
             ):
-                k_buf[t_start + c0 : cached_len].copy_(kt.to(k_buf.dtype))
-                v_buf[t_start + c0 : cached_len].copy_(vt.to(v_buf.dtype))
+                k_buf[dst_lo:dst_hi].copy_(kt.to(k_buf.dtype))
+                v_buf[dst_lo:dst_hi].copy_(vt.to(v_buf.dtype))
 
     def _update_prefill_tail(
         self,
@@ -1050,11 +2552,13 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
     ) -> None:
         """Populate/flush the BlockPool-backed 64-token BF16 tail after prefill."""
         tail_blk_table = getattr(attn_metadata, "tail_blk_table", None)
+        tail_sub_blk = int(getattr(attn_metadata, "tail_sub_blk", _TAIL_SUB_BLK))
+        tail_ring_pages = int(getattr(attn_metadata, "tail_ring_pages", 1))
+        tail_mask = tail_sub_blk - 1
         if (
             layer is None
             or tail_blk_table is None
-            or kv_cache.shape[1] < _TAIL_SUB_BLK
-            or getattr(attn_metadata, "has_spec_decode", False)
+            or kv_cache.shape[1] < tail_sub_blk
         ):
             return
         block_size = kv_cache.shape[1]
@@ -1071,11 +2575,11 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             and (
                 (
                     (seq_lens_list[r] - (qsl[r + 1] - qsl[r])) > 0
-                    and ((seq_lens_list[r] - (qsl[r + 1] - qsl[r])) & 63) != 0
+                    and ((seq_lens_list[r] - (qsl[r + 1] - qsl[r])) & tail_mask) != 0
                 )
                 or (
-                    (seq_lens_list[r] & 63) != 0
-                    and (qsl[r + 1] - qsl[r]) >= (seq_lens_list[r] & 63)
+                    (seq_lens_list[r] & tail_mask) != 0
+                    and (qsl[r + 1] - qsl[r]) >= (seq_lens_list[r] & tail_mask)
                 )
             )
             for r in target_reqs
@@ -1089,10 +2593,14 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
         if use_local:
             if tail_kv_buf is None:
                 return
-            k_tail, toks_per_blk = 1, _TAIL_SUB_BLK
+            k_tail, toks_per_blk = 1, tail_sub_blk * tail_ring_pages
         else:
             k_tail, toks_per_blk = compute_bp_tail_layout(
-                block_size, kv_cache.shape[3], self.head_size
+                block_size,
+                kv_cache.shape[3],
+                self.head_size,
+                tail_sub_blk=tail_sub_blk,
+                tail_ring_pages=tail_ring_pages,
             )
         if k_tail <= 0 or toks_per_blk <= 0:
             return
@@ -1105,6 +2613,9 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                 device=key.device, dtype=torch.bfloat16
             )
         t_blk0_list = self._get_tail_blk0_list(attn_metadata, tail_blk_table)
+        carrier = self._resolve_dual_band_carrier(layer)
+        pos_off = int(getattr(attn_metadata, "pos_offset", 0))
+        absorbed_rv = is_absorbed_rv_enabled(layer)
 
         for r in target_reqs:
             if r >= len(t_blk0_list) or t_blk0_list[r] <= 0:
@@ -1117,13 +2628,26 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             kv_len = seq_lens_list[r]
             cached_len = kv_len - q_len
 
-            if cached_len > 0 and (cached_len & 63) != 0:
-                c_sub = (cached_len - 1) // 64
-                c_rem = cached_len & 63
-                need = 64 - c_rem
+            if cached_len > 0 and (cached_len & tail_mask) != 0:
+                c_sub = (cached_len - 1) // tail_sub_blk
+                c_rem = cached_len & tail_mask
+                need = tail_sub_blk - c_rem
                 take = min(need, q_len)
-                k_add = torch.matmul(key[s : s + take].to(torch.bfloat16), R_k_bf16)
-                v_add = torch.matmul(value[s : s + take].to(torch.bfloat16), R_v_bf16)
+                k_src = key[s : s + take]
+                if _is_dual_band_active(carrier):
+                    pos_take = torch.arange(
+                        cached_len + pos_off,
+                        cached_len + take + pos_off,
+                        device=key.device,
+                        dtype=torch.int64,
+                    )
+                    k_src = _strip_dual_band_keys(k_src, pos_take, carrier)
+                k_add = torch.matmul(k_src.to(torch.bfloat16), R_k_bf16)
+                v_add = (
+                    value[s : s + take].to(torch.bfloat16)
+                    if absorbed_rv
+                    else torch.matmul(value[s : s + take].to(torch.bfloat16), R_v_bf16)
+                )
                 prev_row = (
                     t_row[1:2]
                     if (use_local and t_row.numel() > 1 and int(t_row[1].item()) > 0)
@@ -1138,23 +2662,79 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                     toks_per_blk,
                     tail_kv_buf=tail_kv_buf,
                 )
-                if take == need:
+                if take == need and not getattr(attn_metadata, "has_spec_decode", False):
+                    completed_len = (c_sub + 1) * tail_sub_blk
                     manifold_tail_flush_subblock(
                         kv_cache=kv_cache,
                         block_table_row=attn_metadata.block_table[r],
-                        completed_seq_len=(c_sub + 1) * 64,
+                        completed_seq_len=completed_len,
                         preset=self.preset,
                         head_dim=self.head_size,
                         tail_blk_row=prev_row,
                         tail_kv_buf=tail_kv_buf,
+                        tail_sub_blk=tail_sub_blk,
                     )
+                    ctrl_t = getattr(layer, "_mkv_nested_controller", None)
+                    if (
+                        ctrl_t is not None
+                        and not _is_graph_capturing(key.device)
+                        and tail_sub_blk == block_size
+                        and (completed_len % block_size) == 0
+                    ):
+                        lp_done = (completed_len // block_size) - 1
+                        if 0 <= lp_done < attn_metadata.block_table.shape[1]:
+                            sealed_pid = int(attn_metadata.block_table[r, lp_done].item())
+                            k_done = torch.empty(
+                                (block_size, self.num_kv_heads, self.head_size),
+                                device=key.device,
+                                dtype=torch.bfloat16,
+                            )
+                            v_done = torch.empty_like(k_done)
+                            if bp_tail_read_slice(
+                                kv_cache,
+                                prev_row,
+                                0,
+                                block_size,
+                                k_done,
+                                v_done,
+                                toks_per_blk,
+                                tail_kv_buf=tail_kv_buf,
+                            ):
+                                sm_done = (
+                                    (torch.arange(block_size, device=key.device) < NUM_EXACT_SINKS)
+                                    if lp_done == 0
+                                    else None
+                                )
+                                self._register_nested_page_from_kv(
+                                    layer,
+                                    ctrl_t,
+                                    sealed_pid,
+                                    k_done,
+                                    v_done,
+                                    num_blocks=kv_cache.shape[0],
+                                    already_rotated=True,
+                                    sink_mask=sm_done,
+                                )
                 else:
                     continue
 
-            rem = kv_len & 63
+            rem = kv_len & tail_mask
             if rem > 0 and q_len >= rem:
-                k_tail_s = torch.matmul(key[e - rem : e].to(torch.bfloat16), R_k_bf16)
-                v_tail_s = torch.matmul(value[e - rem : e].to(torch.bfloat16), R_v_bf16)
+                k_src_t = key[e - rem : e]
+                if _is_dual_band_active(carrier):
+                    pos_rem = torch.arange(
+                        kv_len - rem + pos_off,
+                        kv_len + pos_off,
+                        device=key.device,
+                        dtype=torch.int64,
+                    )
+                    k_src_t = _strip_dual_band_keys(k_src_t, pos_rem, carrier)
+                k_tail_s = torch.matmul(k_src_t.to(torch.bfloat16), R_k_bf16)
+                v_tail_s = (
+                    value[e - rem : e].to(torch.bfloat16)
+                    if absorbed_rv
+                    else torch.matmul(value[e - rem : e].to(torch.bfloat16), R_v_bf16)
+                )
                 cur_row = t_row[0:1] if use_local else t_row
                 bp_tail_write_slice(
                     kv_cache,
@@ -1202,6 +2782,17 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
         has_spec = getattr(attn_metadata, "has_spec_decode", False)
         use_local = bool(getattr(attn_metadata, "use_local_tail", False))
         local_tail_cap = int(getattr(attn_metadata, "local_tail_cap", 0))
+        tail_sub_blk = int(getattr(attn_metadata, "tail_sub_blk", _TAIL_SUB_BLK))
+        tail_ring_pages = int(getattr(attn_metadata, "tail_ring_pages", 1))
+        is_anchor_phys = (
+            kv_cache.shape[1] == _ANCHOR_PAGE_SIZE
+            and kv_cache.shape[3]
+            < slot_size(self.head_size, self.preset, block_size=kv_cache.shape[1])
+        )
+        use_anchor16 = (
+            bool(getattr(attn_metadata, "use_anchor_page_16", False))
+            or is_anchor_phys
+        )
         self._ensure_on_device(
             layer,
             q.device,
@@ -1209,7 +2800,13 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             num_blocks=kv_cache.shape[0],
             use_local_tail=use_local,
             local_tail_cap=local_tail_cap,
+            tail_sub_blk=tail_sub_blk,
+            tail_ring_pages=tail_ring_pages,
+            use_anchor_page_16=use_anchor16,
+            active_dtype=q.dtype,
         )
+        # Live automatic KV-pressure demotion (K4V4 -> K4V2 -> K2V2) protecting recent turns
+        self._maybe_auto_demote(layer, kv_cache, attn_metadata)
         Pi, PiT, centroids = layer._tq_Pi, layer._tq_PiT, layer._tq_centroids
 
         num_decodes = attn_metadata.num_decodes
@@ -1243,6 +2840,11 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                 has_spec_decode=has_spec,
                 use_local_tail=use_local,
                 local_tail_cap=local_tail_cap,
+                tail_sub_blk=tail_sub_blk,
+                tail_ring_pages=tail_ring_pages,
+                use_anchor_page_16=use_anchor16,
+                pos_offset=int(getattr(attn_metadata, "pos_offset", 0)),
+                kv_usage_ratio=getattr(attn_metadata, "kv_usage_ratio", None),
             )
             attn_out[:num_decode_tokens] = self._decode_attention(
                 q[:num_decode_tokens],
@@ -1286,6 +2888,14 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                 has_spec_decode=has_spec,
                 use_local_tail=use_local,
                 local_tail_cap=local_tail_cap,
+                tail_sub_blk=tail_sub_blk,
+                tail_ring_pages=tail_ring_pages,
+                use_anchor_page_16=use_anchor16,
+                pos_offset=int(getattr(attn_metadata, "pos_offset", 0)),
+                kv_usage_ratio=getattr(attn_metadata, "kv_usage_ratio", None),
+                dequant_slab_tokens=int(
+                    getattr(attn_metadata, "dequant_slab_tokens", _DEFAULT_DEQUANT_SLAB_TOKENS)
+                ),
             )
             attn_out[num_decode_tokens:] = self._prefill_attention(
                 q[num_decode_tokens:],
@@ -1327,51 +2937,309 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
         blk_to_sink = (
             getattr(layer, "_mkv_blk_to_sink", None) if layer is not None else None
         )
-        tail_blk_table = (
-            None
-            if getattr(attn_metadata, "has_spec_decode", False)
-            else getattr(attn_metadata, "tail_blk_table", None)
+        tail_blk_table = getattr(attn_metadata, "tail_blk_table", None)
+        tail_sub_blk = int(getattr(attn_metadata, "tail_sub_blk", _TAIL_SUB_BLK))
+        use_anchor16 = bool(getattr(attn_metadata, "use_anchor_page_16", False))
+        anchor_dc_slab = (
+            getattr(layer, "_mkv_anchor_dc_slab", None)
+            if (layer is not None and (use_anchor16 or kv_cache.shape[1] == _ANCHOR_PAGE_SIZE))
+            else None
         )
+        is_anchor_cache = (
+            anchor_dc_slab is not None
+            and kv_cache.shape[1] == _ANCHOR_PAGE_SIZE
+            and (
+                use_anchor16
+                or kv_cache.shape[3] < slot_size(self.head_size, self.preset, block_size=kv_cache.shape[1])
+            )
+        )
+        if is_anchor_cache:
+            # P=16 Anchor-Page cache stores directly via manifold_anchor_page_store() +
+            # anchor_dc_slab (slot_size < inline-DC slot_size), so bypass inline-DC tail ops.
+            tail_blk_table = None
         tail_kv_buf = (
             getattr(layer, "_mkv_local_tail_kv", None)
             if (
                 layer is not None
                 and getattr(attn_metadata, "use_local_tail", False)
+                and not is_anchor_cache
             )
             else None
         )
+        carrier = self._resolve_dual_band_carrier(layer)
+        pos_off = int(getattr(attn_metadata, "pos_offset", 0))
+        absorbed_rv = is_absorbed_rv_enabled(layer)
 
+        # 1. Update exact BF16 tail ring first when active (and seal any completed block into ctrl._pages)
+        ctrl = getattr(layer, "_mkv_nested_controller", None) if layer is not None else None
+        tail_updated_here = False
         if (
             key is not None
             and value is not None
             and tail_blk_table is not None
-            and kv_cache.shape[1] >= _TAIL_SUB_BLK
+            and kv_cache.shape[1] >= tail_sub_blk
         ):
-            r_v_tail = (
-                getattr(layer, "_mkv_R_v_bf16", R)
-                if (layer is not None and key.dtype == torch.bfloat16)
-                else R
-            )
-            r_k_tail = (
-                getattr(layer, "_mkv_R_k_bf16", R_k)
-                if (layer is not None and key.dtype == torch.bfloat16)
-                else R_k
-            )
             manifold_tail_update_and_flush(
                 key=key,
                 value=value,
                 kv_cache=kv_cache,
                 block_table=attn_metadata.block_table,
                 seq_lens=attn_metadata.seq_lens,
-                R_v=r_v_tail,
-                R_k=r_k_tail,
+                R_v=R,
+                R_k=R_k,
                 preset=self.preset,
                 tail_blk_table=tail_blk_table,
                 blk_to_sink=blk_to_sink,
                 sink_k=sink_k,
                 sink_v=sink_v,
                 tail_kv_buf=tail_kv_buf,
+                tail_sub_blk=tail_sub_blk,
+                dual_band_carrier=carrier,
+                pos_offset=pos_off,
+                absorbed_rv=absorbed_rv,
             )
+            tail_updated_here = True
+            if (
+                ctrl is not None
+                and not _is_graph_capturing(query.device)
+                and query.shape[0] > 0
+            ):
+                block_size_t = kv_cache.shape[1]
+                sl_t = attn_metadata.seq_lens[: query.shape[0]].tolist()
+                bt_t = attn_metadata.block_table[: query.shape[0]].tolist()
+                for b in range(query.shape[0]):
+                    sl_b = int(sl_t[b])
+                    if sl_b > 0 and (sl_b % block_size_t) == 0:
+                        lp_done = (sl_b // block_size_t) - 1
+                        if 0 <= lp_done < len(bt_t[b]):
+                            sealed_pid = int(bt_t[b][lp_done])
+                            sealed_pair = (
+                                self._read_tail_rot_for_req(
+                                    kv_cache, attn_metadata, b, 0, block_size_t, layer
+                                )
+                                if tail_sub_blk == block_size_t
+                                else None
+                            )
+                            if sealed_pair is not None:
+                                sm_done = (
+                                    (torch.arange(block_size_t, device=query.device) < NUM_EXACT_SINKS)
+                                    if lp_done == 0
+                                    else None
+                                )
+                                self._register_nested_page_from_kv(
+                                    layer,
+                                    ctrl,
+                                    sealed_pid,
+                                    sealed_pair[0],
+                                    sealed_pair[1],
+                                    num_blocks=kv_cache.shape[0],
+                                    already_rotated=True,
+                                    sink_mask=sm_done,
+                                )
+
+        # 2. Live mixed-tier Manifold-Nested decode: ONLY enter when at least one page has
+        # actually been demoted (`ctrl.num_demoted_pages > 0`); when 0 pages are demoted, stay
+        # on the fast fused Triton `manifold_paged_decode_attention` kernel!
+        if (
+            ctrl is not None
+            and ctrl.num_demoted_pages > 0
+            and ctrl._pages
+            and not _is_graph_capturing(query.device)
+            and query.shape[0] > 0
+        ):
+            B_dec = query.shape[0]
+            block_size = kv_cache.shape[1]
+            sl_list = attn_metadata.seq_lens[:B_dec].tolist()
+            bt_list = attn_metadata.block_table[:B_dec].tolist()
+            staging = getattr(layer, "_mkv_nested_staging", None) if layer is not None else None
+            sink_map = getattr(layer, "_mkv_blk_to_sink_map", None) if layer is not None else None
+            on_gpu = query.is_cuda or getattr(query, "is_xpu", False)
+            nested_reqs: list[
+                tuple[
+                    int,
+                    list[Any],
+                    list[int],
+                    int,
+                    torch.Tensor | None,
+                    torch.Tensor | None,
+                    torch.Tensor | None,
+                    torch.Tensor | None,
+                ]
+            ] = []
+            fallback_reqs: list[int] = []
+            any_has_nested_page = False
+
+            for b in range(B_dec):
+                sl_b = int(sl_list[b])
+                if sl_b <= 0:
+                    nested_reqs.append((b, [], [], 0, None, None, None, None))
+                    continue
+                n_full = sl_b // block_size
+                rem = sl_b % block_size
+                full_pids = [int(p) for p in bt_list[b][:n_full]]
+                if n_full > 0 and not ctrl.has_nested_pages_for(full_pids):
+                    fallback_reqs.append(b)
+                    continue
+                pages_b = [ctrl.get_page(pid) for pid in full_pids]
+                tiers_b = [ctrl.get_tier(pid) for pid in full_pids]
+                if pages_b:
+                    any_has_nested_page = True
+
+                tail_k_rot: torch.Tensor | None = None
+                tail_v_rot: torch.Tensor | None = None
+                if rem > 0:
+                    tail_pid = int(bt_list[b][n_full])
+                    got_tail = False
+                    if (
+                        tail_updated_here
+                        and tail_blk_table is not None
+                        and tail_sub_blk == block_size
+                        and on_gpu
+                        and _HAVE_MANIFOLD_TRITON
+                    ):
+                        tp = self._read_tail_rot_for_req(
+                            kv_cache, attn_metadata, b, 0, rem, layer
+                        )
+                        if tp is not None:
+                            tail_k_rot, tail_v_rot = tp
+                            got_tail = True
+                    if (
+                        not got_tail
+                        and isinstance(staging, dict)
+                        and tail_pid in staging
+                        and int(staging[tail_pid]["block_size"]) == block_size
+                        and (staging[tail_pid]["filled_mask"] & ((1 << rem) - 1)) == ((1 << rem) - 1)
+                    ):
+                        tail_k_rot = staging[tail_pid]["k_rot"][:rem]
+                        tail_v_rot = staging[tail_pid]["v_rot"][:rem]
+                        got_tail = True
+                    if not got_tail and tail_pid in ctrl._pages:
+                        p_tail = ctrl.get_page(tail_pid)
+                        p_len = (
+                            int(p_tail.plane0.length)
+                            if hasattr(p_tail, "plane0")
+                            else int(p_tail["k_codes0"].shape[0])
+                        )
+                        if p_len >= rem:
+                            pages_b.append(p_tail)
+                            tiers_b.append(ctrl.get_tier(tail_pid))
+                            any_has_nested_page = True
+                            got_tail = True
+                    if not got_tail:
+                        t_row_1 = torch.tensor(
+                            [tail_pid], device=kv_cache.device, dtype=torch.int32
+                        )
+                        if use_anchor16 and anchor_dc_slab is not None and block_size == _ANCHOR_PAGE_SIZE:
+                            tk_dq, tv_dq = manifold_anchor_page_dequant(
+                                kv_cache,
+                                t_row_1,
+                                rem,
+                                self.head_size,
+                                R,
+                                self.preset,
+                                anchor_dc_slab,
+                                out_dtype=torch.float32,
+                                rotated_space=True,
+                            )
+                            tail_k_rot, tail_v_rot = tk_dq, tv_dq
+                        else:
+                            tks, tvs = manifold_dequant_kv(
+                                kv_cache,
+                                t_row_1.unsqueeze(0),
+                                torch.tensor([rem], device=kv_cache.device, dtype=torch.int32),
+                                self.head_size,
+                                R,
+                                self.preset,
+                                out_dtype=torch.float32,
+                                rotated_space=True,
+                            )
+                            tail_k_rot, tail_v_rot = tks[0], tvs[0]
+
+                ex_sk: torch.Tensor | None = None
+                ex_sv: torch.Tensor | None = None
+                if (
+                    self.sinks is None
+                    and sink_k is not None
+                    and sink_v is not None
+                    and len(bt_list[b]) > 0
+                ):
+                    blk0 = int(bt_list[b][0])
+                    s_slot = -1
+                    if isinstance(sink_map, dict) and blk0 >= 0:
+                        s_slot = int(sink_map.get(blk0, -1))
+                    elif blk_to_sink is not None and 0 <= blk0 < blk_to_sink.shape[0]:
+                        s_slot = int(blk_to_sink[blk0].item())
+                    if 0 <= s_slot < sink_k.shape[0]:
+                        ns = min(NUM_EXACT_SINKS, sl_b)
+                        ex_sk = sink_k[s_slot, :ns]
+                        ex_sv = sink_v[s_slot, :ns]
+
+                nested_reqs.append(
+                    (b, pages_b, tiers_b, sl_b, tail_k_rot, tail_v_rot, ex_sk, ex_sv)
+                )
+
+            if any_has_nested_page and nested_reqs:
+                out_nested = torch.zeros_like(query)
+                for (
+                    b,
+                    pages_b,
+                    tiers_b,
+                    sl_b,
+                    tk_rot,
+                    tv_rot,
+                    ex_sk,
+                    ex_sv,
+                ) in nested_reqs:
+                    if sl_b <= 0:
+                        continue
+                    out_nested[b] = manifold_nested_decode_attention(
+                        query[b],
+                        pages_b,
+                        tiers_b,
+                        R,
+                        self.scale,
+                        R_q_mat=R_q,
+                        dual_band_carrier=carrier,
+                        pos_offset=pos_off,
+                        absorbed_rv=absorbed_rv,
+                        kv_len=sl_b,
+                        tail_k_rot=tk_rot,
+                        tail_v_rot=tv_rot,
+                        exact_sink_k=ex_sk,
+                        exact_sink_v=ex_sv,
+                        sliding_window=self.sliding_window,
+                        sinks=self.sinks,
+                    )
+                if not fallback_reqs:
+                    return out_nested
+                fb_idx = torch.tensor(fallback_reqs, device=query.device, dtype=torch.int64)
+                out_fb = manifold_paged_decode_attention(
+                    query=query[fb_idx],
+                    kv_cache=kv_cache,
+                    block_table=attn_metadata.block_table[fb_idx],
+                    seq_lens=attn_metadata.seq_lens[fb_idx],
+                    R_mat=R,
+                    preset=self.preset,
+                    scale=self.scale,
+                    sliding_window=self.sliding_window,
+                    sinks=self.sinks,
+                    max_seq_len=attn_metadata.max_seq_len,
+                    R_q_mat=R_q,
+                    exact_sink_k=sink_k,
+                    exact_sink_v=sink_v,
+                    blk_to_sink=blk_to_sink,
+                    tail_blk_table=(
+                        tail_blk_table[fb_idx] if tail_blk_table is not None else None
+                    ),
+                    tail_kv_buf=tail_kv_buf,
+                    tail_sub_blk=tail_sub_blk,
+                    anchor_dc_slab=anchor_dc_slab,
+                    dual_band_carrier=carrier,
+                    pos_offset=pos_off,
+                    absorbed_rv=absorbed_rv,
+                )
+                out_nested[fb_idx] = out_fb
+                return out_nested
 
         return manifold_paged_decode_attention(
             query=query,
@@ -1390,6 +3258,11 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             blk_to_sink=blk_to_sink,
             tail_blk_table=tail_blk_table,
             tail_kv_buf=tail_kv_buf,
+            tail_sub_blk=tail_sub_blk,
+            anchor_dc_slab=anchor_dc_slab,
+            dual_band_carrier=carrier,
+            pos_offset=pos_off,
+            absorbed_rv=absorbed_rv,
         )
 
     def _streaming_tiled_attention(
@@ -1402,18 +3275,25 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
         kv_cache: torch.Tensor,
         block_table_row: torch.Tensor,
         R: torch.Tensor,
-        kv_chunk_tokens: int = 2048,
+        kv_chunk_tokens: int = _DEFAULT_DEQUANT_SLAB_TOKENS,
         q_chunk_tokens: int = 256,
         layer: Any = None,
         attn_metadata: TurboQuantMetadata | None = None,
         req_idx: int = 0,
         cur_k: torch.Tensor | None = None,
         cur_v: torch.Tensor | None = None,
+        cur_rot: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        """O(1)-memory tiled online-softmax attention over (q_chunk, kv_chunk)."""
+        """True O(slab)-memory tiled online-softmax chunk-and-merge attention.
+
+        Never materializes full `kv_len` (e.g. 1M ctx) in BF16/FP32: each history slab
+        is strictly capped to `resolve_dequant_slab_tokens(...)` (`<= 4096` tokens) and
+        merged via exact FP32 online softmax `(m_all, l_all, acc_all)`.
+        """
         device = qr.device
         Hq, D = self.num_heads, self.head_size
         Hk, G = self.num_kv_heads, self.num_kv_groups
+        block_size = kv_cache.shape[1]
         sw = (
             self.sliding_window
             if (self.sliding_window is not None and self.sliding_window > 0)
@@ -1427,41 +3307,66 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
         blk_to_sink = (
             getattr(layer, "_mkv_blk_to_sink", None) if layer is not None else None
         )
+        use_anchor16 = bool(getattr(attn_metadata, "use_anchor_page_16", False)) if attn_metadata is not None else False
+        anchor_dc_slab = (
+            getattr(layer, "_mkv_anchor_dc_slab", None)
+            if (layer is not None and (use_anchor16 or block_size == _ANCHOR_PAGE_SIZE))
+            else None
+        )
+        is_anchor_cache = (
+            anchor_dc_slab is not None
+            and block_size == _ANCHOR_PAGE_SIZE
+            and (
+                use_anchor16
+                or kv_cache.shape[3] < slot_size(self.head_size, self.preset, block_size=block_size)
+            )
+        )
+        meta_slab = (
+            int(getattr(attn_metadata, "dequant_slab_tokens", 0) or 0)
+            if attn_metadata is not None
+            else 0
+        )
+        slab_tokens = resolve_dequant_slab_tokens(
+            max_num_batched_tokens=(meta_slab if meta_slab > 0 else None),
+            block_size=block_size,
+            requested=kv_chunk_tokens,
+        )
 
         in_rot_space = k_source is None
-        if k_source is None:
+        carrier = self._resolve_dual_band_carrier(layer) if in_rot_space else None
+        pos_off = int(getattr(attn_metadata, "pos_offset", 0)) if attn_metadata is not None else 0
+        absorbed_rv = is_absorbed_rv_enabled(layer) if in_rot_space else False
+        cached_len = kv_len - q_len
+
+        cur_k_rot_buf: torch.Tensor | None = None
+        cur_v_rot_buf: torch.Tensor | None = None
+        if in_rot_space:
             q_eff = torch.matmul(qr, R_q.to(device=device, dtype=torch.float32))
-            ks_full, vs_full = manifold_dequant_kv(
-                kv_cache,
-                block_table_row.unsqueeze(0),
-                torch.tensor([kv_len], device=device, dtype=torch.int32),
-                D,
-                R,
-                self.preset,
-                out_dtype=work_dtype,
-                sink_k=sink_k,
-                sink_v=sink_v,
-                blk_to_sink=blk_to_sink,
-                rotated_space=True,
-            )
-            k_full, v_full = ks_full[0], vs_full[0]
-            cached_len = kv_len - q_len
-            self._overlay_bp_tail(
-                kv_cache, attn_metadata, req_idx, cached_len, k_full, v_full, layer=layer
-            )
-            if cur_k is not None and cur_v is not None and cached_len >= 0:
-                k_full[cached_len:kv_len].copy_(
-                    torch.matmul(
-                        cur_k.float(), R_k.to(device=device, dtype=torch.float32)
-                    ).to(work_dtype)
-                )
-                v_full[cached_len:kv_len].copy_(
-                    torch.matmul(
+            if cur_rot is not None:
+                cur_k_rot_buf = cur_rot[0].to(device=device, dtype=work_dtype)
+                cur_v_rot_buf = cur_rot[1].to(device=device, dtype=work_dtype)
+            elif cur_k is not None and cur_v is not None and q_len > 0:
+                cur_k_eff = cur_k
+                if _is_dual_band_active(carrier):
+                    pos_cur = torch.arange(
+                        cached_len + pos_off,
+                        kv_len + pos_off,
+                        device=device,
+                        dtype=torch.int64,
+                    )
+                    cur_k_eff = _strip_dual_band_keys(cur_k, pos_cur, carrier)
+                cur_k_rot_buf = torch.matmul(
+                    cur_k_eff.float(), R_k.to(device=device, dtype=torch.float32)
+                ).to(work_dtype)
+                cur_v_rot_buf = (
+                    cur_v.to(work_dtype)
+                    if absorbed_rv
+                    else torch.matmul(
                         cur_v.float(), R.to(device=device, dtype=torch.float32)
                     ).to(work_dtype)
                 )
         else:
-            q_eff, k_full, v_full = qr, k_source, v_source
+            q_eff = qr
 
         q_grouped = q_eff.to(work_dtype).transpose(0, 1).view(Hk, G, q_len, D)
         kv_start_global = max(0, kv_len - q_len - sw + 1) if sw > 0 else 0
@@ -1482,16 +3387,141 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
         acc_all = torch.zeros((Hk, G, q_len, D), device=device, dtype=torch.float32)
         q_pos_all = torch.arange(kv_len - q_len, kv_len, device=device)
 
-        for ks in range(kv_start_global, kv_len, kv_chunk_tokens):
-            ke = min(ks + kv_chunk_tokens, kv_len)
+        can_triton_unpack = (
+            in_rot_space
+            and not is_anchor_cache
+            and _HAVE_MANIFOLD_TRITON
+            and (device.type in ("cuda", "xpu"))
+            and (D & (D - 1)) == 0
+            and (block_size % 16 == 0)
+        )
+
+        for ks in range(kv_start_global, kv_len, slab_tokens):
+            ke = min(ks + slab_tokens, kv_len)
+            if not in_rot_space:
+                assert k_source is not None and v_source is not None
+                k_chunk = k_source[ks:ke]
+                v_chunk = v_source[ks:ke]
+            else:
+                h_hi = min(ke, cached_len)
+                k_parts: list[torch.Tensor] = []
+                v_parts: list[torch.Tensor] = []
+                if ks < h_hi:
+                    h_len = h_hi - ks
+                    if can_triton_unpack:
+                        kh_s, vh_s = _get_scratch_kv(
+                            device, h_len, Hk, D, max_slab_tokens=slab_tokens
+                        )
+                        manifold_unpack_paged_to_bf16(
+                            kv_cache=kv_cache,
+                            block_table_row=block_table_row,
+                            kv_len=h_len,
+                            head_dim=D,
+                            preset=self.preset,
+                            k_out=kh_s,
+                            v_out=vh_s,
+                            sink_k=sink_k,
+                            sink_v=sink_v,
+                            blk_to_sink=blk_to_sink,
+                            start_pos=ks,
+                        )
+                    elif is_anchor_cache and anchor_dc_slab is not None:
+                        kh_s, vh_s = manifold_anchor_page_dequant_slice(
+                            kv_cache,
+                            block_table_row,
+                            ks,
+                            h_hi,
+                            D,
+                            R,
+                            self.preset,
+                            anchor_dc_slab,
+                            out_dtype=work_dtype,
+                            sink_k=sink_k,
+                            sink_v=sink_v,
+                            blk_to_sink=blk_to_sink,
+                            rotated_space=True,
+                        )
+                    else:
+                        kh_s, vh_s = manifold_dequant_kv_slice(
+                            kv_cache,
+                            block_table_row,
+                            ks,
+                            h_hi,
+                            D,
+                            R,
+                            self.preset,
+                            out_dtype=work_dtype,
+                            sink_k=sink_k,
+                            sink_v=sink_v,
+                            blk_to_sink=blk_to_sink,
+                            rotated_space=True,
+                        )
+                    if not is_anchor_cache:
+                        self._overlay_bp_tail(
+                            kv_cache,
+                            attn_metadata,
+                            req_idx,
+                            cached_len,
+                            kh_s,
+                            vh_s,
+                            layer=layer,
+                            slab_start=ks,
+                        )
+                    k_parts.append(kh_s)
+                    v_parts.append(vh_s)
+                c_lo = max(ks, cached_len)
+                if c_lo < ke:
+                    if cur_k_rot_buf is not None and cur_v_rot_buf is not None:
+                        k_parts.append(cur_k_rot_buf[c_lo - cached_len : ke - cached_len])
+                        v_parts.append(cur_v_rot_buf[c_lo - cached_len : ke - cached_len])
+                    elif is_anchor_cache and anchor_dc_slab is not None:
+                        kc_s, vc_s = manifold_anchor_page_dequant_slice(
+                            kv_cache,
+                            block_table_row,
+                            c_lo,
+                            ke,
+                            D,
+                            R,
+                            self.preset,
+                            anchor_dc_slab,
+                            out_dtype=work_dtype,
+                            sink_k=sink_k,
+                            sink_v=sink_v,
+                            blk_to_sink=blk_to_sink,
+                            rotated_space=True,
+                        )
+                        k_parts.append(kc_s)
+                        v_parts.append(vc_s)
+                    else:
+                        kc_s, vc_s = manifold_dequant_kv_slice(
+                            kv_cache,
+                            block_table_row,
+                            c_lo,
+                            ke,
+                            D,
+                            R,
+                            self.preset,
+                            out_dtype=work_dtype,
+                            sink_k=sink_k,
+                            sink_v=sink_v,
+                            blk_to_sink=blk_to_sink,
+                            rotated_space=True,
+                        )
+                        k_parts.append(kc_s)
+                        v_parts.append(vc_s)
+                if not k_parts:
+                    continue
+                k_chunk = k_parts[0] if len(k_parts) == 1 else torch.cat(k_parts, dim=0)
+                v_chunk = v_parts[0] if len(v_parts) == 1 else torch.cat(v_parts, dim=0)
+
             kc_t = (
-                k_full[ks:ke]
+                k_chunk
                 .to(work_dtype)
                 .transpose(0, 1)
                 .transpose(1, 2)
                 .contiguous()
             )
-            vc_t = v_full[ks:ke].to(work_dtype).transpose(0, 1).contiguous()
+            vc_t = v_chunk.to(work_dtype).transpose(0, 1).contiguous()
             k_pos = torch.arange(ks, ke, device=device)
 
             for qs in range(0, q_len, q_chunk_tokens):
@@ -1510,6 +3540,15 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                     .view(Hk, G, qc_len, ke - ks)
                     * self.scale
                 )
+                if _is_dual_band_active(carrier) and carrier is not None:
+                    dz_db = (
+                        dual_band_carrier_logit_addback_heads(
+                            qr[qs:qe], carrier, ks + pos_off, ke - ks
+                        )
+                        .transpose(0, 1)
+                        .view(Hk, G, qc_len, ke - ks)
+                    )
+                    logits = logits + dz_db * self.scale
                 if not (sw <= 0 and (ke - 1) <= (kv_len - q_len + qs)):
                     mask = k_pos[None, :] <= q_pos[:, None]
                     if sw > 0:
@@ -1543,7 +3582,7 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             .reshape(Hq, q_len, D)
             .transpose(0, 1)
         )
-        if in_rot_space:
+        if in_rot_space and not absorbed_rv:
             out = torch.matmul(
                 out, R.to(device=device, dtype=torch.float32).T.contiguous()
             )
@@ -1566,14 +3605,112 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
         R = PiT if PiT is not None else Pi
         R_q = getattr(layer, "_mkv_R_q", R) if layer is not None else R
 
+        tail_sub_blk = int(getattr(attn_metadata, "tail_sub_blk", _TAIL_SUB_BLK))
+        tail_ring_pages = int(getattr(attn_metadata, "tail_ring_pages", 1))
+        is_anchor_phys = (
+            kv_cache.shape[1] == _ANCHOR_PAGE_SIZE
+            and kv_cache.shape[3]
+            < slot_size(self.head_size, self.preset, block_size=kv_cache.shape[1])
+        )
+        use_anchor16 = (
+            bool(getattr(attn_metadata, "use_anchor_page_16", False))
+            or is_anchor_phys
+        )
+        anchor_dc_slab = (
+            getattr(layer, "_mkv_anchor_dc_slab", None)
+            if (layer is not None and (use_anchor16 or kv_cache.shape[1] == _ANCHOR_PAGE_SIZE))
+            else None
+        )
+        is_anchor_cache = (
+            anchor_dc_slab is not None
+            and kv_cache.shape[1] == _ANCHOR_PAGE_SIZE
+            and (
+                use_anchor16
+                or kv_cache.shape[3] < slot_size(self.head_size, self.preset, block_size=kv_cache.shape[1])
+            )
+        )
+        carrier = self._resolve_dual_band_carrier(layer)
+        pos_off = int(getattr(attn_metadata, "pos_offset", 0))
+        absorbed_rv = is_absorbed_rv_enabled(layer)
+
+        # Pure-GPU zero-host-sync fast path for UNIFORM_BATCH CUDA graph capture (2 <= q_len <= 16).
+        # Must execute BEFORE any .tolist()/.item() host transfers on CUDA metadata tensors!
+        u_qlen_cg = int(getattr(attn_metadata, "uniform_query_len", 0))
+        if (
+            _is_graph_capturing(query.device)
+            and 2 <= u_qlen_cg <= 16
+            and N > 0
+            and (N % u_qlen_cg) == 0
+        ):
+            num_reqs_cg = N // u_qlen_cg
+            R_k_cg = getattr(layer, "_mkv_R_k", R) if layer is not None else R
+            sink_k_cg = getattr(layer, "_mkv_sink_k", None) if layer is not None else None
+            sink_v_cg = getattr(layer, "_mkv_sink_v", None) if layer is not None else None
+            blk_to_sink_cg = getattr(layer, "_mkv_blk_to_sink", None) if layer is not None else None
+            t_bpt_cg = None if is_anchor_cache else getattr(attn_metadata, "tail_blk_table", None)
+            tail_kv_cg = (
+                getattr(layer, "_mkv_local_tail_kv", None)
+                if (layer is not None and getattr(attn_metadata, "use_local_tail", False) and not is_anchor_cache)
+                else None
+            )
+            eff_ring_cg = (
+                max(2, tail_ring_pages)
+                if getattr(attn_metadata, "has_spec_decode", False)
+                else tail_ring_pages
+            )
+            if t_bpt_cg is not None and kv_cache.shape[1] >= tail_sub_blk:
+                manifold_tail_write_verify(
+                    key=key.view(num_reqs_cg, u_qlen_cg, Hk, D),
+                    value=value.view(num_reqs_cg, u_qlen_cg, Hk, D),
+                    kv_cache=kv_cache,
+                    block_table=attn_metadata.block_table[:num_reqs_cg],
+                    seq_lens=attn_metadata.seq_lens[:num_reqs_cg],
+                    R_v=R,
+                    R_k=R_k_cg,
+                    tail_blk_table=t_bpt_cg[:num_reqs_cg],
+                    blk_to_sink=blk_to_sink_cg,
+                    sink_k=sink_k_cg,
+                    sink_v=sink_v_cg,
+                    tail_kv_buf=tail_kv_cg,
+                    tail_sub_blk=tail_sub_blk,
+                    dual_band_carrier=carrier,
+                    pos_offset=pos_off,
+                    absorbed_rv=absorbed_rv,
+                )
+            out_cg = manifold_paged_batched_verify_attention(
+                query=query.view(num_reqs_cg, u_qlen_cg, Hq, D),
+                kv_cache=kv_cache,
+                block_table=attn_metadata.block_table[:num_reqs_cg],
+                seq_lens=attn_metadata.seq_lens[:num_reqs_cg],
+                R_mat=R,
+                preset=self.preset,
+                scale=self.scale,
+                sliding_window=self.sliding_window,
+                sinks=self.sinks,
+                max_seq_len=attn_metadata.max_seq_len,
+                R_q_mat=R_q,
+                exact_sink_k=sink_k_cg,
+                exact_sink_v=sink_v_cg,
+                blk_to_sink=blk_to_sink_cg,
+                tail_blk_table=t_bpt_cg[:num_reqs_cg] if t_bpt_cg is not None else None,
+                tail_kv_buf=tail_kv_cg,
+                tail_sub_blk=tail_sub_blk,
+                tail_ring_pages=eff_ring_cg,
+                anchor_dc_slab=anchor_dc_slab,
+                dual_band_carrier=carrier,
+                pos_offset=pos_off,
+                absorbed_rv=absorbed_rv,
+            )
+            return out_cg.reshape(N, Hq, D)
+
         qsl = (
             attn_metadata.query_start_loc_cpu.tolist()
             if attn_metadata.query_start_loc_cpu is not None
             else attn_metadata.query_start_loc.tolist()
         )
         seq_lens_list = (
-            attn_metadata.seq_lens_cpu.tolist()
-            if attn_metadata.seq_lens_cpu is not None
+            self._exact_seq_lens_list(attn_metadata)
+            if isinstance(attn_metadata, ManifoldMetadata)
             else attn_metadata.seq_lens.tolist()
         )
         num_reqs = len(qsl) - 1
@@ -1594,13 +3731,9 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             with contextlib.suppress(Exception):
                 attn_metadata._mkv_blk0_list = blk0_list  # type: ignore[attr-defined]
 
-        t_bpt_pre_check = (
-            None
-            if getattr(attn_metadata, "has_spec_decode", False)
-            else getattr(attn_metadata, "tail_blk_table", None)
-        )
+        t_bpt_pre_check = None if is_anchor_cache else getattr(attn_metadata, "tail_blk_table", None)
         has_tail_active = (
-            t_bpt_pre_check is not None and kv_cache.shape[1] >= _TAIL_SUB_BLK
+            t_bpt_pre_check is not None and kv_cache.shape[1] >= tail_sub_blk
         )
         if self.sinks is None and layer is not None:
             sink_items: list[tuple[int, int, int, int]] = []
@@ -1628,7 +3761,14 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                             sink_items.append((qsl[r], cached_r, ns, blk0))
             if sink_items:
                 self._save_exact_sinks_batch(
-                    layer, sink_items, key, value, kv_cache.shape[0]
+                    layer,
+                    sink_items,
+                    key,
+                    value,
+                    kv_cache.shape[0],
+                    dual_band_carrier=carrier,
+                    pos_offset=pos_off,
+                    absorbed_rv=absorbed_rv,
                 )
 
         all_first_chunk = all(
@@ -1642,9 +3782,10 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             and all_first_chunk
             and D <= 256
         ):
-            self._update_prefill_tail(
-                layer, key, value, kv_cache, attn_metadata, qsl, seq_lens_list, R
-            )
+            if not is_anchor_cache:
+                self._update_prefill_tail(
+                    layer, key, value, kv_cache, attn_metadata, qsl, seq_lens_list, R
+                )
             return self._flash_attn_varlen(
                 q=query,
                 k=key,
@@ -1655,20 +3796,13 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                 max_seqlen_k=attn_metadata.max_query_len,
             )
 
-        output = torch.zeros(N, Hq, D, device=query.device, dtype=query.dtype)
         sw = self.sliding_window
         on_gpu = query.is_cuda or getattr(query, "is_xpu", False)
         can_triton = (
             _HAVE_MANIFOLD_TRITON
             and on_gpu
             and (D & (D - 1)) == 0
-            and self.preset.k_bits == self.preset.v_bits
             and (kv_cache.shape[1] % 16 == 0)
-        )
-        has_fa_varlen = (
-            self.fa_version is not None
-            and is_flash_attn_varlen_func_available()
-            and flash_attn_varlen_func is not None
         )
         sink_k = getattr(layer, "_mkv_sink_k", None) if layer is not None else None
         sink_v = getattr(layer, "_mkv_sink_v", None) if layer is not None else None
@@ -1678,12 +3812,98 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
         sink_map: dict[int, int] | None = (
             getattr(layer, "_mkv_blk_to_sink_map", None) if layer is not None else None
         )
-
-        t_bpt_pre = (
-            None
-            if getattr(attn_metadata, "has_spec_decode", False)
-            else getattr(attn_metadata, "tail_blk_table", None)
+        t_bpt_pre = None if is_anchor_cache else getattr(attn_metadata, "tail_blk_table", None)
+        tail_kv_buf = (
+            getattr(layer, "_mkv_local_tail_kv", None)
+            if (
+                layer is not None
+                and getattr(attn_metadata, "use_local_tail", False)
+                and not is_anchor_cache
+            )
+            else None
         )
+
+        # v4 Unified MTP / Speculative Verify Fast Path:
+        # Single batched (B, q_len) _launch_splitk under AttentionCGSupport.UNIFORM_BATCH
+        # with 2-page commit tail ring (zero Python per-req loop, never flushes draft tokens!).
+        u_qlen = int(getattr(attn_metadata, "uniform_query_len", 0))
+        if u_qlen == 0 and num_reqs > 0:
+            q0 = qsl[1] - qsl[0]
+            if 2 <= q0 <= 16 and all((qsl[r + 1] - qsl[r]) == q0 for r in range(num_reqs)):
+                u_qlen = q0
+        if (
+            2 <= u_qlen <= 16
+            and num_reqs > 0
+            and N == num_reqs * u_qlen
+            and all(seq_lens_list[r] > u_qlen for r in range(num_reqs))
+        ):
+            R_k = getattr(layer, "_mkv_R_k", R) if layer is not None else R
+            eff_ring_pages = max(2, tail_ring_pages) if getattr(attn_metadata, "has_spec_decode", False) else tail_ring_pages
+            # In eager stock vLLM spec-verify, do_kv_cache_update already persisted candidate tokens
+            # directly into kv_cache (so pages crossing boundaries are never lost when vLLM doesn't
+            # invoke commit_accepted); bypass the tail ring during eager spec verify!
+            use_verify_tail = (
+                t_bpt_pre is not None
+                and kv_cache.shape[1] >= tail_sub_blk
+                and not (getattr(attn_metadata, "has_spec_decode", False) and not _is_graph_capturing(query.device))
+            )
+            if use_verify_tail:
+                assert t_bpt_pre is not None
+                manifold_tail_write_verify(
+                    key=key.view(num_reqs, u_qlen, Hk, D),
+                    value=value.view(num_reqs, u_qlen, Hk, D),
+                    kv_cache=kv_cache,
+                    block_table=attn_metadata.block_table[:num_reqs],
+                    seq_lens=attn_metadata.seq_lens[:num_reqs],
+                    R_v=R,
+                    R_k=R_k,
+                    tail_blk_table=t_bpt_pre[:num_reqs],
+                    blk_to_sink=blk_to_sink,
+                    sink_k=sink_k,
+                    sink_v=sink_v,
+                    tail_kv_buf=tail_kv_buf,
+                    tail_sub_blk=tail_sub_blk,
+                    dual_band_carrier=carrier,
+                    pos_offset=pos_off,
+                    absorbed_rv=absorbed_rv,
+                )
+            out_b = manifold_paged_batched_verify_attention(
+                query=query.view(num_reqs, u_qlen, Hq, D),
+                kv_cache=kv_cache,
+                block_table=attn_metadata.block_table[:num_reqs],
+                seq_lens=attn_metadata.seq_lens[:num_reqs],
+                R_mat=R,
+                preset=self.preset,
+                scale=self.scale,
+                sliding_window=sw,
+                sinks=self.sinks,
+                max_seq_len=attn_metadata.max_seq_len,
+                R_q_mat=R_q,
+                exact_sink_k=sink_k,
+                exact_sink_v=sink_v,
+                blk_to_sink=blk_to_sink,
+                tail_blk_table=t_bpt_pre[:num_reqs] if use_verify_tail else None,
+                tail_kv_buf=tail_kv_buf if use_verify_tail else None,
+                tail_sub_blk=tail_sub_blk,
+                tail_ring_pages=eff_ring_pages,
+                anchor_dc_slab=anchor_dc_slab,
+                dual_band_carrier=carrier,
+                pos_offset=pos_off,
+                absorbed_rv=absorbed_rv,
+            )
+            return out_b.reshape(N, Hq, D)
+
+        output = torch.zeros(N, Hq, D, device=query.device, dtype=query.dtype)
+        has_fa_varlen = (
+            self.fa_version is not None
+            and is_flash_attn_varlen_func_available()
+            and flash_attn_varlen_func is not None
+        )
+        use_legacy_scratch = os.environ.get(
+            "VLLM_MANIFOLD_USE_SCRATCH_PREFILL", ""
+        ).strip().lower() in ("1", "true", "yes")
+        R_k = getattr(layer, "_mkv_R_k", R) if layer is not None else R
+
         tail_updated: set[int] = set()
         for r in range(num_reqs):
             s, e = qsl[r], qsl[r + 1]
@@ -1711,7 +3931,7 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                 if (
                     t_bpt_pre is not None
                     and r < t_bpt_pre.shape[0]
-                    and kv_cache.shape[1] >= _TAIL_SUB_BLK
+                    and kv_cache.shape[1] >= tail_sub_blk
                 ):
                     self._update_prefill_tail(
                         layer,
@@ -1742,81 +3962,91 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                     exact_sink_v=sink_v,
                     blk_to_sink=blk_to_sink,
                     tail_blk_table=r_tbt,
-                    tail_kv_buf=(
-                        getattr(layer, "_mkv_local_tail_kv", None)
-                        if (
-                            layer is not None
-                            and getattr(attn_metadata, "use_local_tail", False)
-                        )
-                        else None
-                    ),
+                    tail_kv_buf=tail_kv_buf,
+                    tail_sub_blk=tail_sub_blk,
+                    tail_ring_pages=tail_ring_pages,
+                    anchor_dc_slab=anchor_dc_slab,
+                    dual_band_carrier=carrier,
+                    pos_offset=pos_off,
+                    absorbed_rv=absorbed_rv,
                 )
             elif (
                 can_triton
+                and not use_legacy_scratch
+                and q_len < kv_len
+            ):
+                # v4 Direct compressed-history prefill/append (zero BF16 HBM scratch unpack!)
+                r_tbr = (
+                    t_bpt_pre[r]
+                    if (
+                        t_bpt_pre is not None
+                        and r < t_bpt_pre.shape[0]
+                        and kv_cache.shape[1] >= tail_sub_blk
+                    )
+                    else None
+                )
+                if r_tbr is not None and getattr(attn_metadata, "use_local_tail", False):
+                    prev_s = int(r_tbr[1].item()) if r_tbr.numel() > 1 else 0
+                    r_tbr = r_tbr[1:2] if prev_s > 0 else r_tbr[0:1]
+                cur_rot = (
+                    (prefill_rot[0][s:e], prefill_rot[1][s:e])
+                    if prefill_rot is not None
+                    else None
+                )
+                out_r = manifold_paged_compressed_prefill_attention(
+                    query=query[s:e],
+                    key_cur=key[s:e],
+                    value_cur=value[s:e],
+                    kv_cache=kv_cache,
+                    block_table_row=attn_metadata.block_table[r],
+                    kv_len=kv_len,
+                    R_mat=R,
+                    preset=self.preset,
+                    scale=self.scale,
+                    sliding_window=sw,
+                    sinks=self.sinks,
+                    R_q_mat=R_q,
+                    R_k_mat=R_k,
+                    exact_sink_k=sink_k,
+                    exact_sink_v=sink_v,
+                    blk_to_sink=blk_to_sink,
+                    tail_blk_row=r_tbr,
+                    tail_kv_buf=tail_kv_buf,
+                    tail_sub_blk=tail_sub_blk,
+                    anchor_dc_slab=anchor_dc_slab,
+                    prefill_rot=cur_rot,
+                    dual_band_carrier=carrier,
+                    pos_offset=pos_off,
+                    absorbed_rv=absorbed_rv,
+                )
+            elif (
+                can_triton
+                and use_legacy_scratch
+                and not is_anchor_cache
+                and not _is_dual_band_active(carrier)
                 and has_fa_varlen
                 and self.sinks is None
                 and (sw is None or sw <= 0)
                 and q_len < kv_len
             ):
-                k_rot, v_rot = _get_scratch_kv(query.device, kv_len, Hk, D)
+                # Bounded-slab online-softmax chunk-and-merge legacy FlashAttn fallback:
+                # NEVER allocates > slab_cap (<= min(max_num_batched_tokens, 4096)) tokens!
+                meta_slab = int(getattr(attn_metadata, "dequant_slab_tokens", 0) or 0)
+                slab_cap = resolve_dequant_slab_tokens(
+                    max_num_batched_tokens=(meta_slab if meta_slab > 0 else None),
+                    block_size=kv_cache.shape[1],
+                )
                 cached_len = kv_len - q_len
-                if cached_len > 0:
-                    r_sink_slot: int | None = None
-                    if sink_k is not None and sink_v is not None:
-                        if sink_map is not None and blk0_list is not None:
-                            r_sink_slot = sink_map.get(int(blk0_list[r]), -1)
-                        elif blk_to_sink is None:
-                            r_sink_slot = -1
-                    manifold_unpack_paged_to_bf16(
-                        kv_cache=kv_cache,
-                        block_table_row=attn_metadata.block_table[r],
-                        kv_len=cached_len,
-                        head_dim=D,
-                        preset=self.preset,
-                        k_out=k_rot[:cached_len],
-                        v_out=v_rot[:cached_len],
-                        sink_k=sink_k,
-                        sink_v=sink_v,
-                        blk_to_sink=blk_to_sink,
-                        sink_slot=r_sink_slot,
-                    )
-                    self._overlay_bp_tail(
-                        kv_cache, attn_metadata, r, cached_len, k_rot, v_rot, layer=layer
-                    )
-
-                cu_q_pairs = getattr(attn_metadata, "_mkv_cu_q_pairs", None)
-                cu_k_pairs = getattr(attn_metadata, "_mkv_cu_k_pairs", None)
-                if cu_q_pairs is None or cu_k_pairs is None:
-                    zeros_r = torch.zeros(
-                        (num_reqs, 1), device=query.device, dtype=torch.int32
-                    )
-                    q_lens_t = (
-                        attn_metadata.query_start_loc[1 : num_reqs + 1]
-                        - attn_metadata.query_start_loc[:num_reqs]
-                    )
-                    cu_q_pairs = torch.cat(
-                        [zeros_r, q_lens_t.to(torch.int32).unsqueeze(1)], dim=1
-                    )
-                    cu_k_pairs = torch.cat(
-                        [
-                            zeros_r,
-                            attn_metadata.seq_lens[:num_reqs]
-                            .to(torch.int32)
-                            .unsqueeze(1),
-                        ],
-                        dim=1,
-                    )
-                    with contextlib.suppress(Exception):
-                        attn_metadata._mkv_cu_q_pairs = cu_q_pairs  # type: ignore[attr-defined]
-                        attn_metadata._mkv_cu_k_pairs = cu_k_pairs  # type: ignore[attr-defined]
+                r_sink_slot: int | None = None
+                if sink_k is not None and sink_v is not None:
+                    if sink_map is not None and blk0_list is not None:
+                        r_sink_slot = sink_map.get(int(blk0_list[r]), -1)
+                    elif blk_to_sink is None:
+                        r_sink_slot = -1
 
                 if prefill_rot is not None:
-                    k_rot[cached_len:kv_len].copy_(
-                        prefill_rot[0][s:e].to(torch.bfloat16)
-                    )
-                    v_rot[cached_len:kv_len].copy_(
-                        prefill_rot[1][s:e].to(torch.bfloat16)
-                    )
+                    k_cur_bf16 = prefill_rot[0][s:e].to(torch.bfloat16)
+                    v_cur_bf16 = prefill_rot[1][s:e].to(torch.bfloat16)
                 else:
                     R_v_bf16 = (
                         getattr(layer, "_mkv_R_v_bf16", None)
@@ -1834,11 +4064,11 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                         R_k_bf16 = (
                             getattr(layer, "_mkv_R_k", R) if layer is not None else R
                         ).to(device=query.device, dtype=torch.bfloat16)
-                    k_rot[cached_len:kv_len].copy_(
-                        torch.matmul(key[s:e].to(torch.bfloat16), R_k_bf16)
-                    )
-                    v_rot[cached_len:kv_len].copy_(
-                        torch.matmul(value[s:e].to(torch.bfloat16), R_v_bf16)
+                    k_cur_bf16 = torch.matmul(key[s:e].to(torch.bfloat16), R_k_bf16)
+                    v_cur_bf16 = (
+                        value[s:e].to(torch.bfloat16)
+                        if absorbed_rv
+                        else torch.matmul(value[s:e].to(torch.bfloat16), R_v_bf16)
                     )
 
                 R_q_bf16 = (
@@ -1846,30 +4076,201 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                 )
                 if R_q_bf16 is None:
                     R_q_bf16 = R_q.to(device=query.device, dtype=torch.bfloat16)
-                R_vT_bf16 = (
-                    getattr(layer, "_mkv_R_vT_bf16", None)
-                    if layer is not None
-                    else None
-                )
-                if R_vT_bf16 is None:
-                    R_vT_bf16 = R.to(
-                        device=query.device, dtype=torch.bfloat16
-                    ).T.contiguous()
                 q_rot = torch.matmul(query[s:e].to(torch.bfloat16), R_q_bf16)
                 assert self.fa_version is not None
-                out_rot = flash_attn_varlen_func(
-                    q_rot,
-                    k_rot,
-                    v_rot,
-                    max_seqlen_q=q_len,
-                    cu_seqlens_q=cu_q_pairs[r],
-                    max_seqlen_k=kv_len,
-                    cu_seqlens_k=cu_k_pairs[r],
-                    softmax_scale=self.scale,
-                    causal=True,
-                    fa_version=self.fa_version,
-                )
-                out_r = torch.matmul(out_rot, R_vT_bf16).to(query.dtype)
+                cu_q_1 = torch.tensor([0, q_len], device=query.device, dtype=torch.int32)
+
+                if kv_len <= slab_cap:
+                    k_rot, v_rot = _get_scratch_kv(
+                        query.device, kv_len, Hk, D, max_slab_tokens=slab_cap
+                    )
+                    if cached_len > 0:
+                        manifold_unpack_paged_to_bf16(
+                            kv_cache=kv_cache,
+                            block_table_row=attn_metadata.block_table[r],
+                            kv_len=cached_len,
+                            head_dim=D,
+                            preset=self.preset,
+                            k_out=k_rot[:cached_len],
+                            v_out=v_rot[:cached_len],
+                            sink_k=sink_k,
+                            sink_v=sink_v,
+                            blk_to_sink=blk_to_sink,
+                            sink_slot=r_sink_slot,
+                            start_pos=0,
+                        )
+                        self._overlay_bp_tail(
+                            kv_cache, attn_metadata, r, cached_len, k_rot, v_rot, layer=layer
+                        )
+                    k_rot[cached_len:kv_len].copy_(k_cur_bf16)
+                    v_rot[cached_len:kv_len].copy_(v_cur_bf16)
+                    cu_k_1 = torch.tensor([0, kv_len], device=query.device, dtype=torch.int32)
+                    out_rot = flash_attn_varlen_func(
+                        q_rot,
+                        k_rot,
+                        v_rot,
+                        max_seqlen_q=q_len,
+                        cu_seqlens_q=cu_q_1,
+                        max_seqlen_k=kv_len,
+                        cu_seqlens_k=cu_k_1,
+                        softmax_scale=self.scale,
+                        causal=True,
+                        fa_version=self.fa_version,
+                    )
+                    if absorbed_rv:
+                        out_r = out_rot.to(query.dtype)
+                    else:
+                        R_vT_bf16 = (
+                            getattr(layer, "_mkv_R_vT_bf16", None)
+                            if layer is not None
+                            else None
+                        )
+                        if R_vT_bf16 is None:
+                            R_vT_bf16 = R.to(
+                                device=query.device, dtype=torch.bfloat16
+                            ).T.contiguous()
+                        out_r = torch.matmul(out_rot, R_vT_bf16).to(query.dtype)
+                else:
+                    # Multi-slab online-softmax chunk-and-merge over compressed history slabs!
+                    out_rot_merged: torch.Tensor | None = None
+                    try:
+                        out_acc = torch.zeros(
+                            (q_len, Hq, D), device=query.device, dtype=torch.float32
+                        )
+                        lse_acc = torch.full(
+                            (q_len, Hq), float("-inf"), device=query.device, dtype=torch.float32
+                        )
+
+                        def _merge_lse(o_j: torch.Tensor, lse_j: torch.Tensor) -> None:
+                            nonlocal out_acc, lse_acc
+                            # FlashAttn returns head-major softmax_lse [Hq, q_len] (or [1, Hq, q_len]);
+                            # normalize strictly to [q_len, Hq] FP32 (including when q_len == Hq!).
+                            lj = lse_j.float()
+                            if lj.ndim == 3:
+                                lj = lj.squeeze(0)
+                            if lj.shape == (Hq, q_len):
+                                lj = lj.transpose(0, 1)
+                            elif lj.shape != (q_len, Hq):
+                                raise RuntimeError(f"Unexpected LSE shape {tuple(lse_j.shape)}")
+                            oj = o_j.float()
+                            m_new = torch.maximum(lse_acc, lj)
+                            fin = torch.isfinite(m_new)
+                            w_old = torch.where(
+                                fin, torch.exp(lse_acc - m_new), torch.zeros_like(m_new)
+                            )
+                            w_new = torch.where(
+                                fin, torch.exp(lj - m_new), torch.zeros_like(m_new)
+                            )
+                            denom = w_old + w_new
+                            out_acc = (
+                                out_acc * w_old.unsqueeze(-1)
+                                + oj * w_new.unsqueeze(-1)
+                            ) / denom.clamp_min(1e-12).unsqueeze(-1)
+                            lse_acc = torch.where(
+                                fin, m_new + torch.log(denom.clamp_min(1e-38)), m_new
+                            )
+
+                        # 1. History slabs [s0, s1) strictly before query positions -> causal=False
+                        for s0 in range(0, cached_len, slab_cap):
+                            s1 = min(s0 + slab_cap, cached_len)
+                            slen = s1 - s0
+                            k_slab, v_slab = _get_scratch_kv(
+                                query.device, slen, Hk, D, max_slab_tokens=slab_cap
+                            )
+                            manifold_unpack_paged_to_bf16(
+                                kv_cache=kv_cache,
+                                block_table_row=attn_metadata.block_table[r],
+                                kv_len=slen,
+                                head_dim=D,
+                                preset=self.preset,
+                                k_out=k_slab,
+                                v_out=v_slab,
+                                sink_k=sink_k,
+                                sink_v=sink_v,
+                                blk_to_sink=blk_to_sink,
+                                sink_slot=r_sink_slot,
+                                start_pos=s0,
+                            )
+                            self._overlay_bp_tail(
+                                kv_cache,
+                                attn_metadata,
+                                r,
+                                cached_len,
+                                k_slab,
+                                v_slab,
+                                layer=layer,
+                                slab_start=s0,
+                            )
+                            cu_k_s = torch.tensor(
+                                [0, slen], device=query.device, dtype=torch.int32
+                            )
+                            fa_res = flash_attn_varlen_func(
+                                q_rot,
+                                k_slab,
+                                v_slab,
+                                max_seqlen_q=q_len,
+                                cu_seqlens_q=cu_q_1,
+                                max_seqlen_k=slen,
+                                cu_seqlens_k=cu_k_s,
+                                softmax_scale=self.scale,
+                                causal=False,
+                                return_softmax_lse=True,
+                                fa_version=self.fa_version,
+                            )
+                            if not isinstance(fa_res, tuple) or len(fa_res) < 2:
+                                raise TypeError("flash_attn_varlen_func did not return LSE")
+                            _merge_lse(fa_res[0], fa_res[1])
+
+                        # 2. Current chunk [cached_len, kv_len) -> causal=True
+                        cu_k_c = torch.tensor(
+                            [0, q_len], device=query.device, dtype=torch.int32
+                        )
+                        fa_cur = flash_attn_varlen_func(
+                            q_rot,
+                            k_cur_bf16,
+                            v_cur_bf16,
+                            max_seqlen_q=q_len,
+                            cu_seqlens_q=cu_q_1,
+                            max_seqlen_k=q_len,
+                            cu_seqlens_k=cu_k_c,
+                            softmax_scale=self.scale,
+                            causal=True,
+                            return_softmax_lse=True,
+                            fa_version=self.fa_version,
+                        )
+                        if not isinstance(fa_cur, tuple) or len(fa_cur) < 2:
+                            raise TypeError("flash_attn_varlen_func did not return LSE")
+                        _merge_lse(fa_cur[0], fa_cur[1])
+                        out_rot_merged = out_acc
+                    except (TypeError, RuntimeError):
+                        out_rot_merged = None
+
+                    if out_rot_merged is not None:
+                        if absorbed_rv:
+                            out_r = out_rot_merged.to(query.dtype)
+                        else:
+                            R_vT_f32 = R.to(
+                                device=query.device, dtype=torch.float32
+                            ).T.contiguous()
+                            out_r = torch.matmul(out_rot_merged, R_vT_f32).to(query.dtype)
+                    else:
+                        out_r = self._streaming_tiled_attention(
+                            qr=query[s:e].float(),
+                            kv_len=kv_len,
+                            q_len=q_len,
+                            k_source=None,
+                            v_source=None,
+                            kv_cache=kv_cache,
+                            block_table_row=attn_metadata.block_table[r],
+                            R=R,
+                            kv_chunk_tokens=slab_cap,
+                            layer=layer,
+                            attn_metadata=attn_metadata,
+                            req_idx=r,
+                            cur_k=key[s:e],
+                            cur_v=value[s:e],
+                            cur_rot=(k_cur_bf16, v_cur_bf16),
+                        ).to(query.dtype)
             else:
                 out_r = self._streaming_tiled_attention(
                     qr=query[s:e].float(),
@@ -1880,25 +4281,34 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                     kv_cache=kv_cache,
                     block_table_row=attn_metadata.block_table[r],
                     R=R,
+                    kv_chunk_tokens=int(
+                        getattr(attn_metadata, "dequant_slab_tokens", _DEFAULT_DEQUANT_SLAB_TOKENS)
+                    ),
                     layer=layer,
                     attn_metadata=attn_metadata,
                     req_idx=r,
                     cur_k=key[s:e],
                     cur_v=value[s:e],
+                    cur_rot=(
+                        (prefill_rot[0][s:e], prefill_rot[1][s:e])
+                        if prefill_rot is not None
+                        else None
+                    ),
                 ).to(query.dtype)
             output[s:e] = out_r
 
-        self._update_prefill_tail(
-            layer,
-            key,
-            value,
-            kv_cache,
-            attn_metadata,
-            qsl,
-            seq_lens_list,
-            R,
-            skip_reqs=tail_updated,
-        )
+        if not is_anchor_cache:
+            self._update_prefill_tail(
+                layer,
+                key,
+                value,
+                kv_cache,
+                attn_metadata,
+                qsl,
+                seq_lens_list,
+                R,
+                skip_reqs=tail_updated,
+            )
         return output
 
 
@@ -1928,6 +4338,71 @@ class ManifoldS4D2B2BBackend(ManifoldAttentionBackend):
         return kv_cache_dtype == "manifold_s4d_2b2b"
 
 
+class Manifold3B2BBackend(ManifoldAttentionBackend):
+    supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = ["manifold_3b2b"]
+    _preset_name: ClassVar[str | None] = "manifold_3b2b"
+
+    @staticmethod
+    def get_name() -> str:
+        return "MANIFOLD_3B2B"
+
+    @classmethod
+    def supports_kv_cache_dtype(cls, kv_cache_dtype: CacheDType | None) -> bool:
+        return kv_cache_dtype == "manifold_3b2b"
+
+
+class Manifold3B3BBackend(ManifoldAttentionBackend):
+    supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = ["manifold_3b3b"]
+    _preset_name: ClassVar[str | None] = "manifold_3b3b"
+
+    @staticmethod
+    def get_name() -> str:
+        return "MANIFOLD_3B3B"
+
+    @classmethod
+    def supports_kv_cache_dtype(cls, kv_cache_dtype: CacheDType | None) -> bool:
+        return kv_cache_dtype == "manifold_3b3b"
+
+
+class Manifold4B2BBackend(ManifoldAttentionBackend):
+    supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = ["manifold_4b2b"]
+    _preset_name: ClassVar[str | None] = "manifold_4b2b"
+
+    @staticmethod
+    def get_name() -> str:
+        return "MANIFOLD_4B2B"
+
+    @classmethod
+    def supports_kv_cache_dtype(cls, kv_cache_dtype: CacheDType | None) -> bool:
+        return kv_cache_dtype == "manifold_4b2b"
+
+
+class Manifold4BS4D2BBackend(ManifoldAttentionBackend):
+    supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = ["manifold_4b_s4d2b"]
+    _preset_name: ClassVar[str | None] = "manifold_4b_s4d2b"
+
+    @staticmethod
+    def get_name() -> str:
+        return "MANIFOLD_4B_S4D2B"
+
+    @classmethod
+    def supports_kv_cache_dtype(cls, kv_cache_dtype: CacheDType | None) -> bool:
+        return kv_cache_dtype == "manifold_4b_s4d2b"
+
+
+class Manifold4B3BBackend(ManifoldAttentionBackend):
+    supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = ["manifold_4b3b"]
+    _preset_name: ClassVar[str | None] = "manifold_4b3b"
+
+    @staticmethod
+    def get_name() -> str:
+        return "MANIFOLD_4B3B"
+
+    @classmethod
+    def supports_kv_cache_dtype(cls, kv_cache_dtype: CacheDType | None) -> bool:
+        return kv_cache_dtype == "manifold_4b3b"
+
+
 class Manifold4B4BBackend(ManifoldAttentionBackend):
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = ["manifold_4b4b"]
     _preset_name: ClassVar[str | None] = "manifold_4b4b"
@@ -1939,6 +4414,19 @@ class Manifold4B4BBackend(ManifoldAttentionBackend):
     @classmethod
     def supports_kv_cache_dtype(cls, kv_cache_dtype: CacheDType | None) -> bool:
         return kv_cache_dtype == "manifold_4b4b"
+
+
+class Manifold5B4BFP16Backend(ManifoldAttentionBackend):
+    supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = ["manifold_5b4b_fp16"]
+    _preset_name: ClassVar[str | None] = "manifold_5b4b_fp16"
+
+    @staticmethod
+    def get_name() -> str:
+        return "MANIFOLD_5B4B_FP16"
+
+    @classmethod
+    def supports_kv_cache_dtype(cls, kv_cache_dtype: CacheDType | None) -> bool:
+        return kv_cache_dtype == "manifold_5b4b_fp16"
 
 
 class Manifold5B5BFP16Backend(ManifoldAttentionBackend):
@@ -1957,6 +4445,12 @@ class Manifold5B5BFP16Backend(ManifoldAttentionBackend):
 MANIFOLD_BACKEND_CLASSES: dict[str, type[ManifoldAttentionBackend]] = {
     "manifold_2b2b": Manifold2B2BBackend,
     "manifold_s4d_2b2b": ManifoldS4D2B2BBackend,
+    "manifold_3b2b": Manifold3B2BBackend,
+    "manifold_3b3b": Manifold3B3BBackend,
+    "manifold_4b2b": Manifold4B2BBackend,
+    "manifold_4b_s4d2b": Manifold4BS4D2BBackend,
+    "manifold_4b3b": Manifold4B3BBackend,
     "manifold_4b4b": Manifold4B4BBackend,
+    "manifold_5b4b_fp16": Manifold5B4BFP16Backend,
     "manifold_5b5b_fp16": Manifold5B5BFP16Backend,
 }

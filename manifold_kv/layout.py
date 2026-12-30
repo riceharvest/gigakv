@@ -81,8 +81,17 @@ __all__ = [
     "NUM_EXACT_SINKS",
     "SCALE_BYTES",
     "SUB_BLOCK",
+    "TIER_K4V4",
+    "TIER_K4V2",
+    "TIER_K2V2",
+    "CausalAnchorConfig",
+    "MLALayoutConfig",
     "ManifoldKVConfig",
+    "NestedLayoutConfig",
     "PRESETS",
+    "StateTierLayoutConfig",
+    "NoPEHighGainPolicy",
+    "detect_nope_high_gain_sensitivity",
     "bytes_per_head_per_token",
     "dc_subblock_size",
     "get_preset",
@@ -105,6 +114,11 @@ NUM_EXACT_SINKS = 4     # positions 0..3 stay exact BF16 in the serving layer
 SCALE_BYTES = 2         # FP16 magnitude + 1 sign-bit DC gate
 DEFAULT_HEAD_DIM = 128
 SUPPORTED_BITS = (1, 2, 3, 4, 5)
+
+# Manifold-Nested (2-plane S4D-2b + S4D-2b) precision tiers
+TIER_K4V4 = 0  # Plane 0 + Plane 1-K + Plane 1-V (144 B/h/t at D=128)
+TIER_K4V2 = 1  # Plane 0 + Plane 1-K             (110 B/h/t at D=128)
+TIER_K2V2 = 2  # Plane 0 only                    ( 76 B/h/t at D=128)
 
 
 @dataclass(frozen=True)
@@ -147,6 +161,8 @@ class ManifoldKVConfig:
     k_unbiased: bool = True
     v_unbiased: bool = False
     rotation_seed: int = 1337
+    k_use_s4d: bool = False
+    v_use_s4d: bool = False
 
     def __post_init__(self) -> None:
         for field_name, bits in (("k_bits", self.k_bits), ("v_bits", self.v_bits)):
@@ -155,6 +171,10 @@ class ManifoldKVConfig:
                     f"{field_name}={bits} unsupported; ManifoldKV v2 supports "
                     f"{SUPPORTED_BITS}"
                 )
+        if self.k_use_s4d and self.k_bits != 2:
+            raise ValueError(f"k_use_s4d requires k_bits=2, got {self.k_bits}")
+        if self.v_use_s4d and self.v_bits != 2:
+            raise ValueError(f"v_use_s4d requires v_bits=2, got {self.v_bits}")
         D = self.head_dim
         if D < 8 or (D & (D - 1)) != 0:
             raise ValueError(f"head_dim must be a power of two >= 8, got {D}")
@@ -163,6 +183,11 @@ class ManifoldKVConfig:
             raise ValueError(f"sub_block must be a power of two, got {sb}")
         if self.name != self.name.lower():
             raise ValueError(f"preset name must be lower case, got {self.name!r}")
+
+    @property
+    def uses_s4d(self) -> bool:
+        """True if either Key or Value plane uses Signed-4D 16-shape (S4D-2b)."""
+        return bool(self.k_use_s4d or self.v_use_s4d)
 
     # ---------------------------------------------------------------- geometry
     @property
@@ -268,10 +293,15 @@ PRESETS: Dict[str, ManifoldKVConfig] = {
     "manifold_1b1b": ManifoldKVConfig("manifold_1b1b", 1, 1),
     "manifold_2b1b": ManifoldKVConfig("manifold_2b1b", 2, 1),
     "manifold_2b2b": ManifoldKVConfig("manifold_2b2b", 2, 2),
-    "manifold_s4d_2b2b": ManifoldKVConfig("manifold_s4d_2b2b", 2, 2),
+    "manifold_s4d_2b2b": ManifoldKVConfig(
+        "manifold_s4d_2b2b", 2, 2, k_use_s4d=True, v_use_s4d=True
+    ),
     "manifold_3b2b": ManifoldKVConfig("manifold_3b2b", 3, 2),
     "manifold_3b3b": ManifoldKVConfig("manifold_3b3b", 3, 3),
     "manifold_4b2b": ManifoldKVConfig("manifold_4b2b", 4, 2),
+    "manifold_4b_s4d2b": ManifoldKVConfig(
+        "manifold_4b_s4d2b", 4, 2, k_use_s4d=False, v_use_s4d=True
+    ),
     "manifold_4b3b": ManifoldKVConfig("manifold_4b3b", 4, 3),
     "manifold_4b4b": ManifoldKVConfig("manifold_4b4b", 4, 4),
     "manifold_5b4b_fp16": ManifoldKVConfig("manifold_5b4b_fp16", 5, 4),
@@ -508,3 +538,371 @@ pack_codes = pack_indices
 def unpack_codes(buf: torch.Tensor, bits: int, head_dim: int = DEFAULT_HEAD_DIM) -> torch.Tensor:
     """Deprecated alias of :func:`unpack_indices` with the v1 argument order."""
     return unpack_indices(buf, bits, count=int(head_dim))
+
+
+# ---------------------------------------------------------------------------
+# ManifoldKV v4 Layouts: Causal Anchor-Page (P=16), Manifold-Nested (2-Plane),
+# Weight-Absorbed MLA, and StateTier INT8 Recurrent Checkpoints
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class CausalAnchorConfig:
+    """P1 Causal Anchor-Page DC geometry (default ``P=16, M=4``).
+
+    Every physical page in the KV pool is 100% homogeneous and stores ONLY
+    ``(k_codes, v_codes, k_sc, v_sc)`` for ``page_size`` tokens. Every
+    ``macro_period``-th logical page (``page_idx % macro_period == 0``) is an
+    *anchor page* whose rotated FP16 DC mean ``(k_mu, v_mu)`` is computed
+    strictly from its own non-sink tokens and stored in a tiny fixed DC sideband
+    slab (``4 * D`` B per anchor page). Follower pages causally inherit the
+    anchor DC mean gated by bit-15 ``g_t``, achieving exact ``4 * D / (P * M)``
+    DC amortization (4 B/h/t at ``D=128, P=16, M=4``) and 100% APC prefix
+    invariance at ``P``-token granularity.
+    """
+
+    head_dim: int = DEFAULT_HEAD_DIM
+    k_bits: int = 2
+    v_bits: int = 2
+    page_size: int = 16
+    macro_period: int = 4
+    k_use_s4d: bool = False
+    v_use_s4d: bool = False
+    num_exact_sinks: int = NUM_EXACT_SINKS
+    use_dc_gate: bool = True
+    use_proj_exact: bool = True
+    v_use_proj_exact: bool = False
+    rotation_seed: int = 1337
+
+    def __post_init__(self) -> None:
+        for fname, bits in (("k_bits", self.k_bits), ("v_bits", self.v_bits)):
+            if bits not in SUPPORTED_BITS:
+                raise ValueError(f"{fname}={bits} unsupported; expected {SUPPORTED_BITS}")
+        if self.k_use_s4d and self.k_bits != 2:
+            raise ValueError(f"k_use_s4d requires k_bits=2, got {self.k_bits}")
+        if self.v_use_s4d and self.v_bits != 2:
+            raise ValueError(f"v_use_s4d requires v_bits=2, got {self.v_bits}")
+        if self.head_dim < 8 or (self.head_dim & (self.head_dim - 1)) != 0:
+            raise ValueError(f"head_dim must be a power of two >= 8, got {self.head_dim}")
+        if self.page_size < 1 or (self.page_size & (self.page_size - 1)) != 0:
+            raise ValueError(f"page_size must be a power of two, got {self.page_size}")
+        if self.macro_period < 1:
+            raise ValueError(f"macro_period must be >= 1, got {self.macro_period}")
+
+    @classmethod
+    def from_preset(
+        cls,
+        preset: "ManifoldKVConfig | str",
+        page_size: int = 16,
+        macro_period: int = 4,
+    ) -> "CausalAnchorConfig":
+        cfg = get_preset(preset) if isinstance(preset, str) else preset
+        return cls(
+            head_dim=cfg.head_dim,
+            k_bits=cfg.k_bits,
+            v_bits=cfg.v_bits,
+            page_size=page_size,
+            macro_period=macro_period,
+            k_use_s4d=cfg.k_use_s4d,
+            v_use_s4d=cfg.v_use_s4d,
+            num_exact_sinks=cfg.num_exact_sinks,
+            use_dc_gate=cfg.use_dc_gate,
+            use_proj_exact=cfg.use_proj_exact,
+            v_use_proj_exact=cfg.v_use_proj_exact,
+            rotation_seed=cfg.rotation_seed,
+        )
+
+    @property
+    def k_pack_bytes(self) -> int:
+        return (self.head_dim * self.k_bits) // 8
+
+    @property
+    def v_pack_bytes(self) -> int:
+        return (self.head_dim * self.v_bits) // 8
+
+    @property
+    def dc_slab_bytes(self) -> int:
+        """Bytes of one anchor DC entry per head (FP16 ``k_mu`` + ``v_mu``)."""
+        return 4 * self.head_dim
+
+    def page_payload_layout(self) -> Dict[str, Tuple[int, int]]:
+        """Byte ``[start, end)`` offsets inside ONE homogeneous ``(phys_page, kv_head)`` buffer."""
+        P = self.page_size
+        o = 0
+        out: Dict[str, Tuple[int, int]] = {}
+        for name, sz in (
+            ("k_codes", P * self.k_pack_bytes),
+            ("v_codes", P * self.v_pack_bytes),
+            ("k_sc", P * SCALE_BYTES),
+            ("v_sc", P * SCALE_BYTES),
+        ):
+            out[name] = (o, o + sz)
+            o += sz
+        out["total"] = (0, o)
+        return out
+
+    @property
+    def page_bytes(self) -> int:
+        """Bytes per head of one homogeneous physical page (excluding anchor DC slab)."""
+        return self.page_payload_layout()["total"][1]
+
+    @property
+    def bytes_per_head_per_token(self) -> float:
+        """Exact amortized wire rate including the anchor DC slab."""
+        per_tok = self.k_pack_bytes + self.v_pack_bytes + 2 * SCALE_BYTES
+        dc_amort = float(self.dc_slab_bytes) / float(self.page_size * self.macro_period)
+        return float(per_tok) + dc_amort
+
+    @property
+    def compression_ratio(self) -> float:
+        return (4.0 * self.head_dim) / self.bytes_per_head_per_token
+
+    def anchor_page_index(self, logical_page_idx: int) -> int:
+        """Causal ancestor anchor page index ``<= logical_page_idx``."""
+        if logical_page_idx < 0:
+            raise ValueError(f"logical_page_idx must be >= 0, got {logical_page_idx}")
+        return (logical_page_idx // self.macro_period) * self.macro_period
+
+    def is_anchor_page(self, logical_page_idx: int) -> bool:
+        """True iff ``logical_page_idx`` owns an anchor DC entry."""
+        if logical_page_idx < 0:
+            raise ValueError(f"logical_page_idx must be >= 0, got {logical_page_idx}")
+        return (logical_page_idx % self.macro_period) == 0
+
+
+@dataclass(frozen=True)
+class NestedLayoutConfig:
+    """P2 Native 2-plane ``Manifold-Nested`` (``S4D-2b + S4D-2b``) layout.
+
+    Plane 0 is wire-identical to ``manifold_s4d_2b2b`` (76 B/h/t at ``D=128, B=64``).
+    Plane 1-K and Plane 1-V live in physically separable buffers (34 B/h/t each),
+    enabling O(1) in-place 3-tier demotion:
+      - ``TIER_K4V4 (0)``: 144 B/h/t (3.556x)
+      - ``TIER_K4V2 (1)``: 110 B/h/t (4.655x, frees Plane 1-V)
+      - ``TIER_K2V2 (2)``:  76 B/h/t (6.737x, frees Plane 1-K & 1-V)
+    """
+
+    head_dim: int = DEFAULT_HEAD_DIM
+    sub_block: int = SUB_BLOCK
+    num_exact_sinks: int = NUM_EXACT_SINKS
+    use_dc_gate: bool = True
+    rotation_seed: int = 1337
+
+    def __post_init__(self) -> None:
+        if self.head_dim < 8 or (self.head_dim & (self.head_dim - 1)) != 0:
+            raise ValueError(f"head_dim must be a power of two >= 8, got {self.head_dim}")
+        if self.sub_block < 1 or (self.sub_block & (self.sub_block - 1)) != 0:
+            raise ValueError(f"sub_block must be a power of two, got {self.sub_block}")
+
+    @property
+    def s4d_row_bytes(self) -> int:
+        return self.head_dim // 4
+
+    def plane0_layout(self) -> Dict[str, Tuple[int, int]]:
+        """Byte offsets inside one Plane-0 ``(sub_block, head)`` buffer."""
+        B = self.sub_block
+        D = self.head_dim
+        row = self.s4d_row_bytes
+        o = 0
+        out: Dict[str, Tuple[int, int]] = {}
+        for name, sz in (
+            ("k_codes0", B * row),
+            ("v_codes0", B * row),
+            ("k_sc0", B * SCALE_BYTES),
+            ("v_sc0", B * SCALE_BYTES),
+            ("k_mu", 2 * D),
+            ("v_mu", 2 * D),
+        ):
+            out[name] = (o, o + sz)
+            o += sz
+        out["total"] = (0, o)
+        return out
+
+    def plane1_side_layout(self) -> Dict[str, Tuple[int, int]]:
+        """Byte offsets inside one separable Plane-1-K or Plane-1-V buffer."""
+        B = self.sub_block
+        row = self.s4d_row_bytes
+        o = 0
+        out: Dict[str, Tuple[int, int]] = {}
+        for name, sz in (
+            ("codes1", B * row),
+            ("sc1", B * SCALE_BYTES),
+        ):
+            out[name] = (o, o + sz)
+            o += sz
+        out["total"] = (0, o)
+        return out
+
+    @property
+    def plane0_bytes(self) -> int:
+        return self.plane0_layout()["total"][1]
+
+    @property
+    def plane1_side_bytes(self) -> int:
+        return self.plane1_side_layout()["total"][1]
+
+    def bytes_per_head_per_token(self, tier: int = TIER_K4V4) -> float:
+        """Exact wire rate at the given precision tier (``0=K4V4, 1=K4V2, 2=K2V2``)."""
+        p0 = float(self.plane0_bytes) / float(self.sub_block)
+        p1 = float(self.plane1_side_bytes) / float(self.sub_block)
+        if tier == TIER_K4V4:
+            return p0 + 2.0 * p1
+        if tier == TIER_K4V2:
+            return p0 + p1
+        if tier == TIER_K2V2:
+            return p0
+        raise ValueError(f"unknown nested tier {tier!r}; expected 0 (K4V4), 1 (K4V2), or 2 (K2V2)")
+
+    def compression_ratio(self, tier: int = TIER_K4V4) -> float:
+        return (4.0 * self.head_dim) / self.bytes_per_head_per_token(tier)
+
+
+@dataclass(frozen=True)
+class MLALayoutConfig:
+    """P3 Weight-Absorbed ``ManifoldKV-MLA`` layout for shared NoPE latent + decoupled RoPE key.
+
+    Default geometry matches DeepSeek-V3/R1/V4 & Kimi-K3:
+      - Shared latent ``c_KV`` in ``R^512`` (NoPE -> 0 online rotation when absorbed into
+        ``W_DKV, W_UK, W_UV``; 0 Dirichlet attenuation; single per-token FP16 scale ``s_t``
+        compatible with both ``QK^T`` and ``PV``).
+      - Decoupled RoPE key ``k_R`` in ``R^64`` (4-bit ManifoldKV or FP8 E4M3).
+    """
+
+    latent_dim: int = 512
+    rope_dim: int = 64
+    latent_bits: int = 2
+    rope_bits: int = 4
+    sub_block: int = SUB_BLOCK
+    latent_use_s4d: bool = True
+    rope_fp8: bool = False
+    use_dc_gate: bool = True
+    rotation_seed: int = 1337
+
+    def __post_init__(self) -> None:
+        if self.latent_dim < 8 or (self.latent_dim & (self.latent_dim - 1)) != 0:
+            raise ValueError(f"latent_dim must be a power of two >= 8, got {self.latent_dim}")
+        if self.rope_dim < 0 or (self.rope_dim > 0 and self.rope_dim % 8 != 0):
+            raise ValueError(f"rope_dim must be 0 or a multiple of 8, got {self.rope_dim}")
+        if self.latent_bits not in SUPPORTED_BITS:
+            raise ValueError(f"latent_bits={self.latent_bits} unsupported")
+        if self.latent_use_s4d and self.latent_bits != 2:
+            raise ValueError("latent_use_s4d requires latent_bits=2")
+        if not self.rope_fp8 and self.rope_bits not in SUPPORTED_BITS:
+            raise ValueError(f"rope_bits={self.rope_bits} unsupported")
+        if self.sub_block < 1 or (self.sub_block & (self.sub_block - 1)) != 0:
+            raise ValueError(f"sub_block must be a power of two, got {self.sub_block}")
+
+    @property
+    def latent_bytes_per_token(self) -> float:
+        codes = (self.latent_dim * self.latent_bits) // 8
+        dc = (2.0 * self.latent_dim) / float(self.sub_block)
+        return float(codes + SCALE_BYTES) + dc
+
+    @property
+    def rope_bytes_per_token(self) -> float:
+        if self.rope_dim == 0:
+            return 0.0
+        if self.rope_fp8:
+            # FP8 E4M3 payload + 1 FP16 per-token scale
+            return float(self.rope_dim + SCALE_BYTES)
+        codes = (self.rope_dim * self.rope_bits) // 8
+        dc = (2.0 * self.rope_dim) / float(self.sub_block)
+        return float(codes + SCALE_BYTES) + dc
+
+    @property
+    def bytes_per_token(self) -> float:
+        """Total compressed MLA KV cache bytes per token across ALL heads."""
+        return self.latent_bytes_per_token + self.rope_bytes_per_token
+
+    @property
+    def bf16_bytes_per_token(self) -> float:
+        return float(2 * (self.latent_dim + self.rope_dim))
+
+    @property
+    def compression_ratio(self) -> float:
+        return self.bf16_bytes_per_token / self.bytes_per_token
+
+
+@dataclass(frozen=True)
+class StateTierLayoutConfig:
+    """P3 ``StateTier`` (arXiv:2612.07603) resting INT8 GDN/Mamba recurrent-state checkpoint.
+
+    Active running recurrent states remain in exact FP32/BF16; resting/APC-cached
+    snapshots quantize along the **value axis** to INT8 with per-value-channel FP16
+    scales (``H * D_v * 2`` B), achieving ~4x compression vs FP32 state checkpoints.
+    """
+
+    num_heads: int
+    key_dim: int
+    value_dim: int
+
+    def __post_init__(self) -> None:
+        if self.num_heads < 1 or self.key_dim < 1 or self.value_dim < 1:
+            raise ValueError(
+                f"num_heads/key_dim/value_dim must be >= 1, got "
+                f"({self.num_heads}, {self.key_dim}, {self.value_dim})"
+            )
+
+    @property
+    def fp32_bytes(self) -> int:
+        return 4 * self.num_heads * self.key_dim * self.value_dim
+
+    @property
+    def checkpoint_bytes(self) -> int:
+        """INT8 state payload + FP16 per-value-channel scales."""
+        return self.num_heads * self.key_dim * self.value_dim + 2 * self.num_heads * self.value_dim
+
+    @property
+    def compression_ratio(self) -> float:
+        return float(self.fp32_bytes) / float(self.checkpoint_bytes)
+
+
+@dataclass(frozen=True)
+class NoPEHighGainPolicy:
+    """ManifoldKV v5 NoPE / High-Gain Erasure-Zeroing Guard policy.
+
+    On NoPE layers (``rope_theta == 0``) or high post-QK-norm gain layers
+    (``gain_index = qk_scale_factor^2 * (gqa_ratio / 8) * (128 / head_dim) > 4.0``,
+    e.g., ``Glimmer-1.5-30B`` at ``30x``):
+      - skips fast-band RoPE phase ALU on NoPE layers (``skip_fast_band_phase_alu=True``),
+      - enforces exact erasure-zeroing scales ``s_t*`` / ``c_b*`` (``BitsAreCheap``),
+      - locks global NoPE / high-gain Keys at ``>= 4`` bits (``min_key_bits=4``).
+    """
+
+    is_nope: bool
+    is_high_gain: bool
+    gain_index: float
+    skip_fast_band_phase_alu: bool
+    enforce_erasure_zeroing: bool
+    min_key_bits: int
+    max_demote_tier: int
+
+
+def detect_nope_high_gain_sensitivity(
+    rope_theta: Optional[float],
+    qk_scale_factor: float = 1.0,
+    gqa_ratio: float = 8.0,
+    head_dim: int = DEFAULT_HEAD_DIM,
+    *,
+    high_gain_threshold: float = 4.0,
+) -> NoPEHighGainPolicy:
+    """Compute the ManifoldKV v5 NoPE / High-Gain Erasure-Zeroing policy for a layer.
+
+    ``gain_index = gamma^2 * (gqa_ratio / 8.0) * (128.0 / head_dim)``.
+    """
+    hd = max(1.0, float(head_dim))
+    gamma = float(qk_scale_factor)
+    gqa = max(1.0, float(gqa_ratio))
+    is_nope = rope_theta is not None and float(rope_theta) == 0.0
+    gain_index = (gamma * gamma) * (gqa / 8.0) * (128.0 / hd)
+    is_high_gain = gain_index > float(high_gain_threshold)
+    protect_keys = is_nope or is_high_gain
+    return NoPEHighGainPolicy(
+        is_nope=is_nope,
+        is_high_gain=is_high_gain,
+        gain_index=gain_index,
+        skip_fast_band_phase_alu=is_nope,
+        enforce_erasure_zeroing=protect_keys,
+        min_key_bits=4 if protect_keys else 2,
+        max_demote_tier=TIER_K4V2 if protect_keys else TIER_K2V2,
+    )

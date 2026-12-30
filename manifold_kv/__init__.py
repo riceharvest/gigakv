@@ -38,6 +38,8 @@ __all__ = [
     "PRESETS",
     "ManifoldKVConfig",
     "register",
+    "apply_profile",
+    "absorb_value_rotation_into_model",
     "list_dtypes",
     "preset",
 ]
@@ -90,3 +92,17 @@ def register(*args: Any, **kwargs: Any) -> Any:
     from . import plugin
 
     return plugin.register(*args, **kwargs)
+
+
+def apply_profile(*args: Any, **kwargs: Any) -> Any:
+    """Apply a named ManifoldKV serving profile (e.g. `agent-parallel-longctx`)."""
+    from . import plugin
+
+    return plugin.apply_profile(*args, **kwargs)
+
+
+def absorb_value_rotation_into_model(*args: Any, **kwargs: Any) -> int:
+    """Absorb RoPE-free `R_v`/`R_v^T` into `W_V`/`W_O` for zero online V/O rotation GEMMs."""
+    from . import plugin
+
+    return plugin.absorb_value_rotation_into_model(*args, **kwargs)
