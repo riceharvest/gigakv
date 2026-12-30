@@ -211,7 +211,10 @@ class ManifoldAttentionMetadataBuilder(TurboQuantMetadataBuilder):
         self._has_spec_decode = (
             getattr(self.vllm_config, "speculative_config", None) is not None
         )
-        self._use_bp_tail = self.kv_cache_spec.block_size >= _TAIL_SUB_BLK
+        self._use_bp_tail = (
+            self.kv_cache_spec.block_size >= _TAIL_SUB_BLK
+            and getattr(self.kv_cache_spec, "extra_blocks_per_req", 0) > 0
+        )
         buf_cap = max(self._tail_slots + 64, 256)
         self._bp_tail_blk_table = torch.zeros(
             (buf_cap, _MAX_BP_TAIL_BLOCKS), device=self.device, dtype=torch.int32
