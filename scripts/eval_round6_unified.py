@@ -703,10 +703,20 @@ def run_eval(
         json.dump(res, f, indent=2)
     print(f"[Saved] {out_path}", flush=True)
     del model
-    if device_str == "xpu":
+    if device_str == "xpu" and hasattr(torch, "xpu") and torch.xpu.is_available():
         torch.xpu.empty_cache()
-    else:
+    elif device_str == "cuda" and torch.cuda.is_available():
         torch.cuda.empty_cache()
+
+
+def _resolve_device(device: str) -> str:
+    if device != "auto":
+        return device
+    if torch.cuda.is_available():
+        return "cuda"
+    if hasattr(torch, "xpu") and torch.xpu.is_available():
+        return "xpu"
+    return "cpu"
 
 
 def main():
@@ -717,7 +727,7 @@ def main():
     ap.add_argument("--retok-from-tok", default="")
     ap.add_argument("--retok-out-pack", default="")
     ap.add_argument("--n-docs", type=int, default=30)
-    ap.add_argument("--device", default="xpu")
+    ap.add_argument("--device", default="auto", choices=("auto", "cuda", "xpu", "cpu"))
     ap.add_argument("--out", required=True)
     ap.add_argument("--ablations", action="store_true")
     ap.add_argument("--uniform-check", action="store_true")
@@ -727,7 +737,7 @@ def main():
     if args.retok_from_tok and args.retok_out_pack:
         pack = build_retokenized_pack(args.pack, args.retok_from_tok, args.model, args.retok_out_pack)
     run_eval(
-        args.model, args.kind, pack, args.n_docs, args.device, args.out,
+        args.model, args.kind, pack, args.n_docs, _resolve_device(args.device), args.out,
         include_ablations=args.ablations, include_uniform_check=args.uniform_check,
     )
 

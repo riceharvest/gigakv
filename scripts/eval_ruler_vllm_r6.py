@@ -17,11 +17,24 @@ import re
 import time
 from typing import Dict, List, Tuple
 
-os.environ.setdefault("VLLM_TARGET_DEVICE", "xpu")
-os.environ.setdefault("VLLM_PLUGINS", "xpu")
-os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
-os.environ.setdefault("HF_HUB_OFFLINE", "1")
-os.environ.setdefault("VLLM_XPU_ENABLE_XPU_GRAPH", "1")
+
+def _configure_vllm_device(device: str) -> str:
+    import torch
+    if device == "auto":
+        if torch.cuda.is_available():
+            device = "cuda"
+        elif hasattr(torch, "xpu") and torch.xpu.is_available():
+            device = "xpu"
+        else:
+            device = "cpu"
+    if device == "xpu":
+        os.environ.setdefault("VLLM_TARGET_DEVICE", "xpu")
+        os.environ.setdefault("VLLM_PLUGINS", "xpu")
+        os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
+        os.environ.setdefault("VLLM_XPU_ENABLE_XPU_GRAPH", "1")
+    elif device == "cuda":
+        os.environ.setdefault("VLLM_TARGET_DEVICE", "cuda")
+    return device
 
 # Standard Paul Graham / essay-style distractor sentences (deterministic, zero external fetch)
 _HAYSTACK_SENTENCES = [
@@ -158,7 +171,8 @@ def score_item(task: str, text: str, targets: List[str]) -> float:
 
 
 def main():
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(description="RULER 32K/64K MK-NIAH, MV-NIAH, and VT evaluation in vLLM.")
+    ap.add_argument("--device", default="auto", choices=("auto", "cuda", "xpu", "cpu"))
     ap.add_argument("--model", required=True)
     ap.add_argument("--kv-dtype", required=True)
     ap.add_argument("--ctx-len", type=int, required=True)
@@ -167,6 +181,7 @@ def main():
     ap.add_argument("--use-cs", action="store_true")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
+    _configure_vllm_device(args.device)
 
     if args.use_cs:
         os.environ["VLLM_TURBOQUANT_USE_CS"] = "1"

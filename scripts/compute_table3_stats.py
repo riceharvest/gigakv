@@ -96,7 +96,7 @@ def load_lb_flat(d: dict) -> tuple[np.ndarray, dict[str, float]]:
 
 
 def main() -> None:
-    res_dir = Path("/home/dario/manifold-kv/results")
+    res_dir = Path(__file__).resolve().parent.parent / "results"
     files = {
         "auto": res_dir / "vllm_v2_downstream_auto_b70.json",
         "fp8": res_dir / "vllm_v2_downstream_fp8_b70.json",

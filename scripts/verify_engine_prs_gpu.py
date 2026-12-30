@@ -372,6 +372,8 @@ def main():
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
 
+    if not torch.cuda.is_available():
+        raise RuntimeError("This CUDA GPU verification script requires a CUDA GPU.")
     props = torch.cuda.get_device_properties(0)
     res = {
         "gpu": props.name,

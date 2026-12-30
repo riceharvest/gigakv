@@ -166,9 +166,18 @@ def main():
         "manifold_4b2b",
         "manifold_4b4b",
     ])
+    ap.add_argument("--device", default="auto", choices=("auto", "cuda", "xpu", "cpu"))
     args = ap.parse_args()
 
-    device = torch.device("cuda")
+    if args.device == "auto":
+        if torch.cuda.is_available():
+            device = torch.device("cuda")
+        elif hasattr(torch, "xpu") and torch.xpu.is_available():
+            device = torch.device("xpu")
+        else:
+            device = torch.device("cpu")
+    else:
+        device = torch.device(args.device)
     codec4, codec2_k, cb_bf16 = _import_sealkv(args.sealkv_repo)
     synth = _bench_codec_synthetic(codec4, codec2_k, cb_bf16, device)
 

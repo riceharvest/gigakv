@@ -10,13 +10,13 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
-REPO = "/mnt/ssd/llama.cpp-manifold-kv"
-BIN = f"{REPO}/build-vk/bin/llama-perplexity"
-CORPUS = "/home/dario/b70_prep/bolt/data/wiki.test.raw"
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 KV_TYPES = [
     ("f16",         16.000),
@@ -29,9 +29,11 @@ KV_TYPES = [
 ]
 
 
-def _git_sha() -> str:
+def _git_sha(repo: str) -> str:
+    if not repo:
+        return "unknown"
     try:
-        return subprocess.check_output(["git", "-C", REPO, "rev-parse", "--short", "HEAD"], text=True).strip()
+        return subprocess.check_output(["git", "-C", repo, "rev-parse", "--short", "HEAD"], text=True).strip()
     except Exception:
         return "unknown"
 
@@ -66,12 +68,25 @@ def parse_output(text: str) -> dict:
     return out
 
 
-def run_one(model: str, kv_type: str, ctx: int, chunks: int, logits_file: str, is_base: bool) -> dict:
+def run_one(
+    bin_path: str,
+    corpus: str,
+    model: str,
+    kv_type: str,
+    ctx: int,
+    chunks: int,
+    logits_file: str,
+    is_base: bool,
+    device: str = "",
+) -> dict:
     cmd = [
-        BIN,
+        bin_path,
         "-m", model,
-        "-f", CORPUS,
-        "-dev", "Vulkan1",
+        "-f", corpus,
+    ]
+    if device:
+        cmd.extend(["-dev", device])
+    cmd.extend([
         "-ngl", "99",
         "-nkvo",
         "-fa", "on",
@@ -79,7 +94,7 @@ def run_one(model: str, kv_type: str, ctx: int, chunks: int, logits_file: str, i
         "-ctv", kv_type,
         "-c", str(ctx),
         "--chunks", str(chunks),
-    ]
+    ])
     if is_base:
         cmd.extend(["--save-all-logits", logits_file])
     else:
@@ -99,24 +114,64 @@ def run_one(model: str, kv_type: str, ctx: int, chunks: int, logits_file: str, i
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--model", default="/mnt/ssd/models/qwen38-27b/Qwen3.8-27B-UD-Q4_K_M.gguf")
+    data_dir = os.environ.get("MANIFOLD_DATA_DIR", "")
+    default_corpus = str(Path(data_dir) / "wiki.test.raw") if data_dir else ""
+    default_repo = os.environ.get("MANIFOLD_LLAMACPP_REPO", "")
+    default_bin = (
+        str(Path(default_repo) / "build" / "bin" / "llama-perplexity")
+        if default_repo
+        else (shutil.which("llama-perplexity") or "")
+    )
+    ap = argparse.ArgumentParser(description="Matched-backend WikiText-2 PPL + KLD study in llama.cpp.")
+    ap.add_argument("--model", required=True, help="Path to local GGUF model file.")
+    ap.add_argument(
+        "--corpus",
+        default=os.environ.get("MANIFOLD_WIKI_PATH", default_corpus),
+        help="Path to raw evaluation corpus (e.g. wiki.test.raw), or set MANIFOLD_WIKI_PATH / MANIFOLD_DATA_DIR.",
+    )
+    ap.add_argument(
+        "--llama-repo",
+        default=default_repo,
+        help="Optional path to llama.cpp checkout (PR #34119) for git SHA & binary lookup.",
+    )
+    ap.add_argument(
+        "--bin",
+        default=default_bin,
+        help="Path to llama-perplexity binary (defaults to $MANIFOLD_LLAMACPP_REPO/build/bin/llama-perplexity or PATH).",
+    )
+    ap.add_argument("--device", default="", help="Optional llama.cpp -dev backend (e.g. Vulkan0, CUDA0). Empty = default.")
     ap.add_argument("--tag", default="qwen38_27b_q4km")
     ap.add_argument("--ctx", type=int, default=512)
     ap.add_argument("--chunks", type=int, default=40)
-    ap.add_argument("--out", default="/home/dario/manifold-kv/results/llamacpp_kld_matched_v2.json")
+    ap.add_argument("--out", default=str(REPO_ROOT / "results" / "llamacpp_kld_matched_v2.json"))
     args = ap.parse_args()
 
-    logits_file = f"/mnt/ssd/kld_base_{args.tag}.bin"
+    if not args.bin or not Path(args.bin).is_file():
+        raise FileNotFoundError(
+            f"llama-perplexity binary not found ({args.bin!r}). "
+            "Pass --bin /path/to/llama-perplexity or set MANIFOLD_LLAMACPP_REPO."
+        )
+    if not args.corpus or not Path(args.corpus).is_file():
+        raise FileNotFoundError(
+            f"Evaluation corpus not found ({args.corpus!r}). "
+            "Pass --corpus /path/to/wiki.test.raw or set MANIFOLD_WIKI_PATH / MANIFOLD_DATA_DIR."
+        )
+    if not Path(args.model).is_file():
+        raise FileNotFoundError(f"GGUF model file not found: {args.model}")
+
+    logits_file = os.path.join(tempfile.gettempdir(), f"kld_base_{args.tag}.bin")
     if os.path.exists(logits_file):
         os.remove(logits_file)
 
-    sha = _git_sha()
+    sha = _git_sha(args.llama_repo)
     results = {}
     try:
         for kv_type, bpw in KV_TYPES:
             is_base = (kv_type == "f16")
-            r = run_one(args.model, kv_type, args.ctx, args.chunks, logits_file, is_base=is_base)
+            r = run_one(
+                args.bin, args.corpus, args.model, kv_type,
+                args.ctx, args.chunks, logits_file, is_base=is_base, device=args.device,
+            )
             r["bpw"] = bpw
             r["ratio_vs_f16"] = round(16.0 / bpw, 2)
             results[kv_type] = r
@@ -129,8 +184,8 @@ def main() -> None:
     existing[args.tag] = {
         "git_sha": sha,
         "model": args.model,
-        "corpus": CORPUS,
-        "backend": "Vulkan1 weights (-ngl 99) + matched CPU FlashAttention KV (-nkvo -fa on on ALL types); note: no unbiased V rescaling in llama.cpp",
+        "corpus": args.corpus,
+        "backend": f"device={args.device or 'auto'} weights (-ngl 99) + matched CPU FlashAttention KV (-nkvo -fa on on ALL types); note: no unbiased V rescaling in llama.cpp",
         "ctx": args.ctx,
         "chunks": args.chunks,
         "results": results,

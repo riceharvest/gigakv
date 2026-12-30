@@ -11,13 +11,14 @@ import argparse
 import gc
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
 import time
 import torch
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
 os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
-os.environ.setdefault("HF_HUB_OFFLINE", "1")
 
 
 def run_one(model_path: str, dt: str, n_decode: int = 64, gpu_mem: float = 0.78, only_regimes: list[str] | None = None) -> dict:
@@ -144,12 +145,12 @@ def run_one(model_path: str, dt: str, n_decode: int = 64, gpu_mem: float = 0.78,
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--model", default="/mnt/ssd/models/Qwen2.5-1.5B-Instruct")
+    ap = argparse.ArgumentParser(description="End-to-end vLLM v1 CUDA serving throughput benchmark on Qwen2.5-1.5B-Instruct.")
+    ap.add_argument("--model", default="Qwen/Qwen2.5-1.5B-Instruct")
     ap.add_argument("--dtypes", nargs="+", default=["auto", "fp8", "kivi_2b2b", "manifold_2b2b", "manifold_4b4b", "manifold_5b5b_fp16"])
     ap.add_argument("--n-decode", type=int, default=64)
     ap.add_argument("--gpu-mem", type=float, default=0.78)
-    ap.add_argument("--out", default="/home/dario/manifold-kv/results/vllm_cuda_rtx3060_serving.json")
+    ap.add_argument("--out", default=str(REPO_ROOT / "results" / "vllm_cuda_rtx3060_serving.json"))
     ap.add_argument("--regimes", nargs="+", default=None)
     ap.add_argument("--single", default=None)
     args = ap.parse_args()

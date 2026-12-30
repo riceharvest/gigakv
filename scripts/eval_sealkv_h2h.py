@@ -66,18 +66,16 @@ if _HERE not in sys.path:
 import mkv_core as mkv  # noqa: E402  (v1, stable: the implementation of record for this run)
 
 # --------------------------------------------------------------------------------------------
-# SealKV checkout (read-only, never modified). Import guarded so the harness still runs
-# ManifoldKV arms when SealKV is absent.
+# Optional SealKV checkout (read-only, never modified). Set SEALKV_ROOT env var or pass
+# --sealkv-root to point at a local clone of Dao-AILab/sealkv-kv-quant-inference. Import is
+# guarded so the harness still runs ManifoldKV arms when SealKV is absent.
 # --------------------------------------------------------------------------------------------
-DEFAULT_SEALKV_ROOT = (
-    "/home/dario/.gemini/antigravity-cli/brain/"
-    "00b26c7d-edce-4377-bd9a-af12622217e4/scratch/sealkv"
-)
+DEFAULT_SEALKV_ROOT = ""
 SEALKV_ROOT = os.environ.get("SEALKV_ROOT", DEFAULT_SEALKV_ROOT)
 
 SEALKV_ERR: Optional[str] = None
 try:  # pragma: no cover - depends on the checkout being present
-    if SEALKV_ROOT not in sys.path:
+    if SEALKV_ROOT and SEALKV_ROOT not in sys.path:
         sys.path.insert(0, SEALKV_ROOT)
     from sealkv import codec as sk_codec  # type: ignore
     from sealkv import codec2 as sk_codec2  # type: ignore

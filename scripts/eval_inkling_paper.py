@@ -509,12 +509,15 @@ def cfg_bytes_all(cfg):
 
 
 def main():
+    from pathlib import Path
+    res_dir = Path(__file__).resolve().parent.parent / "results"
     ap = argparse.ArgumentParser()
-    ap.add_argument("--pack", default="/content/inkling_paper_pack_v2.pt")
-    ap.add_argument("--ruler", default="/content/ruler_inkling_sub.pt")
-    ap.add_argument("--out", default="/content/inkling_paper_results.json")
+    ap.add_argument("--pack", default=str(res_dir / "inkling_paper_pack_v2.pt"))
+    ap.add_argument("--ruler", default=str(res_dir / "ruler_inkling_sub.pt"))
+    ap.add_argument("--out", default=str(res_dir / "inkling_paper_results.json"))
     ap.add_argument("--n-eval", type=int, default=18)
     ap.add_argument("--n-loh-calib", type=int, default=2)
+    ap.add_argument("--device", default="auto", choices=("auto", "cuda", "xpu", "cpu"))
     ap.add_argument("--resume", action="store_true")
     args = ap.parse_args()
 
@@ -522,22 +525,39 @@ def main():
     from huggingface_hub import snapshot_download
     from transformers import AutoTokenizer
 
-    snap = snapshot_download(
+    if args.device == "auto":
+        if torch.cuda.is_available():
+            dev = torch.device("cuda")
+        elif hasattr(torch, "xpu") and torch.xpu.is_available():
+            dev = torch.device("xpu")
+        else:
+            dev = torch.device("cpu")
+    else:
+        dev = torch.device(args.device)
+
+    snap = os.environ.get("INKLING_MODEL_DIR") or snapshot_download(
         "thinkingmachines/Inkling-2-Mini",
         allow_patterns=["config.json", "model-00001-of-00001.safetensors", "tokenizer*", "*.json"],
     )
     tok = AutoTokenizer.from_pretrained(snap)
-    cc = torch.cuda.get_device_capability(0)
-    use_dtype = torch.bfloat16 if cc[0] >= 8 else torch.float16
-    total_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
+    if dev.type == "cuda":
+        cc = torch.cuda.get_device_capability(0)
+        use_dtype = torch.bfloat16 if cc[0] >= 8 else torch.float16
+        total_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
+    elif dev.type == "xpu":
+        use_dtype = torch.bfloat16
+        total_gb = torch.xpu.get_device_properties(0).total_memory / (1024**3)
+    else:
+        use_dtype = torch.bfloat16
+        total_gb = 64.0
     gpu_moe = 24 if total_gb >= 22.0 else 8
-    eng = InklingPaperEngine(snap, device=torch.device("cuda"), dtype=use_dtype, gpu_moe_layers=gpu_moe)
-    print(f"Loaded Inkling-2-Mini in {time.time()-t0:.1f}s (dtype={use_dtype}, gpu_moe={gpu_moe}, VRAM={total_gb:.1f}GB)", flush=True)
+    eng = InklingPaperEngine(snap, device=dev, dtype=use_dtype, gpu_moe_layers=gpu_moe)
+    print(f"Loaded Inkling-2-Mini on {dev} in {time.time()-t0:.1f}s (dtype={use_dtype}, gpu_moe={gpu_moe}, VRAM={total_gb:.1f}GB)", flush=True)
 
     pack = torch.load(args.pack, map_location="cpu", weights_only=False)
-    calib_docs = [torch.tensor(d[:8192], dtype=torch.long, device="cuda") for d in pack["calib"]]
+    calib_docs = [torch.tensor(d[:8192], dtype=torch.long, device=dev) for d in pack["calib"]]
     stride = max(1, len(pack["eval_8k"]) // args.n_eval)
-    eval_docs = [torch.tensor(pack["eval_8k"][i][:8192], dtype=torch.long, device="cuda") for i in range(0, len(pack["eval_8k"]), stride)][: args.n_eval]
+    eval_docs = [torch.tensor(pack["eval_8k"][i][:8192], dtype=torch.long, device=dev) for i in range(0, len(pack["eval_8k"]), stride)][: args.n_eval]
     eval_doms = [pack["eval_8k_domains"][i] for i in range(0, len(pack["eval_8k"]), stride)][: args.n_eval]
 
     def all64(sp):

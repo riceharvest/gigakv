@@ -705,17 +705,27 @@ def run_eval(
         print(f"  {aname:24s}: KL={st['kl_mean']:.5f} (med={st['kl_median']:.5f}) dCE={st['dce_mean']:+.5f} Top1={st['top1_pct']:5.2f}%", flush=True)
 
 
+def _resolve_device(device: str) -> str:
+    if device != "auto":
+        return device
+    if torch.cuda.is_available():
+        return "cuda"
+    if hasattr(torch, "xpu") and torch.xpu.is_available():
+        return "xpu"
+    return "cpu"
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
     ap.add_argument("--kind", required=True, choices=["lfm3", "aion", "qwen3", "qwen35", "qwen25"])
     ap.add_argument("--pack", required=True)
     ap.add_argument("--n-docs", type=int, default=30)
-    ap.add_argument("--device", default="xpu")
+    ap.add_argument("--device", default="auto", choices=("auto", "cuda", "xpu", "cpu"))
     ap.add_argument("--out", required=True)
     ap.add_argument("--ablations", action="store_true")
     args = ap.parse_args()
-    run_eval(args.model, args.kind, args.pack, args.n_docs, args.device, args.out, include_ablations=args.ablations)
+    run_eval(args.model, args.kind, args.pack, args.n_docs, _resolve_device(args.device), args.out, include_ablations=args.ablations)
 
 
 if __name__ == "__main__":

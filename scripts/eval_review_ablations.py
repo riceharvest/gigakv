@@ -565,13 +565,23 @@ def eval_model(model_id: str, model_kind: str, pack_path: str, n_docs: int, devi
     print(f"[Saved] {out_path}", flush=True)
 
 
+def _resolve_device(device: str) -> str:
+    if device != "auto":
+        return device
+    if torch.cuda.is_available():
+        return "cuda"
+    if hasattr(torch, "xpu") and torch.xpu.is_available():
+        return "xpu"
+    return "cpu"
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
     ap.add_argument("--kind", choices=["lfm3", "llama31", "qwen3"], required=True)
     ap.add_argument("--pack", required=True)
     ap.add_argument("--n-docs", type=int, default=18)
-    ap.add_argument("--device", default="cuda")
+    ap.add_argument("--device", default="auto", choices=("auto", "cuda", "xpu", "cpu"))
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
-    eval_model(args.model, args.kind, args.pack, args.n_docs, args.device, args.out)
+    eval_model(args.model, args.kind, args.pack, args.n_docs, _resolve_device(args.device), args.out)

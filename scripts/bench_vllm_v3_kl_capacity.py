@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import subprocess
 import sys
 import time
@@ -54,15 +55,25 @@ def _extract_kv_capacity(llm) -> dict:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--model", default="/mnt/ssd/b70-prep/b70w4-orca-gptq")
+    repo_root = Path(__file__).resolve().parent.parent
+    data_dir = os.environ.get("MANIFOLD_DATA_DIR", "")
+    default_wiki = os.environ.get("MANIFOLD_WIKI_PATH", str(Path(data_dir) / "wiki.test.raw") if data_dir else "")
+    ap = argparse.ArgumentParser(description="Chunked-prefill vLLM prompt-logprob KL & capacity benchmark.")
+    ap.add_argument("--model", default=os.environ.get("MANIFOLD_MODEL", "Qwen/Qwen3-4B-Instruct-2507"))
     ap.add_argument("--kv-cache-dtype", required=True)
+    ap.add_argument("--wiki", default=default_wiki, help="Path to WikiText-2 test corpus (wiki.test.raw), or set MANIFOLD_WIKI_PATH / MANIFOLD_DATA_DIR.")
     ap.add_argument("--label", default=None, help="Output key name (defaults to kv_cache_dtype)")
     ap.add_argument("--compare-ref", action="store_true", help="Compare against ref-file even for auto (noise floor)")
     ap.add_argument("--gpu-mem-util", type=float, default=0.88)
     ap.add_argument("--ref-file", default="/tmp/vllm_v3_auto_prompt_lp.json")
-    ap.add_argument("--out", default="/home/dario/manifold-kv/results/vllm_v3_kl_capacity_b70.json")
+    ap.add_argument("--out", default=str(repo_root / "results" / "vllm_v3_kl_capacity_b70.json"))
     args = ap.parse_args()
+
+    if not args.wiki or not Path(args.wiki).is_file():
+        raise FileNotFoundError(
+            f"WikiText-2 corpus not found ({args.wiki!r}). "
+            "Pass --wiki /path/to/wiki.test.raw or set MANIFOLD_WIKI_PATH / MANIFOLD_DATA_DIR."
+        )
 
     import vllm
     from vllm import LLM, SamplingParams
@@ -91,7 +102,7 @@ def main() -> None:
     cap = _extract_kv_capacity(llm)
     print(f"  Capacity: {cap}", flush=True)
 
-    wiki = Path("/home/dario/b70_prep/bolt/data/wiki.test.raw").read_text()
+    wiki = Path(args.wiki).read_text()
     # 4 distinct ~1,500-token passages -> ~4,000 scored tokens at pos >= 512 (reading quantized KV!)
     passages = [
         wiki[500:7500],

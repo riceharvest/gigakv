@@ -9,17 +9,20 @@ from __future__ import annotations
 import argparse
 import json
 import os
+from pathlib import Path
 import time
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--model", default="/mnt/ssd/b70-prep/b70w4-orca-gptq")
+    ap = argparse.ArgumentParser(description="End-to-end vLLM v1 inference test.")
+    ap.add_argument("--model", default=os.environ.get("MANIFOLD_MODEL", "Qwen/Qwen3-4B-Instruct-2507"))
     ap.add_argument("--kv-cache-dtype", default="manifold_5b5b_fp16")
     ap.add_argument("--max-model-len", type=int, default=4096)
     ap.add_argument("--max-tokens", type=int, default=64)
     ap.add_argument("--gpu-mem-util", type=float, default=0.85)
-    ap.add_argument("--out", default="/home/dario/manifold-kv/results/vllm_e2e_b70.json")
+    ap.add_argument("--out", default=str(REPO_ROOT / "results" / "vllm_e2e_b70.json"))
     args = ap.parse_args()
 
     import torch

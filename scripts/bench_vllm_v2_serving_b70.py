@@ -7,15 +7,31 @@ import argparse
 import gc
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
 import time
 import torch
 
-os.environ.setdefault("VLLM_TARGET_DEVICE", "xpu")
-os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
+REPO_ROOT = Path(__file__).resolve().parent.parent
 os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
-os.environ.setdefault("VLLM_XPU_ENABLE_XPU_GRAPH", "1")
+
+
+def _configure_vllm_device(device: str) -> str:
+    if device == "auto":
+        if torch.cuda.is_available():
+            device = "cuda"
+        elif hasattr(torch, "xpu") and torch.xpu.is_available():
+            device = "xpu"
+        else:
+            device = "cpu"
+    if device == "xpu":
+        os.environ.setdefault("VLLM_TARGET_DEVICE", "xpu")
+        os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
+        os.environ.setdefault("VLLM_XPU_ENABLE_XPU_GRAPH", "1")
+    elif device == "cuda":
+        os.environ.setdefault("VLLM_TARGET_DEVICE", "cuda")
+    return device
 
 MODELS = {
     "lfm3": {
@@ -32,14 +48,14 @@ MODELS = {
         "tiers": [32768, 131072, 256000],
     },
     "qwen3_4b": {
-        "id": "/mnt/ssd/models/Qwen3-4B-Instruct-2507",
+        "id": "Qwen/Qwen3-4B-Instruct-2507",
         "max_model_len": 131072,
         "gpu_mem": 0.88,
         "max_num_seqs": 8,
         "tiers": [32768, 128000],
     },
     "qwen38": {
-        "id": "/mnt/ssd/b70-prep/b70w4-orca-gptq",
+        "id": os.environ.get("MANIFOLD_QWEN38_MODEL", "Qwen/Qwen3-4B-Instruct-2507"),
         "max_model_len": 131072,
         "gpu_mem": 0.90,
         "max_num_seqs": 8,
@@ -196,14 +212,16 @@ def run_one(mk: str, dt: str, n_decode: int = 128):
 
 
 def main():
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(description="End-to-end vLLM serving benchmark for ManifoldKV-v2.")
+    ap.add_argument("--device", default="auto", choices=("auto", "cuda", "xpu", "cpu"))
     ap.add_argument("--models", nargs="+", default=["lfm3", "qwen35", "qwen3_4b"])
     ap.add_argument("--dtypes", nargs="+", default=["auto", "fp8", "manifold_2b2b", "manifold_4b4b", "manifold_5b5b_fp16"])
     ap.add_argument("--n-decode", type=int, default=128)
-    ap.add_argument("--out", default="/home/dario/manifold-kv/results/vllm_v2_serving_b70.json")
+    ap.add_argument("--out", default=str(REPO_ROOT / "results" / "vllm_v2_serving_b70.json"))
     ap.add_argument("--single", nargs=2, default=None)
     args = ap.parse_args()
 
+    resolved_dev = _configure_vllm_device(args.device)
     if args.single is not None:
         res = run_one(args.single[0], args.single[1], n_decode=args.n_decode)
         print("__JSON_RESULT__" + json.dumps(res), flush=True)
@@ -213,7 +231,7 @@ def main():
     for mk in args.models:
         all_res.setdefault(mk, {})
         for dt in args.dtypes:
-            cmd = [sys.executable, "-u", __file__, "--single", mk, dt, "--n-decode", str(args.n_decode)]
+            cmd = [sys.executable, "-u", __file__, "--device", resolved_dev, "--single", mk, dt, "--n-decode", str(args.n_decode)]
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
             parsed = None
             tail = []

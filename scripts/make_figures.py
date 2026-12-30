@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """make_figures.py — Publication-grade PDF/PNG figures for ManifoldKV (v2).
 
-Reads strictly from /home/dario/manifold-kv/results/*.json (zero hardcoded numbers!).
+Reads strictly from results/*.json (zero hardcoded numbers!).
 Generates:
   1. paper/figs/fig1_method_manifold.pdf   — Normalization-manifold geometry & DC-residual pipeline schematic
   2. paper/figs/fig2_pareto_4models.pdf    — 2x2 Rate-Distortion Pareto (KL vs compression, Student-t 95% CIs, incl. upstream TQ_nc/skipfl/outlier)
@@ -17,8 +17,9 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.patches import FancyBboxPatch, Ellipse
 
-RES = Path("/home/dario/manifold-kv/results")
-FIGS = Path("/home/dario/manifold-kv/paper/figs")
+REPO_ROOT = Path(__file__).resolve().parent.parent
+RES = REPO_ROOT / "results"
+FIGS = REPO_ROOT / "paper" / "figs"
 FIGS.mkdir(parents=True, exist_ok=True)
 
 plt.rcParams.update({

@@ -9,13 +9,14 @@ import argparse
 import gc
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
 import time
 import torch
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
 os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
-os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")
 
 
@@ -143,13 +144,13 @@ def run_one(model_path: str, dt: str, n_decode: int = 64, gpu_mem: float = 0.92,
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--model", default="/mnt/ssd/models/Qwen3-4B-Instruct-2507")
+    ap = argparse.ArgumentParser(description="End-to-end CUDA vLLM v1 serving benchmark on Qwen3-4B-Instruct-2507.")
+    ap.add_argument("--model", default="Qwen/Qwen3-4B-Instruct-2507")
     ap.add_argument("--dtypes", nargs="+", default=["auto", "turboquant_4bit_nc", "turboquant_3bit_nc", "kivi_2b2b", "manifold_5b5b_fp16", "manifold_4b4b", "manifold_2b2b"])
     ap.add_argument("--n-decode", type=int, default=64)
     ap.add_argument("--gpu-mem", type=float, default=0.70)
     ap.add_argument("--max-num-seqs", type=int, default=16)
-    ap.add_argument("--out", default="/home/dario/manifold-kv/results/vllm_cuda_qwen3_4b_rtx3060.json")
+    ap.add_argument("--out", default=str(REPO_ROOT / "results" / "vllm_cuda_qwen3_4b_rtx3060.json"))
     ap.add_argument("--regimes", nargs="+", default=None)
     ap.add_argument("--single", default=None)
     args = ap.parse_args()

@@ -26,8 +26,9 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-RES = Path("/home/dario/manifold-kv/results")
-FIGS = Path("/home/dario/manifold-kv/paper/figs")
+REPO_ROOT = Path(__file__).resolve().parent.parent
+RES = REPO_ROOT / "results"
+FIGS = REPO_ROOT / "paper" / "figs"
 FIGS.mkdir(parents=True, exist_ok=True)
 
 plt.rcParams.update(

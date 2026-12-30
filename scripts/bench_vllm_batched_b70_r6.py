@@ -11,15 +11,30 @@ import argparse
 import gc
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import time
 
-os.environ.setdefault("VLLM_TARGET_DEVICE", "xpu")
-os.environ.setdefault("VLLM_PLUGINS", "xpu")
-os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
-os.environ.setdefault("HF_HUB_OFFLINE", "1")
-os.environ.setdefault("VLLM_XPU_ENABLE_XPU_GRAPH", "1")
+
+def _configure_vllm_device(device: str) -> str:
+    import torch
+    if device == "auto":
+        if torch.cuda.is_available():
+            device = "cuda"
+        elif hasattr(torch, "xpu") and torch.xpu.is_available():
+            device = "xpu"
+        else:
+            device = "cpu"
+    if device == "xpu":
+        os.environ.setdefault("VLLM_TARGET_DEVICE", "xpu")
+        os.environ.setdefault("VLLM_PLUGINS", "xpu")
+        os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
+        os.environ.setdefault("VLLM_XPU_ENABLE_XPU_GRAPH", "1")
+    elif device == "cuda":
+        os.environ.setdefault("VLLM_TARGET_DEVICE", "cuda")
+    return device
 
 
 def run_worker(model: str, dt: str, prompt_len: int, batch_size: int, n_decode: int, gpu_mem: float, max_num_seqs: int, quant: str | None) -> dict:
@@ -96,9 +111,12 @@ def run_worker(model: str, dt: str, prompt_len: int, batch_size: int, n_decode: 
 
 
 def main():
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(description="Executed batched long-context concurrency benchmark in vLLM v1.")
     ap.add_argument("--worker", action="store_true")
+    ap.add_argument("--device", default="auto", choices=("auto", "cuda", "xpu", "cpu"))
     ap.add_argument("--model", default="")
+    ap.add_argument("--qwen3-model", default="Qwen/Qwen3-4B-Instruct-2507")
+    ap.add_argument("--qwen35-model", default="Qwen/Qwen3.5-4B")
     ap.add_argument("--kv-dtype", default="")
     ap.add_argument("--prompt-len", type=int, default=131072)
     ap.add_argument("--batch-size", type=int, default=1)
@@ -106,43 +124,47 @@ def main():
     ap.add_argument("--gpu-mem", type=float, default=0.90)
     ap.add_argument("--max-num-seqs", type=int, default=16)
     ap.add_argument("--quant", default="")
-    ap.add_argument("--out", required=True)
+    ap.add_argument("--out", default=str(Path(__file__).resolve().parent.parent / "results" / "vllm_batched_r6.json"))
     args = ap.parse_args()
 
+    resolved_dev = _configure_vllm_device(args.device)
     if args.worker:
         r = run_worker(args.model, args.kv_dtype, args.prompt_len, args.batch_size, args.n_decode, args.gpu_mem, args.max_num_seqs, args.quant or None)
         with open(args.out, "w") as f:
             json.dump(r, f, indent=2)
         return
 
+    q3 = args.qwen3_model
+    q35 = args.qwen35_model
     # Orchestrator: genuinely execute real batched concurrency across Qwen3-4B (128K) and Qwen3.5-4B (128K/256K)
     jobs = [
         # Dense Qwen3-4B at 128K: auto OOMs, fp8 runs B=1, manifold runs B=5 (2b) / B=3 (4b) / B=2 (5b)
-        ("/mnt/ssd/models/Qwen3-4B-Instruct-2507", "fp8", 131072, 1, 32, 0.90, 8, ""),
-        ("/mnt/ssd/models/Qwen3-4B-Instruct-2507", "manifold_2b2b", 131072, 5, 32, 0.90, 8, ""),
-        ("/mnt/ssd/models/Qwen3-4B-Instruct-2507", "manifold_4b4b", 131072, 3, 32, 0.90, 8, ""),
-        ("/mnt/ssd/models/Qwen3-4B-Instruct-2507", "manifold_5b5b_fp16", 131072, 2, 32, 0.90, 8, ""),
+        (q3, "fp8", 131072, 1, 32, 0.90, 8, ""),
+        (q3, "manifold_2b2b", 131072, 5, 32, 0.90, 8, ""),
+        (q3, "manifold_4b4b", 131072, 3, 32, 0.90, 8, ""),
+        (q3, "manifold_5b5b_fp16", 131072, 2, 32, 0.90, 8, ""),
         # Hybrid Qwen3.5-4B at 128K: auto runs B=3, fp8 runs B=6, manifold_2b2b runs B=16 (2.0M active KV!), 4b runs B=12, 5b runs B=10
-        ("Qwen/Qwen3.5-4B", "auto", 131072, 3, 32, 0.90, 16, ""),
-        ("Qwen/Qwen3.5-4B", "fp8", 131072, 6, 32, 0.90, 16, ""),
-        ("Qwen/Qwen3.5-4B", "manifold_2b2b", 131072, 16, 32, 0.90, 16, ""),
-        ("Qwen/Qwen3.5-4B", "manifold_4b4b", 131072, 12, 32, 0.90, 16, ""),
-        ("Qwen/Qwen3.5-4B", "manifold_5b5b_fp16", 131072, 10, 32, 0.90, 16, ""),
+        (q35, "auto", 131072, 3, 32, 0.90, 16, ""),
+        (q35, "fp8", 131072, 6, 32, 0.90, 16, ""),
+        (q35, "manifold_2b2b", 131072, 16, 32, 0.90, 16, ""),
+        (q35, "manifold_4b4b", 131072, 12, 32, 0.90, 16, ""),
+        (q35, "manifold_5b5b_fp16", 131072, 10, 32, 0.90, 16, ""),
         # Hybrid Qwen3.5-4B at 256K: auto B=1, fp8 B=3, manifold_2b2b B=10 (2.56M active KV!), 4b B=6, 5b B=5
-        ("Qwen/Qwen3.5-4B", "auto", 262144, 1, 32, 0.90, 16, ""),
-        ("Qwen/Qwen3.5-4B", "fp8", 262144, 3, 32, 0.90, 16, ""),
-        ("Qwen/Qwen3.5-4B", "manifold_2b2b", 262144, 10, 32, 0.90, 16, ""),
-        ("Qwen/Qwen3.5-4B", "manifold_4b4b", 262144, 6, 32, 0.90, 16, ""),
-        ("Qwen/Qwen3.5-4B", "manifold_5b5b_fp16", 262144, 5, 32, 0.90, 16, ""),
+        (q35, "auto", 262144, 1, 32, 0.90, 16, ""),
+        (q35, "fp8", 262144, 3, 32, 0.90, 16, ""),
+        (q35, "manifold_2b2b", 262144, 10, 32, 0.90, 16, ""),
+        (q35, "manifold_4b4b", 262144, 6, 32, 0.90, 16, ""),
+        (q35, "manifold_5b5b_fp16", 262144, 5, 32, 0.90, 16, ""),
     ]
 
     results = []
     for idx, (m, dt, pl, bs, nd, gm, ms, q) in enumerate(jobs):
-        tmp = f"/tmp/b70_batch_job_{idx}.json"
+        tmp = os.path.join(tempfile.gettempdir(), f"vllm_batch_job_{idx}.json")
         if os.path.exists(tmp):
             os.remove(tmp)
         cmd = [
             sys.executable, "-u", __file__, "--worker",
+            "--device", resolved_dev,
             "--model", m, "--kv-dtype", dt,
             "--prompt-len", str(pl), "--batch-size", str(bs),
             "--n-decode", str(nd), "--gpu-mem", str(gm),

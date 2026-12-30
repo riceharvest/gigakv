@@ -57,7 +57,7 @@ def _apply_rope_pair(q, k, cos, sin):
 
 
 class DenseModelRunner:
-    def __init__(self, model, n_gpu_layers: Optional[int] = None):
+    def __init__(self, model, n_gpu_layers: Optional[int] = None, device: Optional[torch.device] = None):
         self.model = model
         self.lm = model.model
         self.L = len(self.lm.layers)
@@ -66,20 +66,33 @@ class DenseModelRunner:
         self.D = getattr(model.config, "head_dim", model.config.hidden_size // self.Hq)
         self.g = self.Hq // self.Hkv
         self.has_qk_norm = hasattr(self.lm.layers[0].self_attn, "k_norm") and (self.lm.layers[0].self_attn.k_norm is not None)
+        if device is None:
+            if torch.cuda.is_available():
+                device = torch.device("cuda")
+            elif hasattr(torch, "xpu") and torch.xpu.is_available():
+                device = torch.device("xpu")
+            else:
+                device = torch.device("cpu")
+        self.device = device
 
-        total_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
+        if self.device.type == "cuda":
+            total_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
+        elif self.device.type == "xpu":
+            total_gb = torch.xpu.get_device_properties(0).total_memory / (1024**3)
+        else:
+            total_gb = 64.0
         if n_gpu_layers is None:
-            n_gpu_layers = self.L if total_gb >= 21.0 else min(self.L, 22)
+            n_gpu_layers = self.L if (self.device.type == "cpu" or total_gb >= 21.0) else min(self.L, 22)
         self.n_gpu_layers = n_gpu_layers
         self.full_gpu = (n_gpu_layers >= self.L)
-        print(f"[Runner] L={self.L}, Hkv={self.Hkv}, Hq={self.Hq}, D={self.D}, has_qk_norm={self.has_qk_norm}, VRAM={total_gb:.1f}GB -> pinned={n_gpu_layers}/{self.L}", flush=True)
+        print(f"[Runner] dev={self.device} L={self.L}, Hkv={self.Hkv}, Hq={self.Hq}, D={self.D}, has_qk_norm={self.has_qk_norm}, VRAM={total_gb:.1f}GB -> pinned={n_gpu_layers}/{self.L}", flush=True)
 
-        self.lm.embed_tokens.to("cuda")
-        self.lm.rotary_emb.to("cuda")
+        self.lm.embed_tokens.to(self.device)
+        self.lm.rotary_emb.to(self.device)
         for l in range(self.L):
-            self.lm.layers[l].to("cuda" if l < self.n_gpu_layers else "cpu")
-        self.lm.norm.to("cuda")
-        self.model.lm_head.to("cuda" if self.full_gpu else "cpu")
+            self.lm.layers[l].to(self.device if l < self.n_gpu_layers else "cpu")
+        self.lm.norm.to(self.device)
+        self.model.lm_head.to(self.device if self.full_gpu else "cpu")
 
         self.cfg = None
         self.profile_ws: Optional[Tuple[int, ...]] = None
@@ -431,7 +444,7 @@ class DenseModelRunner:
             layer = self.lm.layers[l]
             offloaded = (l >= self.n_gpu_layers)
             if offloaded:
-                layer.to("cuda", non_blocking=True)
+                layer.to(self.device, non_blocking=True)
             residual = h
             h_norm = layer.input_layernorm(h)
             attn_out = self._run_attn(layer, l, h_norm, cos, sin, kv_cache=kv_cache, pos_offset=pos_offset)
@@ -448,7 +461,7 @@ class DenseModelRunner:
 
     def lm_head_logits(self, h_slice: torch.Tensor) -> torch.Tensor:
         if not self.full_gpu:
-            self.model.lm_head.to("cuda", non_blocking=True)
+            self.model.lm_head.to(self.device, non_blocking=True)
         out = self.model.lm_head(h_slice).float()
         if not self.full_gpu:
             self.model.lm_head.to("cpu", non_blocking=True)
@@ -549,14 +562,14 @@ def eval_per_doc(runner: DenseModelRunner, docs, ref_lps, ref_nlls, key_masks, d
 
 def cached_generate(runner: DenseModelRunner, pids: List[int], max_new: int) -> List[int]:
     kv_cache = [None] * runner.L
-    x = torch.tensor([pids], dtype=torch.long, device="cuda")
+    x = torch.tensor([pids], dtype=torch.long, device=runner.device)
     with torch.no_grad():
         h = runner.forward_hidden(x, kv_cache=kv_cache, pos_offset=0)
         nxt = int(runner.lm_head_logits(h[0, -1:]).argmax(-1).item())
         gen = [nxt]
         pos = len(pids)
         for _ in range(max_new - 1):
-            t1 = torch.tensor([[nxt]], dtype=torch.long, device="cuda")
+            t1 = torch.tensor([[nxt]], dtype=torch.long, device=runner.device)
             h1 = runner.forward_hidden(t1, kv_cache=kv_cache, pos_offset=pos)
             nxt = int(runner.lm_head_logits(h1[0, -1:]).argmax(-1).item())
             gen.append(nxt)
@@ -650,30 +663,45 @@ def main():
     ap.add_argument("--ruler", default=None)
     ap.add_argument("--n-eval", type=int, default=18)
     ap.add_argument("--n-32k", type=int, default=6)
+    ap.add_argument("--device", default="auto", choices=("auto", "cuda", "xpu", "cpu"))
     ap.add_argument("--resume", action="store_true")
     args = ap.parse_args()
 
     t0 = time.time()
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
+    if args.device == "auto":
+        if torch.cuda.is_available():
+            dev = torch.device("cuda")
+        elif hasattr(torch, "xpu") and torch.xpu.is_available():
+            dev = torch.device("xpu")
+        else:
+            dev = torch.device("cpu")
+    else:
+        dev = torch.device(args.device)
+
     tok = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
-    cc = torch.cuda.get_device_capability(0)
-    use_dtype = torch.bfloat16 if cc[0] >= 8 else torch.float16
-    print(f"Loading {args.model} in {use_dtype} (cc={cc})...", flush=True)
+    if dev.type == "cuda":
+        cc = torch.cuda.get_device_capability(0)
+        use_dtype = torch.bfloat16 if cc[0] >= 8 else torch.float16
+    else:
+        cc = None
+        use_dtype = torch.bfloat16
+    print(f"Loading {args.model} on {dev} in {use_dtype} (cc={cc})...", flush=True)
     model = AutoModelForCausalLM.from_pretrained(
         args.model, dtype=use_dtype, trust_remote_code=True, attn_implementation="sdpa", low_cpu_mem_usage=True
     ).eval()
-    runner = DenseModelRunner(model)
+    runner = DenseModelRunner(model, device=dev)
 
     pack = torch.load(args.pack, map_location="cpu", weights_only=False)
-    calib_docs = [torch.tensor([d[:8192]], dtype=torch.long, device="cuda") for d in pack["calib"]]
+    calib_docs = [torch.tensor([d[:8192]], dtype=torch.long, device=dev) for d in pack["calib"]]
     stride = max(1, len(pack["eval_8k"]) // args.n_eval)
-    eval_8k = [torch.tensor([pack["eval_8k"][i][:8192]], dtype=torch.long, device="cuda") for i in range(0, len(pack["eval_8k"]), stride)][: args.n_eval]
+    eval_8k = [torch.tensor([pack["eval_8k"][i][:8192]], dtype=torch.long, device=dev) for i in range(0, len(pack["eval_8k"]), stride)][: args.n_eval]
     eval_8k_doms = [pack["eval_8k_domains"][i] for i in range(0, len(pack["eval_8k"]), stride)][: args.n_eval]
     eval_32k, eval_32k_doms = [], []
     if args.n_32k > 0 and pack.get("eval_32k"):
         stride32 = max(1, len(pack["eval_32k"]) // args.n_32k)
-        eval_32k = [torch.tensor([pack["eval_32k"][i][:32768]], dtype=torch.long, device="cuda") for i in range(0, len(pack["eval_32k"]), stride32)][: args.n_32k]
+        eval_32k = [torch.tensor([pack["eval_32k"][i][:32768]], dtype=torch.long, device=dev) for i in range(0, len(pack["eval_32k"]), stride32)][: args.n_32k]
         eval_32k_doms = [pack["eval_32k_domains"][i] for i in range(0, len(pack["eval_32k"]), stride32)][: args.n_32k]
 
     n_heads = runner.L * runner.Hkv

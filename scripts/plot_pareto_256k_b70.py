@@ -12,15 +12,17 @@ Bottom row: Capacity / Quality Pareto Frontiers (top-right = optimal):
   F. Qwen3.8-27B-FP8 (6-Domain KL Quality vs KV Savings %)
 """
 import json
+from pathlib import Path
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
-SRC_PERF = "/home/dario/manifold-kv/results/vllm_pareto_256k_b70.json"
-SRC_QUAL = "/home/dario/manifold-kv/results/mkv_sota_tqprod_32b.json"
-OUT_PNG = "/home/dario/manifold-kv/results/pareto_256k_b70.png"
-OUT_PDF = "/home/dario/manifold-kv/results/pareto_256k_b70.pdf"
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SRC_PERF = REPO_ROOT / "results" / "vllm_pareto_256k_b70.json"
+SRC_QUAL = REPO_ROOT / "results" / "mkv_sota_tqprod_32b.json"
+OUT_PNG = REPO_ROOT / "results" / "pareto_256k_b70.png"
+OUT_PDF = REPO_ROOT / "results" / "pareto_256k_b70.pdf"
 
 with open(SRC_PERF) as f:
     perf = json.load(f)

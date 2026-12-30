@@ -17,9 +17,10 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
-QUALITY_JSON = Path("/home/dario/manifold-kv/results/xe_serve_qwen4_kv_pareto.json")
-SPEED_JSON   = Path("/home/dario/manifold-kv/results/xe_serve_qwen4_kv_speed.json")
-OUT_PNG      = Path("/home/dario/manifold-kv/results/xe_serve_qwen4_kv_pareto.png")
+REPO_ROOT = Path(__file__).resolve().parent.parent
+QUALITY_JSON = REPO_ROOT / "results" / "xe_serve_qwen4_kv_pareto.json"
+SPEED_JSON   = REPO_ROOT / "results" / "xe_serve_qwen4_kv_speed.json"
+OUT_PNG      = REPO_ROOT / "results" / "xe_serve_qwen4_kv_pareto.png"
 
 
 def main():

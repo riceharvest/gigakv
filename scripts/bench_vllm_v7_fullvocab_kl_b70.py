@@ -22,12 +22,26 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-os.environ.setdefault("VLLM_TARGET_DEVICE", "xpu")
-os.environ.setdefault("VLLM_PLUGINS", "xpu")
-os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
+REPO_ROOT = Path(__file__).resolve().parent.parent
 os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
-os.environ.setdefault("VLLM_XPU_ENABLE_XPU_GRAPH", "1")
-os.environ.setdefault("HF_HUB_OFFLINE", "1")
+
+
+def _configure_vllm_device(device: str) -> str:
+    if device == "auto":
+        if torch.cuda.is_available():
+            device = "cuda"
+        elif hasattr(torch, "xpu") and torch.xpu.is_available():
+            device = "xpu"
+        else:
+            device = "cpu"
+    if device == "xpu":
+        os.environ.setdefault("VLLM_TARGET_DEVICE", "xpu")
+        os.environ.setdefault("VLLM_PLUGINS", "xpu")
+        os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
+        os.environ.setdefault("VLLM_XPU_ENABLE_XPU_GRAPH", "1")
+    elif device == "cuda":
+        os.environ.setdefault("VLLM_TARGET_DEVICE", "cuda")
+    return device
 
 
 def _get_inproc_model(llm):
@@ -36,7 +50,7 @@ def _get_inproc_model(llm):
     return core.model_executor.driver_worker.model_runner.model
 
 
-def run_one(model_path: str, dt: str, max_num_seqs: int, gpu_mem: float, ref_logits_path: str, cap_only: bool = False, max_model_len: int = 32768) -> dict:
+def run_one(model_path: str, dt: str, max_num_seqs: int, gpu_mem: float, ref_logits_path: str, wiki_path: str = "", cap_only: bool = False, max_model_len: int = 32768) -> dict:
     import vllm
     from vllm import LLM, SamplingParams
 
@@ -70,7 +84,12 @@ def run_one(model_path: str, dt: str, max_num_seqs: int, gpu_mem: float, ref_log
 
     acc: dict = {}
     if not cap_only:
-        wiki = Path("/home/dario/b70_prep/bolt/data/wiki.test.raw").read_text()
+        if not wiki_path or not Path(wiki_path).is_file():
+            raise FileNotFoundError(
+                f"WikiText-2 corpus not found ({wiki_path!r}). "
+                "Pass --wiki /path/to/wiki.test.raw or set MANIFOLD_WIKI_PATH / MANIFOLD_DATA_DIR."
+            )
+        wiki = Path(wiki_path).read_text()
         passages = [
             wiki[500:7500],
             wiki[10000:17000],
@@ -177,7 +196,9 @@ def run_one(model_path: str, dt: str, max_num_seqs: int, gpu_mem: float, ref_log
         pass
     del llm
     gc.collect()
-    if hasattr(torch, "xpu") and torch.xpu.is_available():
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    elif hasattr(torch, "xpu") and torch.xpu.is_available():
         torch.xpu.empty_cache()
     return {
         "vllm_file": vllm.__file__,
@@ -191,20 +212,25 @@ def run_one(model_path: str, dt: str, max_num_seqs: int, gpu_mem: float, ref_log
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--model", default="/mnt/ssd/models/Qwen3-4B-Instruct-2507")
+    data_dir = os.environ.get("MANIFOLD_DATA_DIR", "")
+    default_wiki = os.environ.get("MANIFOLD_WIKI_PATH", str(Path(data_dir) / "wiki.test.raw") if data_dir else "")
+    ap = argparse.ArgumentParser(description="Full-vocabulary forward KL + KV capacity benchmark in vLLM.")
+    ap.add_argument("--device", default="auto", choices=("auto", "cuda", "xpu", "cpu"))
+    ap.add_argument("--model", default="Qwen/Qwen3-4B-Instruct-2507")
+    ap.add_argument("--wiki", default=default_wiki, help="Path to WikiText-2 test corpus (wiki.test.raw), or set MANIFOLD_WIKI_PATH / MANIFOLD_DATA_DIR.")
     ap.add_argument("--dtypes", nargs="+", default=["auto", "fp8", "turboquant_4bit_nc", "turboquant_3bit_nc", "kivi_2b2b", "manifold_5b5b_fp16", "manifold_4b4b", "manifold_2b2b"])
     ap.add_argument("--max-num-seqs", type=int, default=8)
     ap.add_argument("--gpu-mem", type=float, default=0.88)
     ap.add_argument("--max-model-len", type=int, default=32768)
     ap.add_argument("--cap-only", action="store_true")
     ap.add_argument("--ref-logits", default="/tmp/qwen3_4b_auto_full_logits.pt")
-    ap.add_argument("--out", default="/home/dario/manifold-kv/results/vllm_v7_qwen3_4b_fullvocab_kl_b70.json")
+    ap.add_argument("--out", default=str(REPO_ROOT / "results" / "vllm_v7_qwen3_4b_fullvocab_kl_b70.json"))
     ap.add_argument("--single", default=None)
     args = ap.parse_args()
 
+    resolved_dev = _configure_vllm_device(args.device)
     if args.single is not None:
-        res = run_one(args.model, args.single, args.max_num_seqs, args.gpu_mem, args.ref_logits, cap_only=args.cap_only, max_model_len=args.max_model_len)
+        res = run_one(args.model, args.single, args.max_num_seqs, args.gpu_mem, args.ref_logits, wiki_path=args.wiki, cap_only=args.cap_only, max_model_len=args.max_model_len)
         print("__JSON_RESULT__" + json.dumps(res), flush=True)
         return
 
@@ -213,7 +239,9 @@ def main() -> None:
     for dt in args.dtypes:
         cmd = [
             sys.executable, "-u", __file__,
+            "--device", resolved_dev,
             "--model", args.model, "--single", dt,
+            "--wiki", args.wiki,
             "--max-num-seqs", str(args.max_num_seqs),
             "--gpu-mem", str(args.gpu_mem),
             "--max-model-len", str(args.max_model_len),

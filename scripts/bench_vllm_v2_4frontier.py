@@ -12,13 +12,29 @@ import argparse
 import gc
 import json
 import os
+from pathlib import Path
 import sys
 import time
 import torch
 
-os.environ.setdefault("VLLM_TARGET_DEVICE", "xpu")
-os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
+REPO_ROOT = Path(__file__).resolve().parent.parent
 os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+
+
+def _configure_vllm_device(device: str) -> str:
+    if device == "auto":
+        if torch.cuda.is_available():
+            device = "cuda"
+        elif hasattr(torch, "xpu") and torch.xpu.is_available():
+            device = "xpu"
+        else:
+            device = "cpu"
+    if device == "xpu":
+        os.environ.setdefault("VLLM_TARGET_DEVICE", "xpu")
+        os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
+    elif device == "cuda":
+        os.environ.setdefault("VLLM_TARGET_DEVICE", "cuda")
+    return device
 
 PROMPTS = [
     "Explain in three clear sentences why Hadamard rotation reduces scalar quantization error for heavy-tailed vectors:",
@@ -41,13 +57,13 @@ MODELS = {
         "extra": {"trust_remote_code": True, "dtype": "bfloat16", "max_num_seqs": 8, "enable_prefix_caching": False},
     },
     "inkling2": {
-        "id": "/mnt/ssd/inkling2-workspace/Inkling-2-Mini",
+        "id": os.environ.get("INKLING_MODEL_DIR", "thinkingmachines/Inkling-2-Mini"),
         "max_model_len": 4096,
         "gpu_mem": 0.85,
         "extra": {"trust_remote_code": True, "dtype": "bfloat16", "max_num_seqs": 8, "enable_prefix_caching": False},
     },
     "qwen38": {
-        "id": "/mnt/ssd/b70-prep/b70w4-orca-gptq",
+        "id": os.environ.get("MANIFOLD_QWEN38_MODEL", "Qwen/Qwen3-4B-Instruct-2507"),
         "max_model_len": 8192,
         "gpu_mem": 0.85,
         "extra": {"trust_remote_code": True, "dtype": "bfloat16", "max_num_seqs": 8, "enable_prefix_caching": False},
@@ -122,14 +138,16 @@ def run_one(model_key: str, kv_dtype: str, max_tokens: int = 128):
 def main():
     import subprocess
 
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(description="End-to-end vLLM v1 benchmark across 4 frontier architectures.")
+    ap.add_argument("--device", default="auto", choices=("auto", "cuda", "xpu", "cpu"))
     ap.add_argument("--models", nargs="+", default=["lfm3", "qwen35", "inkling2", "qwen38"])
     ap.add_argument("--dtypes", nargs="+", default=["auto", "manifold_2b2b", "manifold_4b4b", "manifold_5b5b_fp16"])
     ap.add_argument("--max-tokens", type=int, default=128)
-    ap.add_argument("--out", default="/home/dario/manifold-kv/results/vllm_v2_4frontier_b70.json")
+    ap.add_argument("--out", default=str(REPO_ROOT / "results" / "vllm_v2_4frontier_b70.json"))
     ap.add_argument("--single", nargs=2, default=None, help="Internal: run single (model, dtype)")
     args = ap.parse_args()
 
+    resolved_dev = _configure_vllm_device(args.device)
     if args.single is not None:
         mk, dt = args.single
         res = run_one(mk, dt, max_tokens=args.max_tokens)
@@ -146,7 +164,7 @@ def main():
     for mk in args.models:
         all_res.setdefault(mk, {})
         for dt in args.dtypes:
-            cmd = [sys.executable, __file__, "--single", mk, dt, "--max-tokens", str(args.max_tokens)]
+            cmd = [sys.executable, __file__, "--device", resolved_dev, "--single", mk, dt, "--max-tokens", str(args.max_tokens)]
             proc = subprocess.run(cmd, capture_output=True, text=True)
             parsed = None
             for line in proc.stdout.splitlines():

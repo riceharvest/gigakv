@@ -13,13 +13,13 @@ import argparse
 import gc
 import json
 import os
+from pathlib import Path
 import sys
 import time
 import torch
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, "/content/mkv/scripts")
-sys.path.insert(0, "/content")
 
 import mkv_core as mkv
 import eval_dense_paper as edp
@@ -56,24 +56,30 @@ class QuantDenseModelRunner(edp.DenseModelRunner):
         self._masks = {}
 
 
-def eval_quant_model(model_id: str, pack_path: str, n_eval: int = 12):
+def eval_quant_model(model_id: str, pack_path: str, n_eval: int = 12, device: torch.device | None = None):
     from transformers import AutoModelForCausalLM
     t0 = time.time()
-    print(f"\n================ QUANT-WEIGHT KV EVAL: {model_id} (n={n_eval}) ================", flush=True)
+    if device is None:
+        device = torch.device("cuda" if torch.cuda.is_available() else ("xpu" if hasattr(torch, "xpu") and torch.xpu.is_available() else "cpu"))
+    print(f"\n================ QUANT-WEIGHT KV EVAL: {model_id} on {device} (n={n_eval}) ================", flush=True)
     model = AutoModelForCausalLM.from_pretrained(
         model_id,
-        device_map={"": 0},
+        device_map={"": 0} if device.type == "cuda" else None,
         trust_remote_code=True,
         attn_implementation="sdpa",
         low_cpu_mem_usage=True,
-    ).eval()
+    )
+    if device.type != "cuda":
+        model = model.to(device)
+    model = model.eval()
     runner = QuantDenseModelRunner(model)
-    vram_weights_gb = round(torch.cuda.memory_allocated(0) / (1024**3), 2)
+    runner.device = device
+    vram_weights_gb = round(torch.cuda.memory_allocated(0) / (1024**3), 2) if device.type == "cuda" else 0.0
 
     pack = torch.load(pack_path, map_location="cpu", weights_only=False)
     stride = max(1, len(pack["eval_8k"]) // n_eval)
     eval_8k = [
-        torch.tensor([pack["eval_8k"][i][:8192]], dtype=torch.long, device="cuda")
+        torch.tensor([pack["eval_8k"][i][:8192]], dtype=torch.long, device=device)
         for i in range(0, len(pack["eval_8k"]), stride)
     ][:n_eval]
     r_lp, r_nll, km, dd, sce, drop_dk = edp.build_ref(runner, eval_8k, eval_tail=2048)
@@ -149,32 +155,50 @@ def eval_quant_model(model_id: str, pack_path: str, n_eval: int = 12):
 
     del runner, model
     gc.collect()
-    torch.cuda.empty_cache()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+    elif device.type == "xpu":
+        torch.xpu.empty_cache()
     print(f"Finished {model_id} in {time.time() - t0:.1f}s", flush=True)
     return out
 
 
 def main():
+    res_dir = REPO_ROOT / "results"
     ap = argparse.ArgumentParser()
     ap.add_argument("--n-eval", type=int, default=12)
-    ap.add_argument("--out", default="/content/quant_weights_kv_t4.json")
-    ap.add_argument("--qwen-pack", default="/content/qwen3_paper_pack_v2.pt")
-    ap.add_argument("--llama-pack", default="/content/llama31_paper_pack_v2.pt")
+    ap.add_argument("--device", default="auto", choices=("auto", "cuda", "xpu", "cpu"))
+    ap.add_argument("--out", default=str(res_dir / "quant_weights_kv_t4.json"))
+    ap.add_argument("--qwen-pack", default=str(res_dir / "qwen3_paper_pack_v2.pt"))
+    ap.add_argument("--llama-pack", default=str(res_dir / "llama31_paper_pack_v2.pt"))
     args = ap.parse_args()
 
+    if args.device == "auto":
+        if torch.cuda.is_available():
+            dev = torch.device("cuda")
+        elif hasattr(torch, "xpu") and torch.xpu.is_available():
+            dev = torch.device("xpu")
+        else:
+            dev = torch.device("cpu")
+    else:
+        dev = torch.device(args.device)
+    dev_name = (
+        torch.cuda.get_device_name(0) if dev.type == "cuda"
+        else (torch.xpu.get_device_name(0) if dev.type == "xpu" else "cpu")
+    )
     res = {
-        "device": torch.cuda.get_device_name(0),
+        "device": dev_name,
         "torch": torch.__version__,
         "models": {},
     }
     res["models"]["qwen3_8b_nf4"] = eval_quant_model(
-        "unsloth/Qwen3-8B-unsloth-bnb-4bit", args.qwen_pack, n_eval=args.n_eval
+        "unsloth/Qwen3-8B-unsloth-bnb-4bit", args.qwen_pack, n_eval=args.n_eval, device=dev
     )
     with open(args.out, "w") as f:
         json.dump(res, f, indent=2)
 
     res["models"]["llama31_8b_nf4"] = eval_quant_model(
-        "unsloth/Meta-Llama-3.1-8B-Instruct-bnb-4bit", args.llama_pack, n_eval=args.n_eval
+        "unsloth/Meta-Llama-3.1-8B-Instruct-bnb-4bit", args.llama_pack, n_eval=args.n_eval, device=dev
     )
     with open(args.out, "w") as f:
         json.dump(res, f, indent=2)

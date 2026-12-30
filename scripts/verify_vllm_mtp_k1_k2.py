@@ -2,6 +2,7 @@
 """Verify K1/K2 spec-decode fix: greedy MTP (k=4) vs non-spec (FULL & PIECEWISE) with acceptance metrics."""
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import subprocess
@@ -9,10 +10,26 @@ import sys
 import time
 from pathlib import Path
 
-os.environ.setdefault("VLLM_TARGET_DEVICE", "xpu")
-os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
+REPO_ROOT = Path(__file__).resolve().parent.parent
 os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
-os.environ.setdefault("VLLM_XPU_ENABLE_XPU_GRAPH", "1")
+
+
+def _configure_vllm_device(device: str) -> str:
+    import torch
+    if device == "auto":
+        if torch.cuda.is_available():
+            device = "cuda"
+        elif hasattr(torch, "xpu") and torch.xpu.is_available():
+            device = "xpu"
+        else:
+            device = "cpu"
+    if device == "xpu":
+        os.environ.setdefault("VLLM_TARGET_DEVICE", "xpu")
+        os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
+        os.environ.setdefault("VLLM_XPU_ENABLE_XPU_GRAPH", "1")
+    elif device == "cuda":
+        os.environ.setdefault("VLLM_TARGET_DEVICE", "cuda")
+    return device
 
 
 def _git_sha(repo: str) -> str:
@@ -83,20 +100,53 @@ def run_mode(model: str, kv_dtype: str, mode: str, prompt: str, max_tokens: int)
 
 
 def main() -> None:
-    if "--worker" in sys.argv:
-        mode = sys.argv[sys.argv.index("--worker") + 1]
-        wiki = Path("/home/dario/b70_prep/bolt/data/wiki.test.raw").read_text()
+    data_dir = os.environ.get("MANIFOLD_DATA_DIR", "")
+    default_wiki = os.environ.get("MANIFOLD_WIKI_PATH", str(Path(data_dir) / "wiki.test.raw") if data_dir else "")
+    ap = argparse.ArgumentParser(description="Verify greedy MTP spec-decode parity vs non-spec FULL/PIECEWISE in vLLM.")
+    ap.add_argument("--model", default=os.environ.get("MANIFOLD_MODEL", "Qwen/Qwen3-4B-Instruct-2507"))
+    ap.add_argument("--kv-cache-dtype", default="manifold_5b5b_fp16")
+    ap.add_argument("--wiki", default=default_wiki, help="Path to WikiText-2 test corpus (wiki.test.raw), or set MANIFOLD_WIKI_PATH / MANIFOLD_DATA_DIR.")
+    ap.add_argument("--vllm-repo", default=os.environ.get("MANIFOLD_VLLM_REPO", ""), help="Optional path to vLLM repo checkout to prepend to PYTHONPATH.")
+    ap.add_argument("--device", default="auto", choices=("auto", "cuda", "xpu", "cpu"))
+    ap.add_argument("--max-tokens", type=int, default=128)
+    ap.add_argument("--out", default=str(REPO_ROOT / "results" / "vllm_mtp_k1_k2_verify_b70.json"))
+    ap.add_argument("--worker", default=None, help="Internal: run single mode (nospec_full/nospec_piecewise/mtp).")
+    args = ap.parse_args()
+
+    resolved_dev = _configure_vllm_device(args.device)
+    if args.worker is not None:
+        if not args.wiki or not Path(args.wiki).is_file():
+            raise FileNotFoundError(
+                f"WikiText-2 corpus not found ({args.wiki!r}). "
+                "Pass --wiki /path/to/wiki.test.raw or set MANIFOLD_WIKI_PATH / MANIFOLD_DATA_DIR."
+            )
+        wiki = Path(args.wiki).read_text()
         prompt = wiki[500:4500]
-        res = run_mode("/mnt/ssd/b70-prep/b70w4-orca-gptq", "manifold_5b5b_fp16", mode, prompt, 128)
+        res = run_mode(args.model, args.kv_cache_dtype, args.worker, prompt, args.max_tokens)
         print("__MTP_RES__" + json.dumps(res), flush=True)
         return
 
+    if not args.wiki or not Path(args.wiki).is_file():
+        raise FileNotFoundError(
+            f"WikiText-2 corpus not found ({args.wiki!r}). "
+            "Pass --wiki /path/to/wiki.test.raw or set MANIFOLD_WIKI_PATH / MANIFOLD_DATA_DIR."
+        )
+
     env = os.environ.copy()
-    env["PYTHONPATH"] = "/mnt/ssd/vllm-manifold-kv"
+    if args.vllm_repo:
+        env["PYTHONPATH"] = args.vllm_repo
     results = {}
     for mode in ("nospec_full", "nospec_piecewise", "mtp"):
         out = subprocess.check_output(
-            [sys.executable, "-u", __file__, "--worker", mode],
+            [
+                sys.executable, "-u", __file__,
+                "--worker", mode,
+                "--device", resolved_dev,
+                "--model", args.model,
+                "--kv-cache-dtype", args.kv_cache_dtype,
+                "--wiki", args.wiki,
+                "--max-tokens", str(args.max_tokens),
+            ],
             text=True, env=env, stderr=subprocess.STDOUT,
         )
         for line in out.splitlines():
@@ -119,7 +169,8 @@ def main() -> None:
         "mtp_mean_accepted_len": results["mtp"]["mean_accepted_len"],
         "runs": results,
     }
-    out_path = Path("/home/dario/manifold-kv/results/vllm_mtp_k1_k2_verify_b70.json")
+    out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(summary, indent=2))
     print(json.dumps({k: v for k, v in summary.items() if k != "runs"}, indent=2))
 

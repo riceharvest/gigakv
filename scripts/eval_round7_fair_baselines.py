@@ -499,10 +499,20 @@ def run_incremental(model_id: str, kind: str, pack_path: str, r6_json_path: str,
         json.dump(base, f, indent=2)
     print(f"[Saved] {out_json_path}", flush=True)
     del model
-    if device_str == "xpu":
+    if device_str == "xpu" and hasattr(torch, "xpu") and torch.xpu.is_available():
         torch.xpu.empty_cache()
-    else:
+    elif device_str == "cuda" and torch.cuda.is_available():
         torch.cuda.empty_cache()
+
+
+def _resolve_device(device: str) -> str:
+    if device != "auto":
+        return device
+    if torch.cuda.is_available():
+        return "cuda"
+    if hasattr(torch, "xpu") and torch.xpu.is_available():
+        return "xpu"
+    return "cpu"
 
 
 def main():
@@ -512,9 +522,9 @@ def main():
     ap.add_argument("--pack", required=True)
     ap.add_argument("--r6-json", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--device", default="xpu")
+    ap.add_argument("--device", default="auto", choices=("auto", "cuda", "xpu", "cpu"))
     args = ap.parse_args()
-    run_incremental(args.model, args.kind, args.pack, args.r6_json, args.out, args.device)
+    run_incremental(args.model, args.kind, args.pack, args.r6_json, args.out, _resolve_device(args.device))
 
 
 if __name__ == "__main__":

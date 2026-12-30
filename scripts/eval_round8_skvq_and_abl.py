@@ -20,6 +20,7 @@ import argparse
 import gc
 import json
 import os
+from pathlib import Path
 import sys
 import time
 from typing import Dict, List
@@ -323,21 +324,35 @@ def run_model(model_id: str, kind: str, pack_path: str, r7_json: str, out_json: 
         h.remove()
     del hook, model, ref_logits, ref_logp, ref_p, q_logits, q_logp
     gc.collect()
-    if device_str == "xpu":
+    if device_str == "xpu" and hasattr(torch, "xpu") and torch.xpu.is_available():
         torch.xpu.empty_cache()
+    elif device_str == "cuda" and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+def _resolve_device(device: str) -> str:
+    if device != "auto":
+        return device
+    if torch.cuda.is_available():
+        return "cuda"
+    if hasattr(torch, "xpu") and torch.xpu.is_available():
+        return "xpu"
+    return "cpu"
 
 
 def main():
     r6.apply_transformers_compat()
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--device", default="xpu")
+    ap = argparse.ArgumentParser(description="Round 8 SKVQ + ablation evaluation across 6 models.")
+    ap.add_argument("--device", default="auto", choices=("auto", "cuda", "xpu", "cpu"))
+    ap.add_argument("--results-dir", default=str(Path(__file__).resolve().parent.parent / "results"))
     args = ap.parse_args()
-    R = "/home/dario/manifold-kv/results"
+    device_str = _resolve_device(args.device)
+    R = str(Path(args.results_dir))
     jobs = [
-        ("/mnt/ssd/models/Qwen2.5-1.5B-Instruct", "dense", f"{R}/qwen3_paper_pack_v2.pt", f"{R}/r7_wire_qwen25_1p5b.json", f"{R}/r8_wire_qwen25_1p5b.json", "none"),
+        ("Qwen/Qwen2.5-1.5B-Instruct", "dense", f"{R}/qwen3_paper_pack_v2.pt", f"{R}/r7_wire_qwen25_1p5b.json", f"{R}/r8_wire_qwen25_1p5b.json", "none"),
         ("LiquidAI/LFM3-1.7B-Base", "lfm3", f"{R}/lfm3_paper_pack_v2.pt", f"{R}/r7_wire_lfm3_1p7b.json", f"{R}/r8_wire_lfm3_1p7b.json", "none"),
         ("Qwen/Qwen3.5-4B", "qwen35", f"{R}/qwen35_4b_paper_pack_v2.pt", f"{R}/r7_wire_qwen35_4b.json", f"{R}/r8_wire_qwen35_4b.json", "qwen35_abl"),
-        ("/mnt/ssd/models/Qwen3-4B-Instruct-2507", "dense", f"{R}/qwen3_paper_pack_v2.pt", f"{R}/r7_wire_qwen3_4b.json", f"{R}/r8_wire_qwen3_4b.json", "bussgang_345"),
+        ("Qwen/Qwen3-4B-Instruct-2507", "dense", f"{R}/qwen3_paper_pack_v2.pt", f"{R}/r7_wire_qwen3_4b.json", f"{R}/r8_wire_qwen3_4b.json", "bussgang_345"),
         ("Qwen/Qwen3-8B", "dense", f"{R}/qwen3_paper_pack_v2.pt", f"{R}/r7_wire_qwen3_8b.json", f"{R}/r8_wire_qwen3_8b.json", "none"),
         ("unsloth/Meta-Llama-3.1-8B-Instruct", "dense", f"{R}/llama31_paper_pack_v2.pt", f"{R}/r7_wire_llama31_8b.json", f"{R}/r8_wire_llama31_8b.json", "bussgang_345"),
     ]
@@ -345,7 +360,7 @@ def main():
         if os.path.exists(r8j):
             print(f"[Skip] {r8j} exists", flush=True)
             continue
-        run_model(model_id, kind, pack, r7j, r8j, args.device, extra)
+        run_model(model_id, kind, pack, r7j, r8j, device_str, extra)
 
 
 if __name__ == "__main__":

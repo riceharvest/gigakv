@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """gen_tables.py — Deterministically generates all LaTeX paper tables directly from
-/home/dario/manifold-kv/results/verified_numbers.json (zero hand-transcribed numbers!)."""
+results/verified_numbers.json (zero hand-transcribed numbers!)."""
 import json
 from pathlib import Path
 
-ROOT = Path("/home/dario/manifold-kv")
+ROOT = Path(__file__).resolve().parent.parent
 VPATH = ROOT / "results" / "verified_numbers.json"
 OUT = ROOT / "paper" / "tables"
 OUT.mkdir(parents=True, exist_ok=True)

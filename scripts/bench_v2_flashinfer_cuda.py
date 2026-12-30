@@ -13,8 +13,10 @@ Every benchmarked kernel implements the EXACT ManifoldKV-v2 format:
 """
 from __future__ import annotations
 
+import argparse
 import json
 import math
+from pathlib import Path
 import time
 from typing import Dict, List, Tuple
 
@@ -22,6 +24,8 @@ import torch
 import torch.nn.functional as F
 import triton
 import triton.language as tl
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 try:
     from vllm.vllm_flash_attn import flash_attn_varlen_func
@@ -571,6 +575,15 @@ def benchmark_shapes(device: torch.device):
 
 
 if __name__ == "__main__":
+    ap = argparse.ArgumentParser(description="Benchmark ManifoldKV-v2 Triton split-K decode vs FA2/SDPA.")
+    ap.add_argument(
+        "--out",
+        default=str(REPO_ROOT / "results" / "mkv_v2_fa2_real_shapes_rtx3060.json"),
+        help="Output JSON path.",
+    )
+    args = ap.parse_args()
+    if not torch.cuda.is_available():
+        raise RuntimeError("This CUDA Triton benchmark requires a CUDA GPU.")
     dev = torch.device("cuda")
     print(f"GPU: {torch.cuda.get_device_name(0)}, vLLM FA2={HAVE_FA2}")
     pdiff = run_parity_test(dev)
@@ -582,7 +595,8 @@ if __name__ == "__main__":
         "sub_blk": SUB_BLK,
         "rows": rows,
     }
-    out_path = "/home/dario/manifold-kv/results/mkv_v2_fa2_real_shapes_rtx3060.json"
+    out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     with open(out_path, "w") as f:
         json.dump(out, f, indent=2)
     print(f"[Saved] {out_path}")

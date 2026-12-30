@@ -77,13 +77,17 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--preset", default="manifold_4b2b", choices=sorted(PRESETS))
     ap.add_argument("--tokens", type=int, default=256)
     ap.add_argument("--heads", type=int, default=8)
+    ap.add_argument("--device", default="auto", choices=("auto", "cuda", "xpu", "cpu"))
     args = ap.parse_args(argv)
 
     cfg = PRESETS[args.preset]
     D, H = cfg.head_dim, args.heads
     torch.manual_seed(42)
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if args.device == "auto":
+        device = torch.device("cuda" if torch.cuda.is_available() else ("xpu" if hasattr(torch, "xpu") and torch.xpu.is_available() else "cpu"))
+    else:
+        device = torch.device(args.device)
     k = torch.randn(args.tokens, H, D, device=device, dtype=torch.bfloat16)
     v = torch.randn(args.tokens, H, D, device=device, dtype=torch.bfloat16)
     blocks = codec.encode(k, v, cfg)

@@ -566,26 +566,36 @@ def main():
     ap.add_argument("--pack", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--n-eval", type=int, default=18)
+    ap.add_argument("--device", default="auto", choices=("auto", "cuda", "xpu", "cpu"))
     ap.add_argument("--resume", action="store_true")
     args = ap.parse_args()
 
     t0 = time.time()
     from transformers import AutoModelForCausalLM
 
-    cc = torch.cuda.get_device_capability(0)
-    use_dtype = torch.bfloat16 if cc[0] >= 8 else torch.float16
-    print(f"Loading {args.model} ({args.arch}) in {use_dtype}...", flush=True)
+    if args.device == "auto":
+        if torch.cuda.is_available():
+            dev = torch.device("cuda")
+        elif hasattr(torch, "xpu") and torch.xpu.is_available():
+            dev = torch.device("xpu")
+        else:
+            dev = torch.device("cpu")
+    else:
+        dev = torch.device(args.device)
+
+    use_dtype = torch.bfloat16 if (dev.type != "cuda" or torch.cuda.get_device_capability(0)[0] >= 8) else torch.float16
+    print(f"Loading {args.model} ({args.arch}) on {dev} in {use_dtype}...", flush=True)
     model = AutoModelForCausalLM.from_pretrained(
         args.model, dtype=use_dtype, trust_remote_code=True, attn_implementation="sdpa", low_cpu_mem_usage=True
-    ).to("cuda").eval()
+    ).to(dev).eval()
     hook = ModernHybridHook(model, args.arch)
     n_heads = len(hook.global_layers) * hook.Hkv
     stock_bpt = n_heads * (4 * hook.D)
 
     pack = torch.load(args.pack, map_location="cpu", weights_only=False)
-    calib_docs = [torch.tensor([d[:8192]], dtype=torch.long, device="cuda") for d in pack["calib"]]
+    calib_docs = [torch.tensor([d[:8192]], dtype=torch.long, device=dev) for d in pack["calib"]]
     stride = max(1, len(pack["eval_8k"]) // args.n_eval)
-    eval_8k = [torch.tensor([pack["eval_8k"][i][:8192]], dtype=torch.long, device="cuda") for i in range(0, len(pack["eval_8k"]), stride)][: args.n_eval]
+    eval_8k = [torch.tensor([pack["eval_8k"][i][:8192]], dtype=torch.long, device=dev) for i in range(0, len(pack["eval_8k"]), stride)][: args.n_eval]
     eval_8k_doms = [pack["eval_8k_domains"][i] for i in range(0, len(pack["eval_8k"]), stride)][: args.n_eval]
 
     # Finiteness check (important for Gemma-4 on T4 FP16 — switch to BF16 if overflow!)
@@ -596,7 +606,10 @@ def main():
             print(f"[WARN] Non-finite in {use_dtype}; switching to torch.bfloat16!", flush=True)
             use_dtype = torch.bfloat16
             model.to(dtype=torch.bfloat16)
-            torch.cuda.empty_cache()
+            if dev.type == "cuda":
+                torch.cuda.empty_cache()
+            elif dev.type == "xpu":
+                torch.xpu.empty_cache()
         else:
             print(f"[OK] Finiteness verified in {use_dtype} (max |logit|={lt.abs().max().item():.2f})", flush=True)
         del ht, lt

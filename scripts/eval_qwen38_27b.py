@@ -198,18 +198,29 @@ def load_qwen38_streamed(model_id: str, device: torch.device, dtype: torch.dtype
 
 
 def main():
+    from pathlib import Path
+    res_dir = Path(__file__).resolve().parent.parent / "results"
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default="Qwen/Qwen3.8-27B-FP8")
-    ap.add_argument("--pack", default="/content/qwen35_4b_paper_pack_v2.pt")
-    ap.add_argument("--out", default="/content/qwen38_27b_paper_results.json")
+    ap.add_argument("--pack", default=str(res_dir / "qwen35_4b_paper_pack_v2.pt"))
+    ap.add_argument("--out", default=str(res_dir / "qwen38_27b_paper_results.json"))
     ap.add_argument("--n-eval", type=int, default=12)
+    ap.add_argument("--device", default="auto", choices=("auto", "cuda", "xpu", "cpu"))
     ap.add_argument("--resume", action="store_true")
     args = ap.parse_args()
 
     t0 = time.time()
-    cc = torch.cuda.get_device_capability(0)
-    use_dtype = torch.bfloat16 if cc[0] >= 8 else torch.float16
-    dev = torch.device("cuda")
+    if args.device == "auto":
+        if torch.cuda.is_available():
+            dev = torch.device("cuda")
+        elif hasattr(torch, "xpu") and torch.xpu.is_available():
+            dev = torch.device("xpu")
+        else:
+            dev = torch.device("cpu")
+    else:
+        dev = torch.device(args.device)
+    cc = torch.cuda.get_device_capability(0) if dev.type == "cuda" else None
+    use_dtype = torch.bfloat16 if (cc is None or cc[0] >= 8) else torch.float16
     model = load_qwen38_streamed(args.model, dev, use_dtype)
     hook = emh.ModernHybridHook(model, "qwen35")
     n_heads = len(hook.global_layers) * hook.Hkv

@@ -10,15 +10,38 @@ un-evaluated Qwen3.8-27B):
 """
 from __future__ import annotations
 
+import argparse
 import importlib.util
 import json
+import os
+from pathlib import Path
 import sys
 import types
 
 import torch
-from vllm.vllm_flash_attn import flash_attn_varlen_func
 
-_MKV_OPS_DIR = "/mnt/ssd/vllm-manifold-kv/vllm/v1/attention/ops/manifold"
+REPO_ROOT = Path(__file__).resolve().parent.parent
+fmt = st = tr = dec = kivi = flash_attn_varlen_func = None
+
+
+def _resolve_mkv_ops_dir(vllm_repo: str) -> Path:
+    if vllm_repo:
+        p = Path(vllm_repo) / "vllm" / "v1" / "attention" / "ops" / "manifold"
+        if p.is_dir():
+            return p
+        raise FileNotFoundError(
+            f"ManifoldKV in-tree ops directory not found at {p}. "
+            "Pass --vllm-repo /path/to/vllm (branch from vllm-project/vllm#72859) "
+            "or set MANIFOLD_VLLM_REPO."
+        )
+    import vllm
+    p = Path(vllm.__file__).resolve().parent / "v1" / "attention" / "ops" / "manifold"
+    if p.is_dir():
+        return p
+    raise FileNotFoundError(
+        f"In-tree ManifoldKV ops not found in installed vLLM ({p}). "
+        "Pass --vllm-repo /path/to/vllm or set MANIFOLD_VLLM_REPO."
+    )
 
 
 def _load_mod(full_name: str, path: str):
@@ -29,17 +52,21 @@ def _load_mod(full_name: str, path: str):
     return mod
 
 
-for pkg in ("vllm.v1", "vllm.v1.attention", "vllm.v1.attention.ops", "vllm.v1.attention.ops.manifold"):
-    if pkg not in sys.modules:
-        m = types.ModuleType(pkg)
-        m.__path__ = [_MKV_OPS_DIR] if pkg.endswith("manifold") else []
-        sys.modules[pkg] = m
-
-fmt = _load_mod("vllm.v1.attention.ops.manifold.format", f"{_MKV_OPS_DIR}/format.py")
-st = _load_mod("vllm.v1.attention.ops.manifold.triton_store", f"{_MKV_OPS_DIR}/triton_store.py")
-tr = _load_mod("vllm.v1.attention.ops.manifold.tail_ring", f"{_MKV_OPS_DIR}/tail_ring.py")
-dec = _load_mod("vllm.v1.attention.ops.manifold.triton_decode", f"{_MKV_OPS_DIR}/triton_decode.py")
-kivi = _load_mod("vllm.v1.attention.ops.manifold.kivi_ops", f"{_MKV_OPS_DIR}/kivi_ops.py")
+def _load_ops(vllm_repo: str) -> None:
+    global fmt, st, tr, dec, kivi, flash_attn_varlen_func
+    from vllm.vllm_flash_attn import flash_attn_varlen_func as _fa2
+    flash_attn_varlen_func = _fa2
+    ops_dir = str(_resolve_mkv_ops_dir(vllm_repo))
+    for pkg in ("vllm.v1", "vllm.v1.attention", "vllm.v1.attention.ops", "vllm.v1.attention.ops.manifold"):
+        if pkg not in sys.modules:
+            m = types.ModuleType(pkg)
+            m.__path__ = [ops_dir] if pkg.endswith("manifold") else []
+            sys.modules[pkg] = m
+    fmt = _load_mod("vllm.v1.attention.ops.manifold.format", f"{ops_dir}/format.py")
+    st = _load_mod("vllm.v1.attention.ops.manifold.triton_store", f"{ops_dir}/triton_store.py")
+    tr = _load_mod("vllm.v1.attention.ops.manifold.tail_ring", f"{ops_dir}/tail_ring.py")
+    dec = _load_mod("vllm.v1.attention.ops.manifold.triton_decode", f"{ops_dir}/triton_decode.py")
+    kivi = _load_mod("vllm.v1.attention.ops.manifold.kivi_ops", f"{ops_dir}/kivi_ops.py")
 
 
 def bench_cg_ms(fn, warmup: int = 8, iters: int = 40) -> float:
@@ -75,6 +102,21 @@ def bench_cg_ms(fn, warmup: int = 8, iters: int = 40) -> float:
 
 
 def main() -> None:
+    ap = argparse.ArgumentParser(description="CUDA-Graph per-layer e2e decode-step benchmark vs FA2.")
+    ap.add_argument(
+        "--vllm-repo",
+        default=os.environ.get("MANIFOLD_VLLM_REPO", ""),
+        help="Path to vLLM checkout containing in-tree ManifoldKV ops (or set MANIFOLD_VLLM_REPO).",
+    )
+    ap.add_argument(
+        "--out",
+        default=str(REPO_ROOT / "results" / "mkv_r7_e2e_step_vs_fa2_cg_rtx3060.json"),
+        help="Output JSON path.",
+    )
+    args = ap.parse_args()
+    if not torch.cuda.is_available():
+        raise RuntimeError("This CUDA-graph benchmark requires a CUDA GPU.")
+    _load_ops(args.vllm_repo)
     dev = torch.device("cuda")
     gpu_name = torch.cuda.get_device_name(0)
     print(f"GPU: {gpu_name} | Round 7 CUDA-Graph E2E Step (FA2 vs KIVI-2b vs MKV 2b/4b/5b L1-LUT + PagedTailPool)")
@@ -229,7 +271,8 @@ def main() -> None:
             flush=True,
         )
 
-    out_path = "/home/dario/manifold-kv/results/mkv_r7_e2e_step_vs_fa2_cg_rtx3060.json"
+    out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     with open(out_path, "w") as f:
         json.dump({"gpu": gpu_name, "cuda_graph": True, "paged_tail_pool": True, "block_size": block_size, "rows": rows}, f, indent=2)
     print(f"[Saved] {out_path}")

@@ -16,7 +16,7 @@ import sys
 from pathlib import Path
 import torch
 
-ROOT = Path("/home/dario/manifold-kv")
+ROOT = Path(__file__).resolve().parent.parent
 RES = ROOT / "results"
 FAILS = []
 

@@ -9,58 +9,78 @@ import argparse
 import gc
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
 import time
 import torch
 
-os.environ.setdefault("VLLM_TARGET_DEVICE", "xpu")
-os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
+REPO_ROOT = Path(__file__).resolve().parent.parent
 os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
-os.environ.setdefault("VLLM_XPU_ENABLE_XPU_GRAPH", "1")
+
+
+def _configure_vllm_device(device: str) -> str:
+    if device == "auto":
+        if torch.cuda.is_available():
+            device = "cuda"
+        elif hasattr(torch, "xpu") and torch.xpu.is_available():
+            device = "xpu"
+        else:
+            device = "cpu"
+    if device == "xpu":
+        os.environ.setdefault("VLLM_TARGET_DEVICE", "xpu")
+        os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
+        os.environ.setdefault("VLLM_XPU_ENABLE_XPU_GRAPH", "1")
+    elif device == "cuda":
+        os.environ.setdefault("VLLM_TARGET_DEVICE", "cuda")
+    return device
+
 
 TIERS = [8192, 32768, 131072, 256000]
+_DEFAULT_VLLM_REPO = os.environ.get("MANIFOLD_VLLM_REPO", "")
+_DEFAULT_QWEN38 = os.environ.get("MANIFOLD_QWEN38_MODEL", "Qwen/Qwen3-4B-Instruct-2507")
+_DEFAULT_INKLING = os.environ.get("INKLING_MODEL_DIR", "thinkingmachines/Inkling-2-Mini")
 
 MODELS = {
     "lfm3": {
         "id": "LiquidAI/LFM3-1.7B",
-        "repo": "/mnt/ssd/inkling2-workspace/vllm-manifold-kv",
+        "repo": _DEFAULT_VLLM_REPO,
         "max_model_len": 262144,
         "gpu_mem": 0.88,
         "tiers": [8192, 32768, 131072, 256000],
     },
     "qwen35": {
         "id": "Qwen/Qwen3.5-4B",
-        "repo": "/mnt/ssd/inkling2-workspace/vllm-manifold-kv",
+        "repo": _DEFAULT_VLLM_REPO,
         "max_model_len": 262144,
         "gpu_mem": 0.88,
         "tiers": [8192, 32768, 131072, 256000],
     },
     "qwen38": {
-        "id": "/mnt/ssd/b70-prep/b70w4-orca-gptq",
-        "repo": "/mnt/ssd/vllm-manifold-kv",
+        "id": _DEFAULT_QWEN38,
+        "repo": _DEFAULT_VLLM_REPO,
         "max_model_len": 262144,
         "gpu_mem": 0.90,
         "tiers": [8192, 32768, 131072],
     },
     "qwen38_mtp": {
-        "id": "/mnt/ssd/b70-prep/b70w4-orca-gptq",
-        "repo": "/mnt/ssd/vllm-manifold-kv",
+        "id": _DEFAULT_QWEN38,
+        "repo": _DEFAULT_VLLM_REPO,
         "max_model_len": 262144,
         "gpu_mem": 0.90,
         "tiers": [8192, 32768, 131072],
         "speculative_config": {"method": "mtp", "num_speculative_tokens": 4},
     },
     "inkling2": {
-        "id": "/mnt/ssd/inkling2-workspace/Inkling-2-Mini",
-        "repo": "/mnt/ssd/inkling2-workspace/vllm-manifold-kv",
+        "id": _DEFAULT_INKLING,
+        "repo": _DEFAULT_VLLM_REPO,
         "max_model_len": 16384,
         "gpu_mem": 0.90,
         "tiers": [2048, 4096, 8192, 16000],
     },
     "inkling2_dspark": {
-        "id": "/mnt/ssd/inkling2-workspace/Inkling-2-Mini",
-        "repo": "/mnt/ssd/inkling2-workspace/vllm-manifold-kv",
+        "id": _DEFAULT_INKLING,
+        "repo": _DEFAULT_VLLM_REPO,
         "max_model_len": 3072,
         "gpu_mem": 0.92,
         "tiers": [2048],
@@ -213,14 +233,16 @@ def run_one(mk: str, dt: str, n_decode: int = 256):
 
 
 def main():
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(description="Steady-state vLLM Pareto benchmark across context-length tiers (8K-256K).")
+    ap.add_argument("--device", default="auto", choices=("auto", "cuda", "xpu", "cpu"))
     ap.add_argument("--models", nargs="+", default=["lfm3", "qwen35", "qwen38"])
     ap.add_argument("--dtypes", nargs="+", default=["auto", "fp8", "turboquant_3bit_nc", "manifold_2b2b", "manifold_4b4b", "manifold_5b5b_fp16"])
     ap.add_argument("--n-decode", type=int, default=256)
-    ap.add_argument("--out", default="/home/dario/manifold-kv/results/vllm_pareto_256k_b70.json")
+    ap.add_argument("--out", default=str(REPO_ROOT / "results" / "vllm_pareto_256k_b70.json"))
     ap.add_argument("--single", nargs=2, default=None)
     args = ap.parse_args()
 
+    resolved_dev = _configure_vllm_device(args.device)
     if args.single is not None:
         mk, dt = args.single
         res = run_one(mk, dt, n_decode=args.n_decode)
@@ -231,9 +253,10 @@ def main():
     for mk in args.models:
         all_res.setdefault(mk, {})
         env = os.environ.copy()
-        env["PYTHONPATH"] = MODELS[mk]["repo"]
+        if MODELS[mk]["repo"]:
+            env["PYTHONPATH"] = MODELS[mk]["repo"]
         for dt in args.dtypes:
-            cmd = [sys.executable, "-u", __file__, "--single", mk, dt, "--n-decode", str(args.n_decode)]
+            cmd = [sys.executable, "-u", __file__, "--device", resolved_dev, "--single", mk, dt, "--n-decode", str(args.n_decode)]
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env, bufsize=1)
             parsed = None
             tail_lines = []

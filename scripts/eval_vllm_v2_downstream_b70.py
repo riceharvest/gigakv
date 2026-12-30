@@ -197,6 +197,8 @@ def run_single_dtype(
     out_file: str,
     gpu_mem: float = 0.88,
     max_num_seqs: int = 128,
+    math_file: str = "",
+    longbench_dir: str = "",
 ):
     from vllm import LLM, SamplingParams
 
@@ -238,8 +240,13 @@ def run_single_dtype(
     }
 
     if run_math:
+        if not math_file or not os.path.isfile(math_file):
+            raise FileNotFoundError(
+                f"MATH-500 JSONL file not found ({math_file!r}). "
+                "Pass --math-file /path/to/math500.jsonl or set MANIFOLD_MATH500_PATH / MANIFOLD_DATA_DIR."
+            )
         tm0 = time.time()
-        items = [json.loads(line) for line in open("/mnt/ssd/wsp-autopsy/math500.jsonl")]
+        items = [json.loads(line) for line in open(math_file)]
         prompts = []
         for it in items:
             msgs = [
@@ -279,13 +286,21 @@ def run_single_dtype(
         )
 
     if run_longbench:
+        if not longbench_dir or not os.path.isdir(longbench_dir):
+            raise FileNotFoundError(
+                f"LongBench data directory not found ({longbench_dir!r}). "
+                "Pass --longbench-dir /path/to/longbench_data/data or set MANIFOLD_LONGBENCH_DIR / MANIFOLD_DATA_DIR."
+            )
         tl0 = time.time()
         lb_tasks = ["hotpotqa", "2wikimqa", "musique", "qasper", "multifieldqa_en", "narrativeqa", "lcc", "repobench-p"]
         lb_res = {}
         max_prompt_toks = max_model_len - 256
         for task in lb_tasks:
             tt = time.time()
-            raw_items = [json.loads(line) for line in open(f"/mnt/ssd/longbench_data/data/{task}.jsonl")]
+            task_path = os.path.join(longbench_dir, f"{task}.jsonl")
+            if not os.path.isfile(task_path):
+                raise FileNotFoundError(f"LongBench task file not found: {task_path}")
+            raw_items = [json.loads(line) for line in open(task_path)]
             if lb_max_samples > 0:
                 raw_items = raw_items[:lb_max_samples]
             tmpl = LONGBENCH_PROMPTS[task]
@@ -339,11 +354,16 @@ def run_single_dtype(
 
 
 if __name__ == "__main__":
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--model", default="/mnt/ssd/models/Qwen3-4B-Instruct-2507")
+    data_dir = os.environ.get("MANIFOLD_DATA_DIR", "")
+    default_math = os.environ.get("MANIFOLD_MATH500_PATH", os.path.join(data_dir, "math500.jsonl") if data_dir else "")
+    default_lb = os.environ.get("MANIFOLD_LONGBENCH_DIR", os.path.join(data_dir, "longbench_data", "data") if data_dir else "")
+    ap = argparse.ArgumentParser(description="vLLM downstream MATH-500 & LongBench-8 evaluation.")
+    ap.add_argument("--model", default="Qwen/Qwen3-4B-Instruct-2507")
     ap.add_argument("--kv-dtype", required=True)
     ap.add_argument("--math", action="store_true")
+    ap.add_argument("--math-file", default=default_math, help="Path to math500.jsonl (or set MANIFOLD_MATH500_PATH / MANIFOLD_DATA_DIR).")
     ap.add_argument("--longbench", action="store_true")
+    ap.add_argument("--longbench-dir", default=default_lb, help="Directory containing LongBench <task>.jsonl files (or set MANIFOLD_LONGBENCH_DIR / MANIFOLD_DATA_DIR).")
     ap.add_argument("--lb-samples", type=int, default=100)
     ap.add_argument("--max-model-len", type=int, default=16384)
     ap.add_argument("--gpu-mem", type=float, default=0.88)
@@ -354,4 +374,5 @@ if __name__ == "__main__":
         args.model, args.kv_dtype, args.math, args.longbench,
         args.lb_samples, args.max_model_len, args.out,
         gpu_mem=args.gpu_mem, max_num_seqs=args.max_num_seqs,
+        math_file=args.math_file, longbench_dir=args.longbench_dir,
     )

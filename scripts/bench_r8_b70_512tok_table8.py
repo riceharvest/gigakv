@@ -14,15 +14,32 @@ import argparse
 import gc
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import time
 
-os.environ.setdefault("VLLM_TARGET_DEVICE", "xpu")
-os.environ.setdefault("VLLM_PLUGINS", "xpu")
-os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
-os.environ.setdefault("HF_HUB_OFFLINE", "1")
-os.environ.setdefault("VLLM_XPU_ENABLE_XPU_GRAPH", "1")
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _configure_vllm_device(device: str) -> str:
+    import torch
+    if device == "auto":
+        if torch.cuda.is_available():
+            device = "cuda"
+        elif hasattr(torch, "xpu") and torch.xpu.is_available():
+            device = "xpu"
+        else:
+            device = "cpu"
+    if device == "xpu":
+        os.environ.setdefault("VLLM_TARGET_DEVICE", "xpu")
+        os.environ.setdefault("VLLM_PLUGINS", "xpu")
+        os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
+        os.environ.setdefault("VLLM_XPU_ENABLE_XPU_GRAPH", "1")
+    elif device == "cuda":
+        os.environ.setdefault("VLLM_TARGET_DEVICE", "cuda")
+    return device
 
 
 def run_worker(
@@ -129,38 +146,46 @@ def run_worker(
         pass
     del llm
     gc.collect()
-    if torch.xpu.is_available():
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    elif hasattr(torch, "xpu") and torch.xpu.is_available():
         torch.xpu.empty_cache()
     return row
 
 
 def main():
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(description="Realistic 512-token batched long-context vLLM benchmark.")
     ap.add_argument("--worker", action="store_true")
+    ap.add_argument("--device", default="auto", choices=("auto", "cuda", "xpu", "cpu"))
     ap.add_argument("--model", default="")
+    ap.add_argument("--qwen3-model", default="Qwen/Qwen3-4B-Instruct-2507")
+    ap.add_argument("--qwen35-model", default="Qwen/Qwen3.5-4B")
     ap.add_argument("--kv-dtype", default="")
     ap.add_argument("--batch-b", type=int, default=1)
     ap.add_argument("--max-seqs", type=int, default=8)
     ap.add_argument("--ctx-len", type=int, default=131072)
     ap.add_argument("--n-decode", type=int, default=512)
     ap.add_argument("--gpu-mem", type=float, default=0.90)
-    ap.add_argument("--out", default="/home/dario/manifold-kv/results/r8_vllm_batched_table8_512tok_b70.json")
+    ap.add_argument("--out", default=str(REPO_ROOT / "results" / "r8_vllm_batched_table8_512tok_b70.json"))
     args = ap.parse_args()
 
+    resolved_dev = _configure_vllm_device(args.device)
     if args.worker:
         row = run_worker(
             args.model, args.kv_dtype, args.batch_b, args.max_seqs,
             ctx_len=args.ctx_len, n_decode=args.n_decode, gpu_mem=args.gpu_mem,
         )
-        with open(args.out, "w") as f:
+        out_p = Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        with open(out_p, "w") as f:
             json.dump(row, f, indent=2)
         return
 
     results = json.load(open(args.out)) if os.path.exists(args.out) else []
     done = {(r["model"], r["kv_dtype"], r["B"]) for r in results if "error" not in r}
 
-    q3 = "/mnt/ssd/models/Qwen3-4B-Instruct-2507"
-    q35 = "Qwen/Qwen3.5-4B"
+    q3 = args.qwen3_model
+    q35 = args.qwen35_model
     plan = [
         # Dense Qwen3-4B (36 layers)
         (q3, "fp8", 1, 8),
@@ -179,11 +204,12 @@ def main():
         if key in done:
             print(f"[Skip] {key}", flush=True)
             continue
-        tmp = f"/tmp/r8_b70_512tok_{idx}.json"
+        tmp = os.path.join(tempfile.gettempdir(), f"r8_512tok_{idx}.json")
         if os.path.exists(tmp):
             os.remove(tmp)
         cmd = [
             sys.executable, "-u", __file__, "--worker",
+            "--device", resolved_dev,
             "--model", model, "--kv-dtype", dt,
             "--batch-b", str(b), "--max-seqs", str(ms),
             "--ctx-len", str(args.ctx_len), "--n-decode", str(args.n_decode),

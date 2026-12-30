@@ -11,6 +11,7 @@ Key engineering features:
 """
 import json
 import math
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
@@ -19,10 +20,7 @@ import torch
 import torch.nn.functional as F
 from safetensors import safe_open
 
-INKLING_SNAP = (
-    "/mnt/hdd/hf-ced/hub/models--thinkingmachines--Inkling-2-Mini/"
-    "snapshots/c9d028302cd0f035fdf8e7e91f089a4ce94d2195"
-)
+INKLING_SNAP = os.environ.get("INKLING_MODEL_DIR", "")
 
 E2M1_TABLE = (
     0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
@@ -329,7 +327,18 @@ class Inkling2LoopEngine:
     """Standalone PyTorch Inkling-2-Mini text runner with compressed NVFP4/MXFP8 MoE experts."""
 
     def __init__(self, path: str = INKLING_SNAP, device: torch.device = torch.device("cpu"), dtype=torch.bfloat16):
+        if not path:
+            raise ValueError(
+                "Inkling-2-Mini checkpoint directory not specified. "
+                "Pass `path=...` or set the INKLING_MODEL_DIR environment variable "
+                "to a local snapshot of `thinkingmachines/Inkling-2-Mini`."
+            )
         self.path = Path(path)
+        if not (self.path / "config.json").is_file():
+            raise FileNotFoundError(
+                f"Inkling-2-Mini config.json not found under {self.path}. "
+                "Pass a valid local snapshot path or set INKLING_MODEL_DIR."
+            )
         self.device = device
         self.dtype = dtype
 

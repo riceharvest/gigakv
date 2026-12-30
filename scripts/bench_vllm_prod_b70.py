@@ -12,19 +12,22 @@ from __future__ import annotations
 import argparse
 import json
 import os
+from pathlib import Path
 import time
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--model", default="/mnt/ssd/b70-prep/b70w4-orca-gptq")
+    ap = argparse.ArgumentParser(description="Production steady-state vLLM benchmark (B=1 and B=4).")
+    ap.add_argument("--model", default=os.environ.get("MANIFOLD_MODEL", "Qwen/Qwen3-4B-Instruct-2507"))
     ap.add_argument("--kv-cache-dtype", default="manifold_2b2b")
     ap.add_argument("--max-model-len", type=int, default=16384)
     ap.add_argument("--gpu-mem-util", type=float, default=0.88)
     ap.add_argument("--n-decode", type=int, default=128)
     ap.add_argument("--enforce-eager", action="store_true")
     ap.add_argument("--skip-8k", action="store_true")
-    ap.add_argument("--out", default="/home/dario/manifold-kv/results/vllm_prod_qwen38_27b_b70.json")
+    ap.add_argument("--out", default=str(REPO_ROOT / "results" / "vllm_prod_qwen38_27b_b70.json"))
     args = ap.parse_args()
 
     from vllm import LLM, SamplingParams

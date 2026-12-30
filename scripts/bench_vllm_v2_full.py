@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import subprocess
 import time
 from pathlib import Path
@@ -44,14 +45,24 @@ def _extract_kv_capacity(llm) -> dict:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--model", default="/mnt/ssd/b70-prep/b70w4-orca-gptq")
+    repo_root = Path(__file__).resolve().parent.parent
+    data_dir = os.environ.get("MANIFOLD_DATA_DIR", "")
+    default_wiki = os.environ.get("MANIFOLD_WIKI_PATH", str(Path(data_dir) / "wiki.test.raw") if data_dir else "")
+    ap = argparse.ArgumentParser(description="vLLM KV-cache capacity and decode-logprob accuracy benchmark.")
+    ap.add_argument("--model", default=os.environ.get("MANIFOLD_MODEL", "Qwen/Qwen3-4B-Instruct-2507"))
     ap.add_argument("--kv-cache-dtype", required=True)
+    ap.add_argument("--wiki", default=default_wiki, help="Path to WikiText-2 test corpus (wiki.test.raw), or set MANIFOLD_WIKI_PATH / MANIFOLD_DATA_DIR.")
     ap.add_argument("--max-model-len", type=int, default=36000)
     ap.add_argument("--gpu-mem-util", type=float, default=0.88)
     ap.add_argument("--ref-logprobs", default="/tmp/vllm_qwen38_auto_logprobs.npz")
-    ap.add_argument("--out", default="/home/dario/manifold-kv/results/vllm_v2_capacity_kl_b70.json")
+    ap.add_argument("--out", default=str(repo_root / "results" / "vllm_v2_capacity_kl_b70.json"))
     args = ap.parse_args()
+
+    if not args.wiki or not Path(args.wiki).is_file():
+        raise FileNotFoundError(
+            f"WikiText-2 corpus not found ({args.wiki!r}). "
+            "Pass --wiki /path/to/wiki.test.raw or set MANIFOLD_WIKI_PATH / MANIFOLD_DATA_DIR."
+        )
 
     import vllm
     from vllm import LLM, SamplingParams
@@ -102,7 +113,7 @@ def main() -> None:
     # top-20 logprobs on `auto` and compare token log-probabilities / agreement, AND
     # measure multi-chunk continuation (prefix cached -> decode 64 tokens) to exercise
     # the real quantized KV cache!
-    wiki_text = Path("/home/dario/b70_prep/bolt/data/wiki.test.raw").read_text()
+    wiki_text = Path(args.wiki).read_text()
     passages = [
         wiki_text[500:4500],
         wiki_text[8000:12000],

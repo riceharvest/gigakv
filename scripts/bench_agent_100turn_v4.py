@@ -1228,7 +1228,12 @@ def run_benchmark(args: argparse.Namespace) -> Dict[str, Any]:
     apply_profile("agent-parallel-longctx")
 
     if args.device == "auto":
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        if torch.cuda.is_available():
+            device = torch.device("cuda")
+        elif hasattr(torch, "xpu") and torch.xpu.is_available():
+            device = torch.device("xpu")
+        else:
+            device = torch.device("cpu")
     else:
         device = torch.device(args.device)
     dtype = torch.bfloat16 if args.dtype == "bf16" else torch.float16
@@ -1669,7 +1674,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--num-turns", type=int, default=100, help="Number of growing tool-calling turns")
     p.add_argument("--prefix-tokens", type=int, default=128, help="Shared system/repo prefix length (mult of 16)")
     p.add_argument("--turn-tokens", type=int, default=16, help="Tokens appended per agent per turn")
-    p.add_argument("--device", default="auto", choices=("auto", "cuda", "cpu"))
+    p.add_argument("--device", default="auto", choices=("auto", "cuda", "xpu", "cpu"))
     p.add_argument("--dtype", default="bf16", choices=("bf16", "fp16"))
     p.add_argument("--kv-budget-pages-per-layer", type=int, default=0, help="Override KV page budget for auto-demotion")
     p.add_argument("--methods", default="bf16,fp8,kivi2b,manifold_v4")

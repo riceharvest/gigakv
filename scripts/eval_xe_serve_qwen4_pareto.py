@@ -22,11 +22,14 @@ import os
 import shutil
 import struct
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
 import numpy as np
 from tokenizers import Tokenizer
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 MODES = [
     ("bf16",        512, "xe-serve"),
@@ -62,19 +65,22 @@ def build_wikitext_bin(wiki_path: Path, tok_path: Path, out_bin: Path, S: int, L
 
 
 def run_eval_mode(
-    xe_bin: Path, model_dir: Path, ngram_bin: Path, kernels_dir: Path,
+    xe_bin: Path, model_dir: Path, ngram_bin: Path | None, kernels_dir: Path,
     mode: str, in_bin: Path, out_bin: Path, max_seq: int
 ) -> float:
     cmd = [
         str(xe_bin),
         "--model", str(model_dir),
-        "--ngram-table", str(ngram_bin),
+    ]
+    if ngram_bin is not None:
+        cmd.extend(["--ngram-table", str(ngram_bin)])
+    cmd.extend([
         "--kernels", str(kernels_dir),
         "--kv-quant", mode,
         "--no-vision", "--no-mtp",
         "--max-seq", str(max_seq),
         "--eval-seq-logits", str(in_bin), str(out_bin),
-    ]
+    ])
     t0 = time.time()
     proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     dt = time.time() - t0
@@ -99,19 +105,32 @@ def log_softmax_f32(x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--xe-bin", default="/mnt/ssd/xe-serve-manifold-kv/build/xe-serve")
-    ap.add_argument("--kernels", default="/mnt/ssd/xe-serve-manifold-kv/kernels")
-    ap.add_argument("--model", default="/mnt/ssd/models/Qwen4-35B-A3B-XeBit4.9")
-    ap.add_argument("--ngram", default="/mnt/ssd/models/Qwen4-35B-A3B-PLE/ngram_int8_row128.bin")
-    ap.add_argument("--wiki", default="/home/dario/b70_prep/bolt/data/wiki.test.raw")
-    ap.add_argument("--tmp-dir", default="/mnt/ssd/xe_pareto_tmp")
-    ap.add_argument("--out-json", default="/home/dario/manifold-kv/results/xe_serve_qwen4_kv_pareto.json")
+    xe_repo = os.environ.get("XE_SERVE_REPO", "")
+    data_dir = os.environ.get("MANIFOLD_DATA_DIR", "")
+    default_wiki = os.environ.get("MANIFOLD_WIKI_PATH", str(Path(data_dir) / "wiki.test.raw") if data_dir else "")
+    ap = argparse.ArgumentParser(description="7-mode KV quantization Pareto benchmark for xe-serve.")
+    ap.add_argument("--xe-bin", default=str(Path(xe_repo) / "build" / "xe-serve") if xe_repo else (shutil.which("xe-serve") or ""), help="Path to xe-serve binary (or set XE_SERVE_REPO).")
+    ap.add_argument("--kernels", default=str(Path(xe_repo) / "kernels") if xe_repo else "", help="Path to xe-serve kernels directory (or set XE_SERVE_REPO).")
+    ap.add_argument("--model", required=True, help="Local path to xe-serve Qwen4 model directory.")
+    ap.add_argument("--ngram", default="", help="Optional path to PLE ngram table binary.")
+    ap.add_argument("--wiki", default=default_wiki, help="Path to WikiText-2 test corpus (wiki.test.raw), or set MANIFOLD_WIKI_PATH / MANIFOLD_DATA_DIR.")
+    ap.add_argument("--tmp-dir", default=str(Path(tempfile.gettempdir()) / "xe_pareto_tmp"))
+    ap.add_argument("--out-json", default=str(REPO_ROOT / "results" / "xe_serve_qwen4_kv_pareto.json"))
     ap.add_argument("--S", type=int, default=2)
     ap.add_argument("--L", type=int, default=4096)
     ap.add_argument("--chunk", type=int, default=64)
     ap.add_argument("--keep-tmp", action="store_true")
     args = ap.parse_args()
+
+    for label, pth, hint in (
+        ("xe-serve binary", args.xe_bin, "Pass --xe-bin or set XE_SERVE_REPO."),
+        ("kernels dir", args.kernels, "Pass --kernels or set XE_SERVE_REPO."),
+        ("WikiText corpus", args.wiki, "Pass --wiki /path/to/wiki.test.raw or set MANIFOLD_WIKI_PATH."),
+    ):
+        if not pth or not Path(pth).exists():
+            raise FileNotFoundError(f"Missing {label} ({pth!r}). {hint}")
+    if not (Path(args.model) / "tokenizer.json").is_file():
+        raise FileNotFoundError(f"Model directory missing tokenizer.json: {args.model}")
 
     tmp_dir = Path(args.tmp_dir)
     tmp_dir.mkdir(parents=True, exist_ok=True)
@@ -121,15 +140,16 @@ def main():
     print(f"[1/3] Building WikiText-2 eval tensor S={args.S}, L={args.L} ({args.S * args.L} tokens)...")
     ids = build_wikitext_bin(Path(args.wiki), tok_path, in_bin, args.S, args.L)
 
-    print(f"[2/3] Running xe-serve --eval-seq-logits across all {len(MODES)} modes on Arc Pro B70...")
+    print(f"[2/3] Running xe-serve --eval-seq-logits across all {len(MODES)} modes...")
     logit_paths: dict[str, Path] = {}
     eval_wall: dict[str, float] = {}
     max_seq = max(4096, args.L + 64)
+    ngram_path = Path(args.ngram) if args.ngram else None
     for mode, _, _ in MODES:
         out_bin = tmp_dir / f"logits_{mode}.bin"
         logit_paths[mode] = out_bin
         eval_wall[mode] = run_eval_mode(
-            Path(args.xe_bin), Path(args.model), Path(args.ngram), Path(args.kernels),
+            Path(args.xe_bin), Path(args.model), ngram_path, Path(args.kernels),
             mode, in_bin, out_bin, max_seq,
         )
 

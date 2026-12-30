@@ -10,19 +10,20 @@ Verifies directly inside production vLLM v1 at default max_num_seqs=256 and gpu_
 """
 from __future__ import annotations
 
+import argparse
 import gc
 import json
 import os
+from pathlib import Path
 import time
 
-os.environ.setdefault("HF_HUB_OFFLINE", "1")
+REPO_ROOT = Path(__file__).resolve().parent.parent
 os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
-
-import torch
-from vllm import LLM, SamplingParams
 
 
 def verify_mode(model: str, kv_dtype: str, run_b256: bool = False) -> dict:
+    import torch
+    from vllm import LLM, SamplingParams
     print(f"\n=== B=256 BlockPool-Tail Verify: {kv_dtype} (gpu_mem=0.90, max_num_seqs=256) ===", flush=True)
     t0 = time.time()
     llm = LLM(
@@ -124,23 +125,24 @@ def verify_mode(model: str, kv_dtype: str, run_b256: bool = False) -> dict:
 
     del llm
     gc.collect()
-    if torch.xpu.is_available():
-        torch.xpu.empty_cache()
-    elif torch.cuda.is_available():
+    if torch.cuda.is_available():
         torch.cuda.empty_cache()
+    elif hasattr(torch, "xpu") and torch.xpu.is_available():
+        torch.xpu.empty_cache()
     return res
 
 
 def main():
-    import argparse
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(description="BlockPool-backed tail stress & capacity verification at B=256.")
+    ap.add_argument("--model", default="Qwen/Qwen3-4B-Instruct-2507")
     ap.add_argument("--kv-dtype", required=True)
     ap.add_argument("--stress", action="store_true")
+    ap.add_argument("--out", default=str(REPO_ROOT / "results" / "r8_b70_bp_tail_b256_g90.json"))
     args = ap.parse_args()
-    model = "/mnt/ssd/models/Qwen3-4B-Instruct-2507"
-    out_path = "/home/dario/manifold-kv/results/r8_b70_bp_tail_b256_g90.json"
-    results = json.load(open(out_path)) if os.path.exists(out_path) else {}
-    results[args.kv_dtype] = verify_mode(model, args.kv_dtype, run_b256=args.stress)
+    out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    results = json.load(open(out_path)) if out_path.exists() else {}
+    results[args.kv_dtype] = verify_mode(args.model, args.kv_dtype, run_b256=args.stress)
     with open(out_path, "w") as f:
         json.dump(results, f, indent=2)
     if "auto" in results:

@@ -477,9 +477,10 @@ def greedy_generate_lfm3(model, hook, pids: List[int], cfg, max_new: int) -> Lis
     hook.cfg = cfg
     hook.profile_ws = None
     seq = list(pids)
+    dev = next(model.parameters()).device
     with torch.no_grad():
         for _ in range(max_new):
-            x = torch.tensor([seq], dtype=torch.long, device="cuda")
+            x = torch.tensor([seq], dtype=torch.long, device=dev)
             h = model.model(input_ids=x, use_cache=False).last_hidden_state[0, -1:]
             nxt = int(model.lm_head(h).argmax(-1).item())
             seq.append(nxt)
@@ -590,12 +591,15 @@ def cfg_bytes_all(cfg):
 
 
 def main():
+    from pathlib import Path
+    res_dir = Path(__file__).resolve().parent.parent / "results"
     ap = argparse.ArgumentParser()
-    ap.add_argument("--pack", default="/content/lfm3_paper_pack_v2.pt")
-    ap.add_argument("--ruler", default="/content/ruler_lfm3_sub.pt")
-    ap.add_argument("--out", default="/content/lfm3_paper_results.json")
+    ap.add_argument("--pack", default=str(res_dir / "lfm3_paper_pack_v2.pt"))
+    ap.add_argument("--ruler", default=str(res_dir / "ruler_lfm3_sub.pt"))
+    ap.add_argument("--out", default=str(res_dir / "lfm3_paper_results.json"))
     ap.add_argument("--n-eval", type=int, default=30)
     ap.add_argument("--n-32k", type=int, default=12)
+    ap.add_argument("--device", default="auto", choices=("auto", "cuda", "xpu", "cpu"))
     ap.add_argument("--resume", action="store_true")
     args = ap.parse_args()
 
@@ -603,26 +607,36 @@ def main():
     apply_transformers_compat()
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
+    if args.device == "auto":
+        if torch.cuda.is_available():
+            dev = torch.device("cuda")
+        elif hasattr(torch, "xpu") and torch.xpu.is_available():
+            dev = torch.device("xpu")
+        else:
+            dev = torch.device("cpu")
+    else:
+        dev = torch.device(args.device)
+
     model_id = "LiquidAI/LFM3-1.7B-Base"
     tok = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
-    cc = torch.cuda.get_device_capability(0)
-    use_dtype = torch.bfloat16 if cc[0] >= 8 else torch.float16
-    print(f"Loading {model_id} in {use_dtype} (cc={cc})...", flush=True)
+    cc = torch.cuda.get_device_capability(0) if dev.type == "cuda" else None
+    use_dtype = torch.bfloat16 if (cc is None or cc[0] >= 8) else torch.float16
+    print(f"Loading {model_id} on {dev} in {use_dtype} (cc={cc})...", flush=True)
     model = AutoModelForCausalLM.from_pretrained(
         model_id, dtype=use_dtype, trust_remote_code=True, attn_implementation="sdpa"
-    ).to("cuda").eval()
+    ).to(dev).eval()
     rot = model.model.rotary_emb
     if any(n.endswith("inv_freq") and b.dtype != torch.float32 for n, b in rot.named_buffers()):
-        model.model.rotary_emb = type(rot)(model.model.config, device="cuda")
+        model.model.rotary_emb = type(rot)(model.model.config, device=dev)
 
     pack = torch.load(args.pack, map_location="cpu", weights_only=False)
-    calib_docs = [torch.tensor([d[:8192]], dtype=torch.long, device="cuda") for d in pack["calib"]]
+    calib_docs = [torch.tensor([d[:8192]], dtype=torch.long, device=dev) for d in pack["calib"]]
     stride = max(1, len(pack["eval_8k"]) // args.n_eval)
-    eval_8k = [torch.tensor([pack["eval_8k"][i][:8192]], dtype=torch.long, device="cuda") for i in range(0, len(pack["eval_8k"]), stride)][: args.n_eval]
+    eval_8k = [torch.tensor([pack["eval_8k"][i][:8192]], dtype=torch.long, device=dev) for i in range(0, len(pack["eval_8k"]), stride)][: args.n_eval]
     eval_8k_doms = [pack["eval_8k_domains"][i] for i in range(0, len(pack["eval_8k"]), stride)][: args.n_eval]
     if args.n_32k > 0 and pack.get("eval_32k"):
         stride32 = max(1, len(pack["eval_32k"]) // args.n_32k)
-        eval_32k = [torch.tensor([pack["eval_32k"][i][:32768]], dtype=torch.long, device="cuda") for i in range(0, len(pack["eval_32k"]), stride32)][: args.n_32k]
+        eval_32k = [torch.tensor([pack["eval_32k"][i][:32768]], dtype=torch.long, device=dev) for i in range(0, len(pack["eval_32k"]), stride32)][: args.n_32k]
         eval_32k_doms = [pack["eval_32k_domains"][i] for i in range(0, len(pack["eval_32k"]), stride32)][: args.n_32k]
     else:
         eval_32k, eval_32k_doms = [], []

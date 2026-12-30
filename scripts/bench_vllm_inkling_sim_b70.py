@@ -9,9 +9,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import time
 from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def _git_sha(repo: str) -> str:
@@ -24,10 +27,10 @@ def _git_sha(repo: str) -> str:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--model", default="/mnt/ssd/inkling2-workspace/Inkling-2-Mini")
+    ap = argparse.ArgumentParser(description="Inkling-2-Mini accuracy-simulation check in vLLM.")
+    ap.add_argument("--model", default=os.environ.get("INKLING_MODEL_DIR", "thinkingmachines/Inkling-2-Mini"))
     ap.add_argument("--kv-cache-dtype", required=True)
-    ap.add_argument("--out", default="/home/dario/manifold-kv/results/vllm_prod_inkling_b70.json")
+    ap.add_argument("--out", default=str(REPO_ROOT / "results" / "vllm_prod_inkling_b70.json"))
     args = ap.parse_args()
 
     import vllm

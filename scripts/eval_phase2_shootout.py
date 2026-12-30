@@ -331,13 +331,22 @@ def main() -> None:
     ap.add_argument("--out", default="results/phase2_lattice_shootout_lfm3.json")
     ap.add_argument("--local-only", action="store_true")
     ap.add_argument("--arms", nargs="*", default=None, help="Optional subset of arm names to run")
+    ap.add_argument("--device", default="auto", choices=("auto", "cuda", "xpu", "cpu"))
     ap.add_argument("--device-map", default=None, help="Optional HF device_map (e.g. 'auto')")
     args = ap.parse_args()
 
     _apply_lfm3_compat()
     from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if args.device == "auto":
+        if torch.cuda.is_available():
+            device = torch.device("cuda")
+        elif hasattr(torch, "xpu") and torch.xpu.is_available():
+            device = torch.device("xpu")
+        else:
+            device = torch.device("cpu")
+    else:
+        device = torch.device(args.device)
     print(f"Loading {args.model} on {device} (BF16)...", flush=True)
     tok = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True, local_files_only=args.local_only)
     cfg = AutoConfig.from_pretrained(args.model, trust_remote_code=True, local_files_only=args.local_only)

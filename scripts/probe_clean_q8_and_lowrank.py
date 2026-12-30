@@ -6,11 +6,13 @@
   3. Block Low-Rank + Residual ManifoldKV (rank r=4, 8 per 256-tok block in FP8 -> +6/+12 B/head)
      to see if block-local SVD breaks past the 1D Lloyd-Max distortion wall!
 """
-import json, math, sys, time
+import argparse, json, math, os, sys, time
+from pathlib import Path
 import torch
 import torch.nn.functional as F
 
-sys.path.insert(0, "/content")
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import mkv_core as mkv
 import eval_lfm3_paper as elp
 
@@ -80,21 +82,32 @@ def quant_manifold_lr(
 
 
 def main():
+    res_dir = REPO_ROOT / "results"
+    ap = argparse.ArgumentParser(description="Clean Q8 & block low-rank probe on LFM3-1.7B.")
+    ap.add_argument("--pack", default=str(res_dir / "lfm3_paper_pack_v2.pt"))
+    ap.add_argument("--out", default=str(res_dir / "probe_clean_q8_and_lowrank.json"))
+    ap.add_argument("--device", default="auto", choices=("auto", "cuda", "xpu", "cpu"))
+    args = ap.parse_args()
+
     t0 = time.time()
     elp.apply_transformers_compat()
     from transformers import AutoModelForCausalLM
 
+    if args.device == "auto":
+        dev = torch.device("cuda" if torch.cuda.is_available() else ("xpu" if hasattr(torch, "xpu") and torch.xpu.is_available() else "cpu"))
+    else:
+        dev = torch.device(args.device)
     model_id = "LiquidAI/LFM3-1.7B-Base"
-    use_dtype = torch.float16 if torch.cuda.get_device_capability(0)[0] < 8 else torch.bfloat16
+    use_dtype = torch.float16 if (dev.type == "cuda" and torch.cuda.get_device_capability(0)[0] < 8) else torch.bfloat16
     model = AutoModelForCausalLM.from_pretrained(
         model_id, dtype=use_dtype, trust_remote_code=True, attn_implementation="sdpa"
-    ).to("cuda").eval()
+    ).to(dev).eval()
     rot = model.model.rotary_emb
     if any(n.endswith("inv_freq") and b.dtype != torch.float32 for n, b in rot.named_buffers()):
-        model.model.rotary_emb = type(rot)(model.model.config, device="cuda")
+        model.model.rotary_emb = type(rot)(model.model.config, device=dev)
 
-    pack = torch.load("/content/lfm3_paper_pack.pt", map_location="cpu", weights_only=False)
-    eval_docs = [torch.tensor([pack["eval_8k"][i][:8192]], dtype=torch.long, device="cuda") for i in range(0, 18, 3)]
+    pack = torch.load(args.pack, map_location="cpu", weights_only=False)
+    eval_docs = [torch.tensor([pack["eval_8k"][i][:8192]], dtype=torch.long, device=dev) for i in range(0, 18, 3)]
 
     hook = elp.LFM3PaperHook(model)
     orig_qk = hook._quant_k
@@ -178,7 +191,7 @@ def main():
         kr = 100.0 * (1.0 - st["dkce_pooled"] / max(1e-6, drop_dk))
         out[name] = {"bpt": bpt, "comp": round(12288 / bpt, 2), "dce": dm, "kl": kv, "krec": kr, "dce_ci": st["dce_ci"], "kl_ci": st["kl_ci"]}
         print(f"{name:<26} {bpt:>5} {12288/bpt:>4.1f}x {dm:>+9.5f} {kv:>9.5f} {kr:>6.1f}%", flush=True)
-    with open("/content/probe_clean_q8_and_lowrank.json", "w") as f:
+    with open(args.out, "w") as f:
         json.dump(out, f, indent=2)
     print(f"DONE in {time.time()-t0:.1f}s", flush=True)
 

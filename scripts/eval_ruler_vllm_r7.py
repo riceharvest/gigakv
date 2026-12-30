@@ -24,8 +24,6 @@ import random
 import time
 from typing import Dict, List
 
-os.environ.setdefault("HF_HUB_OFFLINE", "1")
-
 _HAYSTACK_SENTENCES = [
     "The grass is green. The sky is blue. The sun is yellow. Here we go. There and back again.",
     "Early software systems balanced memory latency against arithmetic density across layered caches.",

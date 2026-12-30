@@ -11,13 +11,16 @@ and each per-user context depth (256K, 128K, 64K):
 """
 import argparse
 import json
+import os
 import re
+import shutil
 import subprocess
 import tempfile
 import time
 from pathlib import Path
 from tokenizers import Tokenizer
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
 MODES = ["bf16", "int8", "manifold_5b", "int4", "manifold_4b", "manifold_3b", "manifold_2b"]
 DEPTHS = [262144, 131072, 65536]
 
@@ -27,27 +30,43 @@ LINE_RE = re.compile(
 )
 
 
-def wait_for_idle_b70(max_wait_s=600):
+def wait_for_idle_drm(drm_device: str, max_wait_s: int = 600) -> None:
+    if not drm_device or not shutil.which("lsof"):
+        return
     t0 = time.time()
     while time.time() - t0 < max_wait_s:
-        out = subprocess.run(["lsof", "/dev/dri/renderD128"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True).stdout
+        out = subprocess.run(["lsof", drm_device], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True).stdout
         busy = [l for l in out.splitlines()[1:] if not l.startswith("brave")]
         if not busy:
             return
-        print(f"  [wait] B70 renderD128 busy ({len(busy)} fds), waiting 5s...", flush=True)
+        print(f"  [wait] {drm_device} busy ({len(busy)} fds), waiting 5s...", flush=True)
         time.sleep(5)
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--xe-bin", default="/mnt/ssd/xe-serve-manifold-kv/build/xe-serve")
-    ap.add_argument("--kernels", default="/mnt/ssd/xe-serve-manifold-kv/kernels")
-    ap.add_argument("--model", default="/mnt/ssd/models/Qwen4-35B-A3B-XeBit4.9")
-    ap.add_argument("--ngram", default="/mnt/ssd/models/Qwen4-35B-A3B-PLE/ngram_int8_row128.bin")
-    ap.add_argument("--wiki", default="/home/dario/b70_prep/bolt/data/wiki.test.raw")
-    ap.add_argument("--out-json", default="/home/dario/manifold-kv/results/xe_serve_qwen4_kv_batch.json")
+    xe_repo = os.environ.get("XE_SERVE_REPO", "")
+    data_dir = os.environ.get("MANIFOLD_DATA_DIR", "")
+    default_wiki = os.environ.get("MANIFOLD_WIKI_PATH", str(Path(data_dir) / "wiki.test.raw") if data_dir else "")
+    ap = argparse.ArgumentParser(description="Multi-slot batch decode scaling benchmark for xe-serve.")
+    ap.add_argument("--xe-bin", default=str(Path(xe_repo) / "build" / "xe-serve") if xe_repo else (shutil.which("xe-serve") or ""), help="Path to xe-serve binary (or set XE_SERVE_REPO).")
+    ap.add_argument("--kernels", default=str(Path(xe_repo) / "kernels") if xe_repo else "", help="Path to xe-serve kernels directory (or set XE_SERVE_REPO).")
+    ap.add_argument("--model", required=True, help="Local path to xe-serve Qwen4 model directory.")
+    ap.add_argument("--ngram", default="", help="Optional path to PLE ngram table binary.")
+    ap.add_argument("--wiki", default=default_wiki, help="Path to WikiText-2 test corpus (wiki.test.raw), or set MANIFOLD_WIKI_PATH / MANIFOLD_DATA_DIR.")
+    ap.add_argument("--out-json", default=str(REPO_ROOT / "results" / "xe_serve_qwen4_kv_batch.json"))
     ap.add_argument("--modes", default=",".join(MODES))
+    ap.add_argument("--wait-drm-device", default="", help="Optional DRM render node (e.g. /dev/dri/renderD128) to wait until idle between runs.")
     args = ap.parse_args()
+
+    for label, pth, hint in (
+        ("xe-serve binary", args.xe_bin, "Pass --xe-bin or set XE_SERVE_REPO."),
+        ("kernels dir", args.kernels, "Pass --kernels or set XE_SERVE_REPO."),
+        ("WikiText corpus", args.wiki, "Pass --wiki /path/to/wiki.test.raw or set MANIFOLD_WIKI_PATH."),
+    ):
+        if not pth or not Path(pth).exists():
+            raise FileNotFoundError(f"Missing {label} ({pth!r}). {hint}")
+    if not (Path(args.model) / "tokenizer.json").is_file():
+        raise FileNotFoundError(f"Model directory missing tokenizer.json: {args.model}")
 
     modes = [m.strip() for m in args.modes.split(",") if m.strip()]
     tok = Tokenizer.from_file(str(Path(args.model) / "tokenizer.json"))
@@ -71,12 +90,15 @@ def main():
         tf.write(",".join(map(str, seed_ids)))
         tf.flush()
         for mode in modes:
-            wait_for_idle_b70()
+            wait_for_idle_drm(args.wait_drm_device)
             print(f"\n=== Multi-slot batch decode sweep (256K / 128K / 64K): {mode} ===", flush=True)
             cmd = [
                 args.xe_bin,
                 "--model", args.model,
-                "--ngram-table", args.ngram,
+            ]
+            if args.ngram:
+                cmd.extend(["--ngram-table", args.ngram])
+            cmd.extend([
                 "--kernels", args.kernels,
                 "--kv-quant", mode,
                 "--no-vision", "--no-mtp", "--no-update-check",
@@ -85,7 +107,7 @@ def main():
                 "--prefill-chunk", "4096",
                 "--prompt-file", tf.name,
                 "--bench-batch-decode", depths_csv,
-            ]
+            ])
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
             tail = []
             mode_res = {}

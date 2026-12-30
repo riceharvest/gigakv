@@ -6,30 +6,42 @@ import argparse
 import gc
 import json
 import os
+from pathlib import Path
 import sys
 import time
 import torch
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, "/content")
 import mkv_core as mkv
 import eval_dense_paper as edp
 import eval_lfm3_paper as elp
 
 
-def run_dense(model_id: str, pack_path: str, n_eval: int = 18):
+def _resolve_device(device: str) -> torch.device:
+    if device != "auto":
+        return torch.device(device)
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    if hasattr(torch, "xpu") and torch.xpu.is_available():
+        return torch.device("xpu")
+    return torch.device("cpu")
+
+
+def run_dense(model_id: str, pack_path: str, n_eval: int = 18, device: torch.device | None = None):
     from transformers import AutoModelForCausalLM
     t0 = time.time()
-    cc = torch.cuda.get_device_capability(0)
-    use_dtype = torch.bfloat16 if cc[0] >= 8 else torch.float16
-    print(f"\n================ 5B PROBE: {model_id} ({use_dtype}, n={n_eval}) ================", flush=True)
+    dev = device or _resolve_device("auto")
+    cc = torch.cuda.get_device_capability(0) if dev.type == "cuda" else None
+    use_dtype = torch.bfloat16 if (cc is None or cc[0] >= 8) else torch.float16
+    print(f"\n================ 5B PROBE: {model_id} on {dev} ({use_dtype}, n={n_eval}) ================", flush=True)
     model = AutoModelForCausalLM.from_pretrained(
         model_id, dtype=use_dtype, trust_remote_code=True, attn_implementation="sdpa", low_cpu_mem_usage=True
     ).eval()
-    runner = edp.DenseModelRunner(model)
+    runner = edp.DenseModelRunner(model, device=dev)
     pack = torch.load(pack_path, map_location="cpu", weights_only=False)
     stride = max(1, len(pack["eval_8k"]) // n_eval)
-    eval_8k = [torch.tensor([pack["eval_8k"][i][:8192]], dtype=torch.long, device="cuda") for i in range(0, len(pack["eval_8k"]), stride)][:n_eval]
+    eval_8k = [torch.tensor([pack["eval_8k"][i][:8192]], dtype=torch.long, device=dev) for i in range(0, len(pack["eval_8k"]), stride)][:n_eval]
     r_lp, r_nll, km, dd, sce, drop_dk = edp.build_ref(runner, eval_8k, eval_tail=2048)
 
     def all_h(sp):
@@ -70,26 +82,31 @@ def run_dense(model_id: str, pack_path: str, n_eval: int = 18):
         out["paired_vs_fp8"][k] = pt
         print(f"  [PAIRED vs FP8] {k:<28} diff={pt['mean_diff']:+.5f} wins={pt['a_wins']}/{pt['n']} p={pt['p_value']:.2e}", flush=True)
     del runner, model
-    gc.collect(); torch.cuda.empty_cache()
+    gc.collect()
+    if dev.type == "cuda":
+        torch.cuda.empty_cache()
+    elif dev.type == "xpu":
+        torch.xpu.empty_cache()
     print(f"Finished {model_id} in {time.time()-t0:.1f}s", flush=True)
     return out
 
 
-def run_lfm3(pack_path: str, n_eval: int = 18):
+def run_lfm3(pack_path: str, n_eval: int = 18, device: torch.device | None = None):
     elp.apply_transformers_compat()
     from transformers import AutoModelForCausalLM
     t0 = time.time()
-    cc = torch.cuda.get_device_capability(0)
-    use_dtype = torch.bfloat16 if cc[0] >= 8 else torch.float16
+    dev = device or _resolve_device("auto")
+    cc = torch.cuda.get_device_capability(0) if dev.type == "cuda" else None
+    use_dtype = torch.bfloat16 if (cc is None or cc[0] >= 8) else torch.float16
     model_id = "LiquidAI/LFM3-1.7B-Base"
-    print(f"\n================ 5B PROBE: {model_id} ({use_dtype}, n={n_eval}) ================", flush=True)
+    print(f"\n================ 5B PROBE: {model_id} on {dev} ({use_dtype}, n={n_eval}) ================", flush=True)
     model = AutoModelForCausalLM.from_pretrained(
         model_id, dtype=use_dtype, trust_remote_code=True, attn_implementation="sdpa"
-    ).to("cuda").eval()
+    ).to(dev).eval()
     hook = elp.LFM3PaperHook(model)
     pack = torch.load(pack_path, map_location="cpu", weights_only=False)
     stride = max(1, len(pack["eval_8k"]) // n_eval)
-    eval_8k = [torch.tensor([pack["eval_8k"][i][:8192]], dtype=torch.long, device="cuda") for i in range(0, len(pack["eval_8k"]), stride)][:n_eval]
+    eval_8k = [torch.tensor([pack["eval_8k"][i][:8192]], dtype=torch.long, device=dev) for i in range(0, len(pack["eval_8k"]), stride)][:n_eval]
     r_lp, r_nll, km, dd, sce, drop_dk = elp.build_ref(model, hook, eval_8k, eval_tail=2048)
 
     def all6(sp):
@@ -127,27 +144,36 @@ def run_lfm3(pack_path: str, n_eval: int = 18):
         out["paired_vs_fp8"][k] = pt
         print(f"  [PAIRED vs FP8] {k:<28} diff={pt['mean_diff']:+.5f} wins={pt['a_wins']}/{pt['n']} p={pt['p_value']:.2e}", flush=True)
     del hook, model
-    gc.collect(); torch.cuda.empty_cache()
+    gc.collect()
+    if dev.type == "cuda":
+        torch.cuda.empty_cache()
+    elif dev.type == "xpu":
+        torch.xpu.empty_cache()
     print(f"Finished {model_id} in {time.time()-t0:.1f}s", flush=True)
     return out
 
 
 def main():
+    res_dir = REPO_ROOT / "results"
     ap = argparse.ArgumentParser()
-    ap.add_argument("--out", default="/content/probe_5b_results.json")
+    ap.add_argument("--out", default=str(res_dir / "probe_5b_results.json"))
+    ap.add_argument("--results-dir", default=str(res_dir), help="Directory containing *_paper_pack_v2.pt files.")
+    ap.add_argument("--device", default="auto", choices=("auto", "cuda", "xpu", "cpu"))
     ap.add_argument("--n-eval", type=int, default=18)
     ap.add_argument("--models", default="lfm3,qwen3,llama31")
     args = ap.parse_args()
+    dev = _resolve_device(args.device)
+    packs = Path(args.results_dir)
     wanted = set(m.strip() for m in args.models.split(",") if m.strip())
     res = {}
     if "lfm3" in wanted:
-        res["lfm3"] = run_lfm3("/content/lfm3_paper_pack_v2.pt", args.n_eval)
+        res["lfm3"] = run_lfm3(str(packs / "lfm3_paper_pack_v2.pt"), args.n_eval, device=dev)
         with open(args.out, "w") as f: json.dump(res, f, indent=2)
     if "qwen3" in wanted:
-        res["qwen3"] = run_dense("Qwen/Qwen3-8B", "/content/qwen3_paper_pack_v2.pt", args.n_eval)
+        res["qwen3"] = run_dense("Qwen/Qwen3-8B", str(packs / "qwen3_paper_pack_v2.pt"), args.n_eval, device=dev)
         with open(args.out, "w") as f: json.dump(res, f, indent=2)
     if "llama31" in wanted:
-        res["llama31"] = run_dense("unsloth/Meta-Llama-3.1-8B-Instruct", "/content/llama31_paper_pack_v2.pt", args.n_eval)
+        res["llama31"] = run_dense("unsloth/Meta-Llama-3.1-8B-Instruct", str(packs / "llama31_paper_pack_v2.pt"), args.n_eval, device=dev)
         with open(args.out, "w") as f: json.dump(res, f, indent=2)
     print(f"\nALL 5B PROBES DONE -> {args.out}", flush=True)
 

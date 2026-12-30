@@ -258,15 +258,18 @@ def audit_sass_spills(dump_dir: Path) -> Dict[str, int]:
 
 
 def main() -> None:
+    repo_root = Path(__file__).resolve().parent.parent
     ap = argparse.ArgumentParser()
     ap.add_argument("--h-kv", type=int, default=4)
     ap.add_argument("--g", type=int, default=8)
     ap.add_argument("--d", type=int, default=128)
     ap.add_argument("--batches", nargs="+", type=int, default=[1, 8, 32, 64, 128, 256, 512])
     ap.add_argument("--seq-lens", nargs="+", type=int, default=[4096, 16384])
-    ap.add_argument("--out", default="results/phase3_hopper_fp8mma.json")
+    ap.add_argument("--out", default=str(repo_root / "results" / "phase3_hopper_fp8mma.json"))
     args = ap.parse_args()
 
+    if not torch.cuda.is_available():
+        raise RuntimeError("This Hopper/Ada/Blackwell FP8-MMA Triton benchmark requires a CUDA GPU.")
     device = torch.device("cuda")
     gpu_name = torch.cuda.get_device_name(0)
     cc = torch.cuda.get_device_capability(0)

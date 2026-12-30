@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 """build_numbers.py — Single source of truth compiling verified paper tables, effective bytes,
 Student-t / BCa 95% CIs, paired hypothesis tests (with Holm-Bonferroni correction), and
-unified head-sensitivity metrics directly from /home/dario/manifold-kv/results/*.json."""
+unified head-sensitivity metrics directly from results/*.json."""
 import json
 import sys
 from pathlib import Path
 import numpy as np
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mkv_core as mkv
 
-ROOT = Path("/home/dario/manifold-kv/results")
+ROOT = REPO_ROOT / "results"
 
 
 def load_if_exists(name: str):

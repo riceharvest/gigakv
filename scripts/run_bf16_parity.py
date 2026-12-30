@@ -1,21 +1,23 @@
 #!/usr/bin/env python3
-"""Committed same-document FP16 vs BF16 parity check on Qwen3-8B (eval_8k[0] & eval_8k[1])."""
+"""Committed same-document FP16 vs BF16 parity check on Qwen3-8B (eval_8k[0] & eval_8k[5])."""
+import argparse
 import json
 import os
+from pathlib import Path
 import sys
 import torch
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, "/content")
 import eval_dense_paper as edp
-from transformers import AutoModelForCausalLM
 
 
-def run_dtype(model_id, docs, dt):
+def run_dtype(model_id, docs, dt, device):
+    from transformers import AutoModelForCausalLM
     model = AutoModelForCausalLM.from_pretrained(
         model_id, dtype=dt, trust_remote_code=True, attn_implementation="sdpa", low_cpu_mem_usage=True
     ).eval()
-    runner = edp.DenseModelRunner(model)
+    runner = edp.DenseModelRunner(model, device=device)
     r_lp, r_nll, km, dd, sce, drop_dk = edp.build_ref(runner, docs, eval_tail=2048)
 
     def all_h(sp):
@@ -39,22 +41,37 @@ def run_dtype(model_id, docs, dt):
         st = edp.eval_per_doc(runner, docs, r_lp, r_nll, km, dd, cfg, eval_tail=2048)
         out["arms"][name] = {"dce": st["dce_ci"][0], "kl": st["kl_ci"][0], "doc_kl": st["doc_kl"]}
     del model, runner
-    torch.cuda.empty_cache()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+    elif device.type == "xpu":
+        torch.xpu.empty_cache()
     return out
 
 
 def main():
-    model_id = "Qwen/Qwen3-8B"
-    pack = torch.load("/content/qwen3_paper_pack_v2.pt", map_location="cpu", weights_only=False)
-    docs = [torch.tensor([pack["eval_8k"][i][:8192]], dtype=torch.long, device="cuda") for i in (0, 5)]
+    res_dir = REPO_ROOT / "results"
+    ap = argparse.ArgumentParser(description="Same-document FP16 vs BF16 parity check on Qwen3-8B.")
+    ap.add_argument("out_pos", nargs="?", default=None, help="Optional positional output JSON path.")
+    ap.add_argument("--model", default="Qwen/Qwen3-8B")
+    ap.add_argument("--pack", default=str(res_dir / "qwen3_paper_pack_v2.pt"))
+    ap.add_argument("--out", default=str(res_dir / "bf16_parity_check.json"))
+    ap.add_argument("--device", default="auto", choices=("auto", "cuda", "xpu", "cpu"))
+    args = ap.parse_args()
+
+    if args.device == "auto":
+        dev = torch.device("cuda" if torch.cuda.is_available() else ("xpu" if hasattr(torch, "xpu") and torch.xpu.is_available() else "cpu"))
+    else:
+        dev = torch.device(args.device)
+    pack = torch.load(args.pack, map_location="cpu", weights_only=False)
+    docs = [torch.tensor([pack["eval_8k"][i][:8192]], dtype=torch.long, device=dev) for i in (0, 5)]
     res = {
-        "model": model_id,
+        "model": args.model,
         "doc_indices": [0, 5],
         "domains": [pack["eval_8k_domains"][0], pack["eval_8k_domains"][5]],
-        "fp16": run_dtype(model_id, docs, torch.float16),
-        "bf16": run_dtype(model_id, docs, torch.bfloat16),
+        "fp16": run_dtype(args.model, docs, torch.float16, dev),
+        "bf16": run_dtype(args.model, docs, torch.bfloat16, dev),
     }
-    dst = sys.argv[1] if len(sys.argv) > 1 else "/content/bf16_parity_check.json"
+    dst = args.out_pos or args.out
     with open(dst, "w") as f:
         json.dump(res, f, indent=2)
     print(json.dumps(res, indent=2))
