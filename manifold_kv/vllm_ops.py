@@ -298,15 +298,29 @@ def _rotate_kv_pair(
         and R_k.dtype == R_v.dtype
     ):
         R_mat = _cast_r(R_v, dev, work_dtype)
+        # For large prefill chunks (M >= 4096), avoid the 3x peak memory pileup of
+        # `cat(2M) + matmul(2M) + split.contiguous(2M)`; two direct matmuls keep peak at 2M.
+        if M >= 4096:
+            k_rot = torch.matmul(k_in.reshape(M, D), R_mat).reshape(orig_shape)
+            v_rot = torch.matmul(v_in.reshape(M, D), R_mat).reshape(orig_shape)
+            return k_rot, v_rot
         kv_cat = torch.cat([k_in.reshape(M, D), v_in.reshape(M, D)], dim=0)
         kv_rot = torch.matmul(kv_cat, R_mat)
+        del kv_cat
         return (
             kv_rot[:M].reshape(orig_shape).contiguous(),
             kv_rot[M:].reshape(orig_shape).contiguous(),
         )
+    if M >= 4096:
+        R_k_mat = _cast_r(R_k, dev, work_dtype)
+        R_v_mat = _cast_r(R_v, dev, work_dtype)
+        k_rot = torch.matmul(k_in.reshape(M, D), R_k_mat).reshape(orig_shape)
+        v_rot = torch.matmul(v_in.reshape(M, D), R_v_mat).reshape(orig_shape)
+        return k_rot, v_rot
     R_pair = _cast_r_kv_pair(R_k, R_v, dev, work_dtype)
     kv_pair = torch.stack([k_in.reshape(M, D), v_in.reshape(M, D)], dim=0)
     kv_rot = torch.bmm(kv_pair, R_pair)
+    del kv_pair
     return (
         kv_rot[0].reshape(orig_shape).contiguous(),
         kv_rot[1].reshape(orig_shape).contiguous(),
@@ -1807,9 +1821,11 @@ def _choose_num_splits(
     if is_xpu:
         target = 512
     elif num_sms > 0:
-        target = max(64, 2 * num_sms)
+        # Restore c7664d6 4-waves/SM saturation for single-stream / low-batch deep decode
+        # (B <= 4), where split-K partials are tiny (<512 KiB), while keeping 2*SMs at high batch.
+        target = max(256, 4 * num_sms) if B <= 4 else max(64, 2 * num_sms)
     else:
-        target = 128
+        target = 256 if B <= 4 else 128
     if B * Hk >= target:
         return 1
     if max_seq_len >= 65536:

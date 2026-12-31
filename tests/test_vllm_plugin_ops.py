@@ -960,3 +960,58 @@ def test_slice_unpack_bounded_slab_fallback_and_absorbed_rv_no_inplace_mutation(
         )
         ref_p = _ref(q_c, k_ref_c, v_ref_c, sw_v, s_in)
         assert torch.allclose(out_p.float(), ref_p.float(), atol=2e-2, rtol=2e-2)
+
+
+def test_yeasah_prefill_transient_watermark_rotate_large_and_splitk_32k():
+    """Verify fixes for gpu_memory_utilization=1.0 prefill OOM & 32K B=1 4b4b decode split-K."""
+    from manifold_kv.vllm_ops import _choose_num_splits, _rotate_kv_pair, build_rht_matrix
+
+    # 1. Single-stream 32K decode restores c7664d6 4-waves/SM saturation (ns=32 on 58/128-SM GPUs)
+    assert _choose_num_splits(B=1, Hk=8, max_seq_len=32768, tile_t=16, is_xpu=False, num_sms=58) == 32
+    assert _choose_num_splits(B=1, Hk=8, max_seq_len=32768, tile_t=16, is_xpu=False, num_sms=28) == 32
+    assert _choose_num_splits(B=1, Hk=16, max_seq_len=32768, tile_t=16, is_xpu=False, num_sms=128) == 32
+    # High batch stays lean (2 * num_sms target -> ns=1 when B*Hk >= 2*SMs)
+    assert _choose_num_splits(B=32, Hk=8, max_seq_len=32768, tile_t=16, is_xpu=False, num_sms=58) == 1
+
+    # 2. _rotate_kv_pair M >= 4096 direct-matmul path matches exact reference (both shared & distinct R)
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    torch.manual_seed(7)
+    D = 64
+    k = torch.randn((512, 8, D), device=dev, dtype=torch.bfloat16)  # M = 4096
+    v = torch.randn((512, 8, D), device=dev, dtype=torch.bfloat16)
+    R1 = build_rht_matrix(D, dev, seed=11).to(dtype=torch.bfloat16)
+    R2 = build_rht_matrix(D, dev, seed=29).to(dtype=torch.bfloat16)
+    kr, vr = _rotate_kv_pair(k, v, R1, R1, torch.bfloat16)
+    assert torch.allclose(kr, torch.matmul(k, R1), atol=1e-2, rtol=1e-2)
+    assert torch.allclose(vr, torch.matmul(v, R1), atol=1e-2, rtol=1e-2)
+    kr2, vr2 = _rotate_kv_pair(k, v, R1, R2, torch.bfloat16)
+    assert torch.allclose(kr2, torch.matmul(k, R1), atol=1e-2, rtol=1e-2)
+    assert torch.allclose(vr2, torch.matmul(v, R2), atol=1e-2, rtol=1e-2)
+
+    # 3. On CUDA with vLLM installed, profile_run() records transient peak watermark with 0 B extra persistent VRAM
+    if dev.type == "cuda":
+        try:
+            from manifold_kv import vllm_attn_backend as vab
+        except ImportError:
+            vab = None
+        if vab is not None:
+            vab._SCRATCH_KV.clear()
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+            impl = vab.ManifoldAttentionImpl.__new__(vab.ManifoldAttentionImpl)
+            impl.num_heads = 32
+            impl.num_kv_heads = 8
+            impl.head_size = 128
+            impl.sinks = None
+            base_alloc = torch.cuda.memory_allocated(dev)
+            torch.cuda.reset_peak_memory_stats(dev)
+            impl._reserve_prefill_scratch_for_profile(dev, num_tokens=2048, query_dtype=torch.bfloat16)
+            torch.cuda.synchronize()
+            peak_delta = torch.cuda.max_memory_allocated(dev) - base_alloc
+            pers_delta = torch.cuda.memory_allocated(dev) - base_alloc
+            # Persistent delta is ONLY the bounded shared slab (<= 16 MiB), NOT the FP32 out_acc transient
+            assert pers_delta <= 16 * 1024 * 1024 + 1024 * 1024
+            # Peak delta MUST reflect the exercised transient watermark (>= q/acc/kv transient)
+            expected_transient = 2048 * 32 * 128 * (2 + 4) + 2 * 2048 * 8 * 128 * 2
+            assert peak_delta >= expected_transient - 2 * 1024 * 1024
+            vab._SCRATCH_KV.clear()

@@ -3145,24 +3145,28 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                     tail_kv_buf=tail_kv_buf,
                 )
 
-    def _reserve_prefill_scratch_for_profile(self, device: torch.device) -> None:
-        """Pre-allocate the single shared bounded prefill slab during `profile_run()`.
+    def _reserve_prefill_scratch_for_profile(
+        self,
+        device: torch.device,
+        num_tokens: int = 0,
+        query_dtype: torch.dtype = torch.bfloat16,
+    ) -> None:
+        """Pre-allocate the single shared bounded prefill slab and exercise peak
+        prefill activation transients during `profile_run()`.
 
         Runs when `forward(..., attn_metadata=None)` is invoked inside vLLM's
         `determine_available_memory()` profiling pass, BEFORE KV cache blocks are sized.
-        This guarantees vLLM subtracts the exact single shared slab (`<= 16 MiB` default,
-        `<= 32 MiB` hard ceiling) from available KV cache memory, preventing startup or
-        first-prefill OOM even at `gpu_memory_utilization=0.95..1.0`.
+        1. Persistently reserves ONE single shared flat BF16 KV slab (`<= 16 MiB` default,
+           `<= 32 MiB` hard ceiling) so vLLM deducts it before KV-pool sizing.
+        2. Briefly touches and immediately frees (`0 B` persistent VRAM) the exact
+           post-fix prefill transient watermark (`q_rot` BF16 + `out_acc` FP32 +
+           `lse_acc` FP32 + rotated `k/v` BF16 for `num_tokens`) so PyTorch's peak
+           memory watermark during `profile_run()` prevents OOM even at
+           `gpu_memory_utilization=1.0`.
         """
-        if (
-            not _is_scratch_prefill_enabled()
-            or self.head_size > 256
-            or self.sinks is not None
-            or _is_graph_capturing(device)
-        ):
+        if _is_graph_capturing(device):
             return
-        if device.type == "cuda" and not is_flash_attn_varlen_func_available():
-            return
+        can_continuation = True
         cfg = None
         try:
             from vllm.config import get_current_vllm_config
@@ -3180,25 +3184,51 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                     or getattr(cache_cfg, "enable_prefix_caching", False)
                     or getattr(cfg, "speculative_config", None) is not None
                 )
-                if not can_continuation:
-                    return
             bs = int(getattr(cache_cfg, "block_size", 64) or 64)
             raw_batched = int(getattr(sched_cfg, "max_num_batched_tokens", 0) or 0)
             max_model_len = int(getattr(model_cfg, "max_model_len", 0) or 0)
-            _reserve_scratch_kv(
-                device,
-                self.num_kv_heads,
-                self.head_size,
-                max_num_batched_tokens=(raw_batched if raw_batched > 0 else None),
-                block_size=bs,
-                max_model_len=max_model_len,
-            )
         else:
-            _reserve_scratch_kv(
-                device,
-                self.num_kv_heads,
-                self.head_size,
-            )
+            bs = 64
+            raw_batched = 0
+            max_model_len = 0
+
+        want_slab = (
+            can_continuation
+            and _is_scratch_prefill_enabled()
+            and self.head_size <= 256
+            and self.sinks is None
+            and (device.type != "cuda" or is_flash_attn_varlen_func_available())
+        )
+        if want_slab:
+            if cfg is not None:
+                _reserve_scratch_kv(
+                    device,
+                    self.num_kv_heads,
+                    self.head_size,
+                    max_num_batched_tokens=(raw_batched if raw_batched > 0 else None),
+                    block_size=bs,
+                    max_model_len=max_model_len,
+                )
+            else:
+                _reserve_scratch_kv(
+                    device,
+                    self.num_kv_heads,
+                    self.head_size,
+                )
+
+        # Exercise exact transient watermark for `do_kv_cache_update` + chunk-and-merge
+        # prefill (0 B persistent VRAM after return) so `gpu_memory_utilization=1.0`
+        # never OOMs on the first moderate/deep prefill.
+        prof_n = int(num_tokens) if num_tokens > 0 else raw_batched
+        if prof_n > 0 and device.type in ("cuda", "xpu"):
+            work_dt = torch.bfloat16 if query_dtype in (torch.bfloat16, torch.float16) else query_dtype
+            kv_tmp = torch.empty((2, prof_n, self.num_kv_heads, self.head_size), device=device, dtype=work_dt)
+            if want_slab:
+                q_tmp = torch.empty((prof_n, self.num_heads, self.head_size), device=device, dtype=torch.bfloat16)
+                acc_tmp = torch.empty((prof_n, self.num_heads, self.head_size), device=device, dtype=torch.float32)
+                lse_tmp = torch.empty((prof_n, self.num_heads), device=device, dtype=torch.float32)
+                del q_tmp, acc_tmp, lse_tmp
+            del kv_tmp
 
     def forward(
         self,
@@ -3221,7 +3251,9 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                 device=query.device,
             )
         if attn_metadata is None:
-            self._reserve_prefill_scratch_for_profile(query.device)
+            self._reserve_prefill_scratch_for_profile(
+                query.device, num_tokens=num_tokens, query_dtype=query.dtype
+            )
             return output.fill_(0)
 
         kv_cache = kv_cache.transpose(1, 2)
@@ -3267,6 +3299,10 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
         num_decodes = attn_metadata.num_decodes
         num_decode_tokens = attn_metadata.num_decode_tokens
 
+        out_view: torch.Tensor | None = None
+        if output.dtype == q.dtype and output.is_contiguous():
+            out_view = output[:N].view(N, self.num_heads, self.head_size)
+
         if not attn_metadata.is_prefill:
             layer._mkv_prefill_rot = None
             attn_out = self._decode_attention(
@@ -3274,11 +3310,15 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             )
         elif num_decodes == 0:
             attn_out = self._prefill_attention(
-                q, k, v, kv_cache, attn_metadata, Pi, centroids, PiT, layer=layer
+                q, k, v, kv_cache, attn_metadata, Pi, centroids, PiT, layer=layer, out_buf=out_view
             )
         else:
-            attn_out = torch.empty(
-                N, self.num_heads, self.head_size, device=q.device, dtype=q.dtype
+            attn_out = (
+                out_view
+                if out_view is not None
+                else torch.empty(
+                    N, self.num_heads, self.head_size, device=q.device, dtype=q.dtype
+                )
             )
             t_bpt = getattr(attn_metadata, "tail_blk_table", None)
             decode_meta = ManifoldMetadata(
@@ -3352,7 +3392,7 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                     getattr(attn_metadata, "dequant_slab_tokens", _DEFAULT_DEQUANT_SLAB_TOKENS)
                 ),
             )
-            attn_out[num_decode_tokens:] = self._prefill_attention(
+            prefill_res = self._prefill_attention(
                 q[num_decode_tokens:],
                 k[num_decode_tokens:],
                 v[num_decode_tokens:],
@@ -3362,14 +3402,18 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                 centroids,
                 PiT,
                 layer=layer,
+                out_buf=attn_out[num_decode_tokens:],
             )
+            if prefill_res is not attn_out[num_decode_tokens:]:
+                attn_out[num_decode_tokens:] = prefill_res
 
-        if output.ndim == 3:
-            output[:N] = attn_out.to(output.dtype)
-        else:
-            output[:N] = attn_out.reshape(N, self.num_heads * self.head_size).to(
-                output.dtype
-            )
+        if out_view is None or attn_out is not out_view:
+            if output.ndim == 3:
+                output[:N] = attn_out.to(output.dtype)
+            else:
+                output[:N] = attn_out.reshape(N, self.num_heads * self.head_size).to(
+                    output.dtype
+                )
         return output
 
     def _decode_attention(
@@ -3796,7 +3840,25 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
         cur_k_rot_buf: torch.Tensor | None = None
         cur_v_rot_buf: torch.Tensor | None = None
         if in_rot_space:
-            q_eff = torch.matmul(qr, R_q.to(device=device, dtype=torch.float32))
+            if work_dtype in (torch.bfloat16, torch.float16) and qr.dtype != torch.float32:
+                R_q_work = (
+                    getattr(layer, "_mkv_R_q_bf16", None)
+                    if (layer is not None and work_dtype == torch.bfloat16)
+                    else None
+                )
+                if R_q_work is None:
+                    R_q_work = R_q.to(device=device, dtype=work_dtype)
+                q_grouped = (
+                    torch.matmul(qr.to(work_dtype), R_q_work)
+                    .transpose(0, 1)
+                    .view(Hk, G, q_len, D)
+                )
+            else:
+                q_eff = torch.matmul(
+                    qr.float(), R_q.to(device=device, dtype=torch.float32)
+                )
+                q_grouped = q_eff.to(work_dtype).transpose(0, 1).view(Hk, G, q_len, D)
+                del q_eff
             if cur_rot is not None:
                 cur_k_rot_buf = cur_rot[0].to(device=device, dtype=work_dtype)
                 cur_v_rot_buf = cur_rot[1].to(device=device, dtype=work_dtype)
@@ -3821,9 +3883,7 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                     ).to(work_dtype)
                 )
         else:
-            q_eff = qr
-
-        q_grouped = q_eff.to(work_dtype).transpose(0, 1).view(Hk, G, q_len, D)
+            q_grouped = qr.to(work_dtype).transpose(0, 1).view(Hk, G, q_len, D)
         kv_start_global = max(0, kv_len - q_len - sw + 1) if sw > 0 else 0
 
         if self.sinks is not None:
@@ -4032,15 +4092,17 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                 )
                 m_all[:, :, qs:qe] = m_new
 
-        out = (
-            (acc_all / l_all.clamp(min=1e-12).unsqueeze(-1))
-            .reshape(Hq, q_len, D)
-            .transpose(0, 1)
-        )
+        acc_all.div_(l_all.clamp(min=1e-12).unsqueeze(-1))
+        del l_all, m_all, q_grouped
+        out = acc_all.reshape(Hq, q_len, D).transpose(0, 1)
         if in_rot_space and not absorbed_rv:
-            out = torch.matmul(
-                out, R.to(device=device, dtype=torch.float32).T.contiguous()
-            )
+            R_vT_f32 = R.to(device=device, dtype=torch.float32).T.contiguous()
+            out_unrot = torch.empty((q_len, Hq, D), device=device, dtype=qr.dtype)
+            for qs in range(0, q_len, 512):
+                qe = min(qs + 512, q_len)
+                out_unrot[qs:qe] = torch.matmul(out[qs:qe], R_vT_f32).to(qr.dtype)
+            del acc_all, out
+            return out_unrot
         return out
 
     def _prefill_attention(
@@ -4054,6 +4116,7 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
         centroids: torch.Tensor,
         PiT: torch.Tensor | None = None,
         layer: Any = None,
+        out_buf: torch.Tensor | None = None,
     ) -> torch.Tensor:
         N, Hq, D = query.shape
         Hk = key.shape[1]
@@ -4356,7 +4419,11 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             )
             return out_b.reshape(N, Hq, D)
 
-        output = torch.zeros(N, Hq, D, device=query.device, dtype=query.dtype)
+        output = (
+            out_buf
+            if (out_buf is not None and out_buf.shape == (N, Hq, D) and out_buf.dtype == query.dtype)
+            else torch.zeros(N, Hq, D, device=query.device, dtype=query.dtype)
+        )
         has_fa_varlen = (
             self.fa_version is not None
             and D <= 256
@@ -4372,6 +4439,7 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             q_len = e - s
             if q_len == 0:
                 continue
+            wrote_direct = False
             kv_len = seq_lens_list[r]
             cached_len_r = kv_len - q_len
             meta_slab_r = int(getattr(attn_metadata, "dequant_slab_tokens", 0) or 0)
@@ -4479,6 +4547,8 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                 if prefill_rot is not None:
                     k_cur_bf16 = prefill_rot[0][s:e].to(torch.bfloat16)
                     v_cur_bf16 = prefill_rot[1][s:e].to(torch.bfloat16)
+                    if r == num_reqs - 1:
+                        prefill_rot = None
                 else:
                     k_cur_bf16, v_cur_bf16 = _rotate_kv_pair(
                         key[s:e],
@@ -4498,6 +4568,8 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                 assert self.fa_version is not None
                 cu_q_1 = _get_cu_seqlens_2(query.device, q_len)
                 adc_for_unpack = anchor_dc_slab if is_anchor_cache else None
+                out_dst = output[s:e]
+                wrote_direct = False
 
                 if eff_kv <= slab_cap:
                     k_rot, v_rot = _get_scratch_kv(
@@ -4532,6 +4604,7 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                             )
                     k_rot[eff_cached:eff_kv].copy_(k_cur_bf16)
                     v_rot[eff_cached:eff_kv].copy_(v_cur_bf16)
+                    del k_cur_bf16, v_cur_bf16
                     cu_k_1 = _get_cu_seqlens_2(query.device, eff_kv)
                     out_rot = flash_attn_varlen_func(
                         q_rot,
@@ -4546,8 +4619,10 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                         fa_version=self.fa_version,
                         **fa_win_kw,
                     )
+                    del q_rot
                     if absorbed_rv:
-                        out_r = out_rot.to(query.dtype)
+                        out_dst.copy_(out_rot)
+                        wrote_direct = True
                     else:
                         R_vT_bf16 = (
                             getattr(layer, "_mkv_R_vT_bf16", None)
@@ -4558,11 +4633,22 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                             R_vT_bf16 = R.to(
                                 device=query.device, dtype=torch.bfloat16
                             ).T.contiguous()
-                        out_r = torch.matmul(out_rot, R_vT_bf16).to(query.dtype)
+                        if out_dst.dtype == torch.bfloat16 and out_dst.is_contiguous():
+                            torch.matmul(out_rot, R_vT_bf16, out=out_dst)
+                        else:
+                            for qs in range(0, q_len, 512):
+                                qe = min(qs + 512, q_len)
+                                out_dst[qs:qe] = torch.matmul(
+                                    out_rot[qs:qe], R_vT_bf16
+                                ).to(out_dst.dtype)
+                        wrote_direct = True
+                    del out_rot
                 else:
                     # Multi-slab online-softmax chunk-and-merge with fused Triton LSE merge
                     # and last-remainder + current-chunk fusion!
                     out_rot_merged: torch.Tensor | None = None
+                    out_acc: torch.Tensor | None = None
+                    lse_acc: torch.Tensor | None = None
                     try:
                         out_acc = torch.empty(
                             (q_len, Hq, D), device=query.device, dtype=torch.float32
@@ -4629,6 +4715,7 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                                 manifold_online_softmax_merge(
                                     out_acc, lse_acc, fa_res[0], fa_res[1], is_first=first_slab
                                 )
+                                del fa_res
                                 first_slab = False
                                 cur_merged = True
                                 break
@@ -4682,6 +4769,7 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                             manifold_online_softmax_merge(
                                 out_acc, lse_acc, fa_res[0], fa_res[1], is_first=first_slab
                             )
+                            del fa_res
                             first_slab = False
 
                         # 2. Current chunk [cached_len, kv_len) -> causal=True (unless already fused)
@@ -4704,14 +4792,24 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                             manifold_online_softmax_merge(
                                 out_acc, lse_acc, fa_cur[0], fa_cur[1], is_first=first_slab
                             )
+                            del fa_cur
                         out_rot_merged = out_acc
                     except (TypeError, RuntimeError):
                         out_rot_merged = None
+                        out_acc = None
+                    finally:
+                        lse_acc = None
 
                     if out_rot_merged is not None:
+                        # Reuse `q_rot` in-place for the BF16 merged output and release FP32 `out_acc`
+                        # + `k_cur_bf16`/`v_cur_bf16` BEFORE unrotating into `out_dst` (0 B alloc!).
+                        del k_cur_bf16, v_cur_bf16
                         if absorbed_rv:
-                            out_r = out_rot_merged.to(query.dtype)
+                            out_dst.copy_(out_rot_merged)
+                            del out_acc, out_rot_merged, q_rot
                         else:
+                            q_rot.copy_(out_rot_merged)
+                            del out_acc, out_rot_merged
                             R_vT_bf16 = (
                                 getattr(layer, "_mkv_R_vT_bf16", None)
                                 if layer is not None
@@ -4721,12 +4819,20 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                                 R_vT_bf16 = R.to(
                                     device=query.device, dtype=torch.bfloat16
                                 ).T.contiguous()
-                            out_r = torch.matmul(
-                                out_rot_merged.to(torch.bfloat16), R_vT_bf16
-                            ).to(query.dtype)
+                            if out_dst.dtype == torch.bfloat16 and out_dst.is_contiguous():
+                                torch.matmul(q_rot, R_vT_bf16, out=out_dst)
+                            else:
+                                for qs in range(0, q_len, 512):
+                                    qe = min(qs + 512, q_len)
+                                    out_dst[qs:qe] = torch.matmul(
+                                        q_rot[qs:qe], R_vT_bf16
+                                    ).to(out_dst.dtype)
+                            del q_rot
+                        wrote_direct = True
                     else:
+                        del q_rot
                         out_r = self._streaming_tiled_attention(
-                            qr=query[s:e].float(),
+                            qr=query[s:e],
                             kv_len=kv_len,
                             q_len=q_len,
                             k_source=None,
@@ -4742,6 +4848,7 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                             cur_v=value[s:e],
                             cur_rot=(k_cur_bf16, v_cur_bf16),
                         ).to(query.dtype)
+                        del k_cur_bf16, v_cur_bf16
             elif (
                 can_triton
                 and q_len < kv_len
@@ -4794,7 +4901,7 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                 )
             else:
                 out_r = self._streaming_tiled_attention(
-                    qr=query[s:e].float(),
+                    qr=query[s:e],
                     kv_len=kv_len,
                     q_len=q_len,
                     k_source=(key[s:e] if q_len == kv_len else None),
@@ -4816,7 +4923,8 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                         else None
                     ),
                 ).to(query.dtype)
-            output[s:e] = out_r
+            if not wrote_direct:
+                output[s:e] = out_r
 
         if not is_anchor_cache:
             self._update_prefill_tail(
