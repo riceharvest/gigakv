@@ -32,7 +32,7 @@ This table separates merged upstream code from open (unmerged) PRs and RFCs. Lin
 
 ## Backward Compatibility (Former `manifold-kv` Name)
 
-This project was renamed from `manifold-kv` (ManifoldKV) to `gigakv` (GigaKV, `0.5.3`) prior to public launch to avoid colliding on arXiv and Google Scholar with Datta et al.'s KV-eviction paper (`arXiv:2602.08343`).
+This project was renamed from `manifold-kv` (ManifoldKV) to `gigakv` (GigaKV, `0.5.4`) prior to public launch to avoid colliding on arXiv and Google Scholar with Datta et al.'s KV-eviction paper (`arXiv:2602.08343`).
 
 Existing integrations do not break:
 - GitHub permanently redirects `riceharvest/manifold-kv` to `riceharvest/gigakv`.
