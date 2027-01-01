@@ -734,11 +734,20 @@ def test_decoupled_vllm_backend_cudagraphs_and_legacy_version_error(monkeypatch)
     mods["vllm.v1.kv_cache_interface"].AttentionSpec = _FakeAttentionSpec
     mods["vllm.v1.kv_cache_interface"].KVCacheSpec = object
 
+    had_giga_vab = "vllm_attn_backend" in gigakv.__dict__
+    had_mkv_vab = "vllm_attn_backend" in manifold_kv.__dict__
     for k, v in mods.items():
         monkeypatch.setitem(sys.modules, k, v)
     monkeypatch.delitem(sys.modules, "vllm.v1.attention.backends.turboquant_attn", raising=False)
-    monkeypatch.delitem(sys.modules, "gigakv.vllm_attn_backend", raising=False)
-    monkeypatch.delitem(sys.modules, "manifold_kv.vllm_attn_backend", raising=False)
+    for mod_key in ("gigakv.vllm_attn_backend", "manifold_kv.vllm_attn_backend"):
+        monkeypatch.setitem(sys.modules, mod_key, None)
+        sys.modules.pop(mod_key, None)
+    if not had_giga_vab:
+        monkeypatch.setattr(gigakv, "vllm_attn_backend", None, raising=False)
+        gigakv.__dict__.pop("vllm_attn_backend", None)
+    if not had_mkv_vab:
+        monkeypatch.setattr(manifold_kv, "vllm_attn_backend", None, raising=False)
+        manifold_kv.__dict__.pop("vllm_attn_backend", None)
 
     vab = importlib.import_module("gigakv.vllm_attn_backend")
     assert vab._DECOUPLED_FROM_TURBOQUANT is True
