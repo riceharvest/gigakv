@@ -2,8 +2,8 @@
 
 v2 wire format: `B=64` sub-blocks, FP16 rotated DC centering `mu_b`, and a
 **0-byte** sign gate `g_t` packed into bit 15 of the positive FP16 per-token
-scale.  Primary presets are `giga_4b4b` (density/throughput) and `giga_5b5b`
-(quality-first), with full backward-compatible `manifold_*` aliases and a
+scale.  Primary presets are `giga_5b5b` (default, quality-first) and `giga_4b4b`
+(density/throughput), with full backward-compatible `manifold_*` aliases and a
 `manifold_kv` re-export shim.
 
 Public surface::
@@ -30,8 +30,8 @@ from .layout import PRESETS, ManifoldKVConfig
 #: Package version; keep in sync with `pyproject.toml`.
 __version__ = "0.5.1"
 
-#: Convenience: the headline preset (`giga_4b4b` when registered, else legacy headline).
-DEFAULT_PRESET = "giga_4b4b" if "giga_4b4b" in PRESETS else "manifold_4b2b"
+#: Convenience: the headline preset (`giga_5b5b` when registered, else legacy headline).
+DEFAULT_PRESET = "giga_5b5b" if "giga_5b5b" in PRESETS else "manifold_4b2b"
 
 __all__ = [
     "__version__",

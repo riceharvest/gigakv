@@ -402,7 +402,7 @@ class ManifoldAttentionBackend(TurboQuantAttentionBackend):
         block_size: int,
         num_kv_heads: int,
         head_size: int,
-        cache_dtype_str: str = "giga_4b4b",
+        cache_dtype_str: str = "giga_5b5b",
     ) -> tuple[int, ...]:
         ss = slot_size(head_size, cache_dtype_str, block_size=block_size)
         return (num_blocks, num_kv_heads, block_size, ss)
@@ -1314,7 +1314,7 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
         num_kv_heads: int | None = None,
         alibi_slopes: list[float] | None = None,
         sliding_window: int | None = None,
-        kv_cache_dtype: str = "giga_4b4b",
+        kv_cache_dtype: str = "giga_5b5b",
         logits_soft_cap: float | None = None,
         attn_type: str = AttentionType.DECODER,
         kv_sharing_target_layer_name: str | None = None,

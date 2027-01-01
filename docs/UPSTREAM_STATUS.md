@@ -6,7 +6,7 @@ The primary supported way to run GigaKV in production is the out-of-tree `vllm.g
 
 ```bash
 pip install "gigakv[vllm]"
-GIGAKV_PROFILE=enterprise vllm serve Qwen/Qwen3-30B-A3B-Instruct-2507 --kv-cache-dtype giga_4b4b
+GIGAKV_PROFILE=enterprise vllm serve Qwen/Qwen3-30B-A3B-Instruct-2507 --kv-cache-dtype giga_5b5b
 ```
 
 No vLLM fork, source patch, or rebuild is required. vLLM maintainers actively prefer out-of-tree plugins for new KV-cache schemes until external adoption and large-scale serving benchmarks are established.

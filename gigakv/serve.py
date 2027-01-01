@@ -3,7 +3,7 @@
 Thirty seconds on stock vLLM::
 
     pip install 'gigakv[vllm]'
-    gigakv-serve Qwen/Qwen3-30B-A3B-Instruct-2507 --kv-cache-dtype giga_4b4b --profile enterprise
+    gigakv-serve Qwen/Qwen3-30B-A3B-Instruct-2507 --kv-cache-dtype giga_5b5b --profile enterprise
 
 This launcher is deliberately thin: it validates `--kv-cache-dtype` against the
 presets that ship in :mod:`manifold_kv.layout`, exports `MANIFOLD_KV=<preset>`
@@ -42,7 +42,7 @@ from .plugin import (
 
 PROG = "gigakv-serve"
 
-DEFAULT_DTYPE = "giga_4b4b"
+DEFAULT_DTYPE = "giga_5b5b"
 
 #: Where vLLM's console entry point lives, in preference order.
 _VLLM_CLI_MODULES = ("vllm.entrypoints.cli.main",)

@@ -45,8 +45,8 @@ def test_giga_primary_presets_and_manifold_alias_parity():
     assert gigakv.plugin is manifold_kv.plugin
     assert gigakv.layout is manifold_kv.layout
     assert gigakv.codec is manifold_kv.codec
-    assert layout.DEFAULT_PRESET == "giga_4b4b"
-    assert serve.DEFAULT_DTYPE == "giga_4b4b"
+    assert layout.DEFAULT_PRESET == "giga_5b5b"
+    assert serve.DEFAULT_DTYPE == "giga_5b5b"
     assert "pip install 'gigakv[vllm]'" in plugin.INSTALL_HINT
 
     pairs = [
@@ -630,17 +630,17 @@ def test_enterprise_profile_and_cli_dry_run(monkeypatch, capsys):
     env: dict[str, str] = {}
     info = plugin.apply_profile("enterprise", environ=env)
     assert info["profile"] == "enterprise"
-    assert info["kv_cache_dtype"] == "giga_4b4b"
+    assert info["kv_cache_dtype"] == "giga_5b5b"
     assert env["VLLM_MANIFOLD_AUTO_DEMOTE"] == "0"
     assert env["GIGAKV_AUTO_ABSORB_RV"] == "1"
-    assert env["GIGAKV_DTYPE"] == "giga_4b4b"
+    assert env["GIGAKV_DTYPE"] == "giga_5b5b"
 
-    # Override with giga_5b5b
-    env5: dict[str, str] = {}
-    info5 = plugin.apply_profile("enterprise", environ=env5, kv_cache_dtype_override="giga_5b5b")
-    assert info5["kv_cache_dtype"] == "giga_5b5b"
-    assert env5["GIGAKV_DTYPE"] == "giga_5b5b"
-    assert env5["VLLM_MANIFOLD_AUTO_DEMOTE"] == "0"
+    # Override with giga_4b4b
+    env4: dict[str, str] = {}
+    info4 = plugin.apply_profile("enterprise", environ=env4, kv_cache_dtype_override="giga_4b4b")
+    assert info4["kv_cache_dtype"] == "giga_4b4b"
+    assert env4["GIGAKV_DTYPE"] == "giga_4b4b"
+    assert env4["VLLM_MANIFOLD_AUTO_DEMOTE"] == "0"
 
     # CLI dry-run works without vLLM installed and MUST NOT mutate os.environ
     import os
@@ -653,7 +653,7 @@ def test_enterprise_profile_and_cli_dry_run(monkeypatch, capsys):
     rc = serve.main(["--dry-run", "Qwen/Qwen3-30B-A3B-Instruct-2507", "--profile", "enterprise"])
     assert rc == 0
     out = capsys.readouterr().out
-    assert "--kv-cache-dtype giga_4b4b" in out
+    assert "--kv-cache-dtype giga_5b5b" in out
     assert "VLLM_MANIFOLD_AUTO_DEMOTE=0" in out
     assert "GIGAKV_AUTO_ABSORB_RV=1" in out
     assert "GIGAKV_DTYPE" not in os.environ

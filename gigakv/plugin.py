@@ -3,7 +3,7 @@
 Goal: on **stock** vLLM, `pip install 'gigakv[vllm]'` is enough to turn on a
 GigaKV KV cache -- no vLLM fork, no source patch, no rebuild::
 
-    gigakv-serve Qwen/Qwen3-30B-A3B-Instruct-2507 --kv-cache-dtype giga_4b4b --profile enterprise
+    gigakv-serve Qwen/Qwen3-30B-A3B-Instruct-2507 --kv-cache-dtype giga_5b5b --profile enterprise
 
 How registration works
 ----------------------
@@ -85,15 +85,15 @@ DTYPE_ENV_VAR = "MANIFOLD_KV"
 PROFILES: Mapping[str, Mapping[str, Any]] = {
     "enterprise": {
         "description": (
-            "Enterprise H100/B200 production serving: giga_4b4b (or --kv-cache-dtype "
-            "giga_5b5b), FULL CUDA graphs ON (AUTO_DEMOTE=0), and guarded model-load "
-            "R_v absorption on unquantized BF16/FP16 layers with safe online fallback "
-            "on quantized weights."
+            "Enterprise H100/B200 production serving: giga_5b5b default (or "
+            "--kv-cache-dtype giga_4b4b for maximum density), FULL CUDA graphs ON "
+            "(AUTO_DEMOTE=0), and guarded model-load R_v absorption on unquantized "
+            "BF16/FP16 layers with safe online fallback on quantized weights."
         ),
-        "kv_cache_dtype": "giga_4b4b",
+        "kv_cache_dtype": "giga_5b5b",
         "env": {
-            "GIGAKV_DTYPE": "giga_4b4b",
-            "MANIFOLD_KV": "giga_4b4b",
+            "GIGAKV_DTYPE": "giga_5b5b",
+            "MANIFOLD_KV": "giga_5b5b",
             "VLLM_MANIFOLD_AUTO_DEMOTE": "0",
             "GIGAKV_AUTO_ABSORB_RV": "1",
         },

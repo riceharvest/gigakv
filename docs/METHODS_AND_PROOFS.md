@@ -32,8 +32,8 @@ GigaKV addresses both without calibration or training in four steps per 64-token
 
 | Preset (`giga_*`) | Compat Alias | K / V Bits | `D=128` B/h/t | vs BF16 | vs FP8 | Status |
 | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
-| `giga_5b5b` | `manifold_5b5b_fp16` | 5b / 5b | `172.0` | `2.98×` | `1.49×` | Hero preset (quality-first) |
-| `giga_4b4b` | `manifold_4b4b` | 4b / 4b | `140.0` | `3.66×` | `1.83×` | Hero preset (default density/throughput) |
+| `giga_5b5b` | `manifold_5b5b_fp16` | 5b / 5b | `172.0` | `2.98×` | `1.49×` | **Default** hero preset (quality-first) |
+| `giga_4b4b` | `manifold_4b4b` | 4b / 4b | `140.0` | `3.66×` | `1.83×` | Hero preset (high density/throughput) |
 | `giga_2b2b` | `manifold_2b2b` | 2b / 2b | `76.0` | `6.74×` | `3.37×` | Extreme-density experimental |
 
 Other historical/experimental presets remain importable in `gigakv/layout.py` (including asymmetric `manifold_4b_s4d2b`, `manifold_4b2b`, `manifold_3b3b`, `manifold_1b1b`, and 4D `S4D-2b` / 8D `E8` lattices) but are excluded from hero enterprise launch claims until validated at 30B–70B scale.

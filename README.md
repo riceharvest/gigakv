@@ -16,10 +16,10 @@ Training-free 4–5 bit paged KV-cache compression for stock vLLM (`>= 0.20.2`) 
 
 ```bash
 pip install "gigakv[vllm]"
-GIGAKV_PROFILE=enterprise vllm serve Qwen/Qwen3-30B-A3B-Instruct-2507 --kv-cache-dtype giga_4b4b
+GIGAKV_PROFILE=enterprise vllm serve Qwen/Qwen3-30B-A3B-Instruct-2507 --kv-cache-dtype giga_5b5b
 ```
 
-Or launch via the thin CLI wrapper (`giga_4b4b` default; pass `--kv-cache-dtype giga_5b5b` for quality-first 5-bit):
+Or launch via the thin CLI wrapper (`giga_5b5b` default; pass `--kv-cache-dtype giga_4b4b` for higher density):
 
 ```bash
 gigakv-serve Qwen/Qwen3-30B-A3B-Instruct-2507 --profile enterprise
@@ -31,8 +31,8 @@ gigakv-serve Qwen/Qwen3-30B-A3B-Instruct-2507 --profile enterprise
 
 | `--kv-cache-dtype` | Format | Wire Bytes | vs BF16 | vs FP8 | Role |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| `giga_5b5b` | 5b K / 5b V | `172.0 B` | `2.98×` | `1.49×` | Quality-first (beats scaled FP8 KL on 5/6 models, near-BF16) |
-| `giga_4b4b` | 4b K / 4b V | `140.0 B` | `3.66×` | `1.83×` | Default density & throughput (DP-E4M3 FP8-MMA tile) |
+| `giga_5b5b` | 5b K / 5b V | `172.0 B` | `2.98×` | `1.49×` | **Default** — quality-first (beats scaled FP8 KL on 5/6 models, near-BF16) |
+| `giga_4b4b` | 4b K / 4b V | `140.0 B` | `3.66×` | `1.83×` | High density & throughput (DP-E4M3 FP8-MMA tile) |
 
 `giga_2b2b` (`76.0 B/h/t`, `6.74×` vs BF16) is also included for extreme-density workloads where a small accuracy margin is acceptable. Backward compatibility: `manifold_*` dtype aliases (`manifold_4b4b`, `manifold_5b5b_fp16`, `manifold_2b2b`) and the `manifold_kv` Python import shim remain 1:1 compatible (renamed from ManifoldKV to avoid collision with `arXiv:2602.08343`).
 

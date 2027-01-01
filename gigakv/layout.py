@@ -293,8 +293,8 @@ class ManifoldKVConfig:
 #: Canonical alias for :class:`ManifoldKVConfig`.
 GigaKVConfig = ManifoldKVConfig
 
-#: Clean default preset for GigaKV 0.5.0+.
-DEFAULT_PRESET = "giga_4b4b"
+#: Clean default preset for GigaKV 0.5+.
+DEFAULT_PRESET = "giga_5b5b"
 
 #: Shipped presets.  Primary ``giga_*`` presets and 1:1 backward-compatible
 #: ``manifold_*`` aliases are both accepted by the plugin and vLLM backend.

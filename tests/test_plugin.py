@@ -30,7 +30,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 ALL_DTYPES = tuple(PRESETS)
 HEADLINE = "manifold_4b2b"
-DEFAULT_HEADLINE = "giga_4b4b"
+DEFAULT_HEADLINE = "giga_5b5b"
 
 
 # ---------------------------------------------------------------------------
