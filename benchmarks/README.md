@@ -14,9 +14,9 @@ Reproducible `$0`-extra-cash Colab `1x H100 80GB`, cloud/Docker H100 (`TP=1/2/4`
 
 Open `benchmarks/colab_h100_repro.ipynb` on a Colab `H100 80GB` runtime and run cells in order:
 
-1. **Cell 0 (Stage 0 Pre-Flight + `5b5b` Ablation, ~30–60 min):** Mounts Google Drive, installs pinned `vLLM v0.20.2` + `vLLM v0.35+` venvs + `gigakv[vllm]`, asserts `sm_90`, verifies `Capturing CUDA graphs` ON, logs exact FP8 attention backend (`FA3`/`FlashInfer`) + startup `# GPU blocks` & `Max concurrency`, verifies `R_v` absorption (`max |diff| < 1e-3`), and locks `GIGAKV_5B_FP8_MMA=0|1`.
+1. **Cell 0 (Stage 0 Pre-Flight, `sm_89+` FP8-MMA Triton Smoke Test & `5b5b` Ablation, ~30–60 min):** Mounts Google Drive, installs pinned `vLLM v0.20.2` + `vLLM v0.35+` venvs + `gigakv[vllm]>=0.5.2`, asserts `sm_90`, runs real `sm_89+` FP8-MMA Triton compile/execution smoke test for BOTH `giga_4b4b` (`m_act=8`) AND `giga_5b5b` (`GIGAKV_5B_FP8_MMA=0|1`), verifies `Capturing CUDA graphs` ON, logs exact FP8 attention backend (`FA3`/`FlashInfer`) + startup `# GPU blocks` & `Max concurrency`, verifies `absorb_value_rotation_into_model()` (`FP32 max |diff| < 1e-4`, `BF16 rel_L2 < 2e-2` & `KLD < 1e-3`), and locks `GIGAKV_5B_FP8_MMA=0|1`.
 2. **Cell 1 (Stage 1 Performance Gate, ~3–4 hr):** Benchmarks unquantized BF16 `Qwen/Qwen3-30B-A3B-Instruct-2507` (`61 GB`, `TP=1`, `gpu_mem=0.92`) and `Qwen/Qwen3-32B` (`64 GB`, `TP=1`, `gpu_mem=0.92`) across `auto`, `fp8`, `turboquant_4bit_nc`, `giga_5b5b`, `giga_4b4b` on `vLLM v0.20.2` plus 4-arm (`auto`, `fp8`, `giga_5b5b`, `giga_4b4b`) `vllm bench serve` on `vLLM v0.35+`. Prints automatic **PASS / FAIL** against Gates 1, 3, and 4.
-3. **Cell 2 (Stage 2 Accuracy — gated on Cell 1 PASS):** Runs `openai/mrcr` (up to 256K), `Qwen/Qwen3-30B-A3B-Thinking-2507` (`AIME25x10`, `MATH500x5`, `GPQA:Diamondx5`, optional `LCB-v6x5`), and honest per-token-scaled FP8 vs `giga_5b5b` vs `giga_4b4b` 8K full-vocab KLD.
+3. **Cell 2 (Stage 2 Accuracy — gated on Cell 1 PASS):** Runs `openai/mrcr` (up to 256K), `Qwen/Qwen3-30B-A3B-Thinking-2507` (`AIME25x10`, `MATH500x5`, `GPQA:Diamondx5`, `LiveCodeBench-v6x5` ON by default), and honest per-token-scaled FP8 vs `giga_5b5b` vs `giga_4b4b` 8K full-vocab KLD.
 
 ### 2. Cloud / Docker H100 CLI (`TP=1`, `TP=2`, or `TP=4`)
 

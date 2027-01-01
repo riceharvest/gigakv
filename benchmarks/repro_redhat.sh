@@ -32,7 +32,7 @@ GPU_MEM_UTIL=""
 PORT="8199"
 TRIALS_INF="3"
 L4_DEBUG_MODE="0"
-RUN_LCB_V6="0"
+RUN_LCB_V6="1"
 OVERWRITE="0"
 DRY_RUN="0"
 FORCE_STAGE2="0"
@@ -50,7 +50,8 @@ Usage: repro_redhat.sh [options]
   --port <int>                Local vLLM serve port (default: 8199)
   --trials-inf <int>          Number of rate=inf trials (default: 3)
   --l4-debug                  Cheap Stage-0 debug mode on 1x L4 with Qwen3-8B (NON-PUBLISHABLE)
-  --run-lcb-v6                Include LiveCodeBench-v6 (x5) in Stage 2 reasoning
+  --skip-lcb-v6               Skip LiveCodeBench-v6 (x5) in Stage 2 reasoning (ON by default)
+  --run-lcb-v6                Include LiveCodeBench-v6 (x5) in Stage 2 reasoning (default)
   --overwrite                 Re-run checkpoints even if JSON already exists
   --force-stage2              Bypass Stage 1 PASS gate before Stage 2
   --allow-non-sm90            Continue even if GPU is not Hopper sm_90 (warns loudly)
@@ -70,6 +71,7 @@ while [[ $# -gt 0 ]]; do
     --port) PORT="$2"; shift 2 ;;
     --trials-inf) TRIALS_INF="$2"; shift 2 ;;
     --l4-debug) L4_DEBUG_MODE="1"; shift ;;
+    --skip-lcb-v6) RUN_LCB_V6="0"; shift ;;
     --run-lcb-v6) RUN_LCB_V6="1"; shift ;;
     --overwrite) OVERWRITE="1"; shift ;;
     --force-stage2) FORCE_STAGE2="1"; shift ;;
