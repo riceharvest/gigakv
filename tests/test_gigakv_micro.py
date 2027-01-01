@@ -642,7 +642,13 @@ def test_enterprise_profile_and_cli_dry_run(monkeypatch, capsys):
     assert env5["GIGAKV_DTYPE"] == "giga_5b5b"
     assert env5["VLLM_MANIFOLD_AUTO_DEMOTE"] == "0"
 
-    # CLI dry-run works without vLLM installed
+    # CLI dry-run works without vLLM installed and MUST NOT mutate os.environ
+    import os
+
+    monkeypatch.delenv("GIGAKV_DTYPE", raising=False)
+    monkeypatch.delenv("MANIFOLD_KV", raising=False)
+    monkeypatch.delenv("VLLM_MANIFOLD_AUTO_DEMOTE", raising=False)
+    monkeypatch.delenv("GIGAKV_AUTO_ABSORB_RV", raising=False)
     monkeypatch.setattr(serve, "have_vllm", lambda: False)
     rc = serve.main(["--dry-run", "Qwen/Qwen3-30B-A3B-Instruct-2507", "--profile", "enterprise"])
     assert rc == 0
@@ -650,6 +656,9 @@ def test_enterprise_profile_and_cli_dry_run(monkeypatch, capsys):
     assert "--kv-cache-dtype giga_4b4b" in out
     assert "VLLM_MANIFOLD_AUTO_DEMOTE=0" in out
     assert "GIGAKV_AUTO_ABSORB_RV=1" in out
+    assert "GIGAKV_DTYPE" not in os.environ
+    assert "MANIFOLD_KV" not in os.environ
+    assert "GIGAKV_AUTO_ABSORB_RV" not in os.environ
 
 
 def test_decoupled_vllm_backend_cudagraphs_and_legacy_version_error(monkeypatch):
@@ -734,51 +743,68 @@ def test_decoupled_vllm_backend_cudagraphs_and_legacy_version_error(monkeypatch)
     mods["vllm.v1.kv_cache_interface"].AttentionSpec = _FakeAttentionSpec
     mods["vllm.v1.kv_cache_interface"].KVCacheSpec = object
 
+    prev_giga_mod = sys.modules.get("gigakv.vllm_attn_backend")
+    prev_mkv_mod = sys.modules.get("manifold_kv.vllm_attn_backend")
     had_giga_vab = "vllm_attn_backend" in gigakv.__dict__
     had_mkv_vab = "vllm_attn_backend" in manifold_kv.__dict__
+    prev_giga_attr = gigakv.__dict__.get("vllm_attn_backend")
+    prev_mkv_attr = manifold_kv.__dict__.get("vllm_attn_backend")
     for k, v in mods.items():
         monkeypatch.setitem(sys.modules, k, v)
     monkeypatch.delitem(sys.modules, "vllm.v1.attention.backends.turboquant_attn", raising=False)
-    for mod_key in ("gigakv.vllm_attn_backend", "manifold_kv.vllm_attn_backend"):
-        monkeypatch.setitem(sys.modules, mod_key, None)
-        sys.modules.pop(mod_key, None)
-    if not had_giga_vab:
-        monkeypatch.setattr(gigakv, "vllm_attn_backend", None, raising=False)
-        gigakv.__dict__.pop("vllm_attn_backend", None)
-    if not had_mkv_vab:
-        monkeypatch.setattr(manifold_kv, "vllm_attn_backend", None, raising=False)
-        manifold_kv.__dict__.pop("vllm_attn_backend", None)
+    sys.modules.pop("gigakv.vllm_attn_backend", None)
+    sys.modules.pop("manifold_kv.vllm_attn_backend", None)
+    gigakv.__dict__.pop("vllm_attn_backend", None)
+    manifold_kv.__dict__.pop("vllm_attn_backend", None)
 
-    vab = importlib.import_module("gigakv.vllm_attn_backend")
-    assert vab._DECOUPLED_FROM_TURBOQUANT is True
-    assert issubclass(vab.Giga4B4BBackend, _FakeAttentionBackend)
+    try:
+        vab = importlib.import_module("gigakv.vllm_attn_backend")
+        assert vab._DECOUPLED_FROM_TURBOQUANT is True
+        assert issubclass(vab.Giga4B4BBackend, _FakeAttentionBackend)
 
-    # Exact slot sizing for giga_4b4b (140 B) and giga_5b5b (172 B)
-    spec_4b = vab.Giga4B4BBackend.customize_spec(_FakeAttentionSpec())
-    spec_5b = vab.Giga5B5BBackend.customize_spec(_FakeAttentionSpec())
-    assert spec_4b.state_content_bytes == 140
-    assert spec_5b.state_content_bytes == 172
+        # Exact slot sizing for giga_4b4b (140 B) and giga_5b5b (172 B)
+        spec_4b = vab.Giga4B4BBackend.customize_spec(_FakeAttentionSpec())
+        spec_5b = vab.Giga5B5BBackend.customize_spec(_FakeAttentionSpec())
+        assert spec_4b.state_content_bytes == 140
+        assert spec_5b.state_content_bytes == 172
 
-    # Legacy vLLM (< 0.20.2) AttentionSpec without state_content_bytes -> actionable error
-    with pytest.raises(RuntimeError, match=r"vllm>=0\.20\.2"):
-        vab.Giga4B4BBackend.customize_spec(SimpleNamespace(dtype=torch.uint8))
+        # Legacy vLLM (< 0.20.2) AttentionSpec without state_content_bytes -> actionable error
+        with pytest.raises(RuntimeError, match=r"vllm>=0\.20\.2"):
+            vab.Giga4B4BBackend.customize_spec(SimpleNamespace(dtype=torch.uint8))
 
-    # CUDA graphs: ON under --profile enterprise, NEVER under agent-parallel-longctx
-    vllm_cfg = SimpleNamespace(speculative_config=None)
-    ent_env: dict[str, str] = {}
-    plugin.apply_profile("enterprise", environ=ent_env)
-    for k, v in ent_env.items():
-        monkeypatch.setenv(k, v)
-    monkeypatch.delenv("VLLM_MANIFOLD_CUDAGRAPH_NEVER", raising=False)
-    cg_ent = vab.GigaAttentionMetadataBuilder.get_cudagraph_support(vllm_cfg, spec_4b)
-    assert cg_ent == _FakeCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
+        # CUDA graphs: ON under --profile enterprise, NEVER under agent-parallel-longctx
+        vllm_cfg = SimpleNamespace(speculative_config=None)
+        ent_env: dict[str, str] = {}
+        plugin.apply_profile("enterprise", environ=ent_env)
+        for k, v in ent_env.items():
+            monkeypatch.setenv(k, v)
+        monkeypatch.delenv("VLLM_MANIFOLD_CUDAGRAPH_NEVER", raising=False)
+        cg_ent = vab.GigaAttentionMetadataBuilder.get_cudagraph_support(vllm_cfg, spec_4b)
+        assert cg_ent == _FakeCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
 
-    agent_env: dict[str, str] = {}
-    plugin.apply_profile("agent-parallel-longctx", environ=agent_env)
-    for k, v in agent_env.items():
-        monkeypatch.setenv(k, v)
-    cg_demote = vab.GigaAttentionMetadataBuilder.get_cudagraph_support(vllm_cfg, spec_4b)
-    assert cg_demote == _FakeCGSupport.NEVER
+        agent_env: dict[str, str] = {}
+        plugin.apply_profile("agent-parallel-longctx", environ=agent_env)
+        for k, v in agent_env.items():
+            monkeypatch.setenv(k, v)
+        cg_demote = vab.GigaAttentionMetadataBuilder.get_cudagraph_support(vllm_cfg, spec_4b)
+        assert cg_demote == _FakeCGSupport.NEVER
+    finally:
+        if prev_giga_mod is None:
+            sys.modules.pop("gigakv.vllm_attn_backend", None)
+        else:
+            sys.modules["gigakv.vllm_attn_backend"] = prev_giga_mod
+        if prev_mkv_mod is None:
+            sys.modules.pop("manifold_kv.vllm_attn_backend", None)
+        else:
+            sys.modules["manifold_kv.vllm_attn_backend"] = prev_mkv_mod
+        if had_giga_vab:
+            gigakv.__dict__["vllm_attn_backend"] = prev_giga_attr
+        else:
+            gigakv.__dict__.pop("vllm_attn_backend", None)
+        if had_mkv_vab:
+            manifold_kv.__dict__["vllm_attn_backend"] = prev_mkv_attr
+        else:
+            manifold_kv.__dict__.pop("vllm_attn_backend", None)
 
 
 def test_5b_fp8_mma_toggle_end_to_end_micro_parity(monkeypatch):

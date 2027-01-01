@@ -303,11 +303,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if ns.list_kv_cache_dtypes:
         return _print_dtype_table()
 
+    target_env: dict[str, str] | os._Environ[str] = (
+        dict(os.environ) if ns.dry_run else os.environ
+    )
+
     profile_info: Optional[dict[str, Any]] = None
     if ns.profile is not None:
         try:
             profile_info = apply_profile(
                 ns.profile,
+                environ=target_env,
                 kv_cache_dtype_override=ns.kv_cache_dtype,
             )
         except ValueError as exc:
@@ -318,9 +323,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     else:
         raw_dtype = (
             ns.kv_cache_dtype
-            or os.environ.get("GIGAKV_DTYPE")
-            or os.environ.get("GIGA_KV")
-            or os.environ.get(DTYPE_ENV_VAR)
+            or target_env.get("GIGAKV_DTYPE")
+            or target_env.get("GIGA_KV")
+            or target_env.get(DTYPE_ENV_VAR)
             or DEFAULT_DTYPE
         )
 
@@ -336,31 +341,31 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     assert ns.model is not None
 
     if ns.anchor_page_16:
-        os.environ["VLLM_MANIFOLD_ANCHOR_PAGE_16"] = "1"
+        target_env["VLLM_MANIFOLD_ANCHOR_PAGE_16"] = "1"
     if ns.skip_l0_keys:
-        os.environ["MANIFOLD_KV_SKIP_L0_KEYS"] = "1"
+        target_env["MANIFOLD_KV_SKIP_L0_KEYS"] = "1"
     if ns.value_coherence:
-        os.environ["VLLM_MANIFOLD_VALUE_COHERENCE"] = "1"
+        target_env["VLLM_MANIFOLD_VALUE_COHERENCE"] = "1"
     if ns.dual_band_dc:
-        os.environ["VLLM_MANIFOLD_DUAL_BAND_DC"] = "1"
+        target_env["VLLM_MANIFOLD_DUAL_BAND_DC"] = "1"
     if ns.auto_demote:
-        os.environ["VLLM_MANIFOLD_AUTO_DEMOTE"] = "1"
+        target_env["VLLM_MANIFOLD_AUTO_DEMOTE"] = "1"
     if ns.demote_high_water is not None:
-        os.environ["VLLM_MANIFOLD_DEMOTE_HIGH_WATER"] = str(ns.demote_high_water)
+        target_env["VLLM_MANIFOLD_DEMOTE_HIGH_WATER"] = str(ns.demote_high_water)
     if ns.protected_recent_turns is not None:
-        os.environ["VLLM_MANIFOLD_PROTECTED_RECENT_TURNS"] = str(ns.protected_recent_turns)
+        target_env["VLLM_MANIFOLD_PROTECTED_RECENT_TURNS"] = str(ns.protected_recent_turns)
     if ns.protected_recent_pages is not None:
-        os.environ["VLLM_MANIFOLD_PROTECTED_RECENT_PAGES"] = str(ns.protected_recent_pages)
+        target_env["VLLM_MANIFOLD_PROTECTED_RECENT_PAGES"] = str(ns.protected_recent_pages)
     if ns.max_demote_tier is not None:
-        os.environ["VLLM_MANIFOLD_MAX_DEMOTE_TIER"] = ns.max_demote_tier
-        os.environ["VLLM_MANIFOLD_ALLOW_K2_DEMOTE"] = "1" if ns.max_demote_tier == "k2v2" else "0"
+        target_env["VLLM_MANIFOLD_MAX_DEMOTE_TIER"] = ns.max_demote_tier
+        target_env["VLLM_MANIFOLD_ALLOW_K2_DEMOTE"] = "1" if ns.max_demote_tier == "k2v2" else "0"
         if profile_info is not None:
             profile_info["env"]["VLLM_MANIFOLD_MAX_DEMOTE_TIER"] = ns.max_demote_tier
-            profile_info["env"]["VLLM_MANIFOLD_ALLOW_K2_DEMOTE"] = os.environ["VLLM_MANIFOLD_ALLOW_K2_DEMOTE"]
+            profile_info["env"]["VLLM_MANIFOLD_ALLOW_K2_DEMOTE"] = target_env["VLLM_MANIFOLD_ALLOW_K2_DEMOTE"]
     if ns.absorbed_rv:
-        os.environ["MANIFOLD_KV_ABSORBED_RV"] = "1"
+        target_env["MANIFOLD_KV_ABSORBED_RV"] = "1"
     if ns.rotation is not None:
-        os.environ["VLLM_MANIFOLD_ROTATION"] = ns.rotation
+        target_env["VLLM_MANIFOLD_ROTATION"] = ns.rotation
 
     vllm_argv = build_vllm_argv(ns.model, dtype, vllm_passthrough)
     if profile_info is not None or not ns.dry_run:
@@ -376,7 +381,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if profile_info is not None:
             print(
                 format_kv_capacity_report(
-                    rep, profile=profile_info["profile"], env=os.environ
+                    rep, profile=profile_info["profile"], env=target_env
                 )
             )
     if ns.dry_run:
