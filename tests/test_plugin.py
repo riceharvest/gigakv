@@ -988,13 +988,23 @@ def test_gemma4_triton_attn_override_and_explicit_backend_preserved(monkeypatch)
         _FakeEnum.FLASH_ATTN, sel_4b
     ) == "vllm.FlashAttentionBackend"
 
-    # 3b. Non-causal (DFlash) and encoder layers must NOT route to Manifold!
+    # 3b. Non-causal (DFlash/DSpark): routes natively when GIGAKV_NON_CAUSAL_NATIVE=1
+    #     (default), falls back to auto when GIGAKV_NON_CAUSAL_NATIVE=0; encoder layers
+    #     ALWAYS fall back to auto and never route to Manifold!
     sel_non_causal = types.SimpleNamespace(
         kv_cache_dtype="manifold_4b4b", use_mla=False, use_non_causal=True
     )
     sel_enc = types.SimpleNamespace(
         kv_cache_dtype="manifold_4b4b", use_mla=False, attn_type="ENCODER_ONLY"
     )
+    monkeypatch.delenv("GIGAKV_NON_CAUSAL_NATIVE", raising=False)
+    assert _FakeCudaPlatformBase.get_attn_backend_cls(
+        None, sel_non_causal
+    ).endswith("Manifold4B4BBackend")
+    assert _FakeCudaPlatformBase.get_attn_backend_cls(
+        _FakeEnum.TRITON_ATTN, sel_non_causal
+    ).endswith("Manifold4B4BBackend")
+    monkeypatch.setenv("GIGAKV_NON_CAUSAL_NATIVE", "0")
     assert _FakeCudaPlatformBase.get_attn_backend_cls(
         None, sel_non_causal
     ) == "FLASH_ATTN"
@@ -1403,7 +1413,9 @@ def test_dflash_non_causal_hook_defaults_to_auto(monkeypatch):
 
     plugin._install_dflash_non_causal_hook()
 
-    # 1. Target manifold_4b4b + DFlash non_causal + kv_cache_dtype=None -> "auto"
+    # 1. Target manifold_4b4b + DFlash non_causal + kv_cache_dtype=None:
+    #    - With GIGAKV_NON_CAUSAL_NATIVE=1 (default): stays native manifold_4b4b
+    #    - With GIGAKV_NON_CAUSAL_NATIVE=0: defaults cleanly to "auto"
     vc = types.SimpleNamespace(
         cache_config=types.SimpleNamespace(cache_dtype="manifold_4b4b"),
         speculative_config=types.SimpleNamespace(
@@ -1414,6 +1426,11 @@ def test_dflash_non_causal_hook_defaults_to_auto(monkeypatch):
         ),
     )
     spec = _FakeDFlashSpeculator(vc)
+    monkeypatch.delenv("GIGAKV_NON_CAUSAL_NATIVE", raising=False)
+    assert spec.load_draft_model(None, set()) == "draft_model"
+    assert seen_dtypes[-1] == "manifold_4b4b"
+
+    monkeypatch.setenv("GIGAKV_NON_CAUSAL_NATIVE", "0")
     assert spec.load_draft_model(None, set()) == "draft_model"
     assert seen_dtypes[-1] == "auto"
     assert spec.vllm_config.cache_config.cache_dtype == "manifold_4b4b"

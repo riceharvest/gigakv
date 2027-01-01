@@ -697,10 +697,11 @@ def test_kv_budget_sizing_conditional_local_tail_sinks_and_prewarm(monkeypatch):
     # entry and package attribute on teardown (no stub leakage into subsequent tests).
     monkeypatch.setitem(sys.modules, "manifold_kv.vllm_attn_backend", None)
     sys.modules.pop("manifold_kv.vllm_attn_backend", None)
-    if not had_gkv_vab_attr:
-        monkeypatch.setattr(_gkv_pkg, "vllm_attn_backend", None, raising=False)
-    if not had_vab_attr:
-        monkeypatch.setattr(_mkv_pkg, "vllm_attn_backend", None, raising=False)
+    monkeypatch.setitem(_gkv_pkg.__dict__, "vllm_attn_backend", None)
+    _gkv_pkg.__dict__.pop("vllm_attn_backend", None)
+    monkeypatch.setitem(_mkv_pkg.__dict__, "vllm_attn_backend", None)
+    _mkv_pkg.__dict__.pop("vllm_attn_backend", None)
+    del had_gkv_vab_attr, had_vab_attr
     vab = importlib.import_module("manifold_kv.vllm_attn_backend")
 
     monkeypatch.delenv("VLLM_MANIFOLD_LOCAL_TAIL", raising=False)
@@ -1154,10 +1155,11 @@ def _load_stubbed_vab_for_ops(monkeypatch):
     # entry and package attribute on teardown (no stub leakage into subsequent tests).
     monkeypatch.setitem(sys.modules, "manifold_kv.vllm_attn_backend", None)
     sys.modules.pop("manifold_kv.vllm_attn_backend", None)
-    if not had_gkv_vab_attr:
-        monkeypatch.setattr(_gkv_pkg, "vllm_attn_backend", None, raising=False)
-    if not had_vab_attr:
-        monkeypatch.setattr(_mkv_pkg, "vllm_attn_backend", None, raising=False)
+    monkeypatch.setitem(_gkv_pkg.__dict__, "vllm_attn_backend", None)
+    _gkv_pkg.__dict__.pop("vllm_attn_backend", None)
+    monkeypatch.setitem(_mkv_pkg.__dict__, "vllm_attn_backend", None)
+    _mkv_pkg.__dict__.pop("vllm_attn_backend", None)
+    del had_gkv_vab_attr, had_vab_attr
     vab = importlib.import_module("manifold_kv.vllm_attn_backend")
     return vab, fwd_ctx, cur_cfg_box
 

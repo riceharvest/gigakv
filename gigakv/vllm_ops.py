@@ -120,7 +120,7 @@ TIER_K2V2: int = 2
 #   with zero-op scale folding `alpha_4 = 1.0915` (all 8 levels exact in E4M3FN, FP16,
 #   BF16, FP32; -0.030 dB vs continuous LM vs -0.202 dB naive E4M3 rounding).
 _POS_CB: dict[int, tuple[float, ...]] = {
-    2: (0.4527800, 1.5104176),
+    2: (0.375, 1.25),
     3: (0.24509416, 0.75600525, 1.34390927, 2.15194567),
     4: (0.140625, 0.40625, 0.6875, 1.0, 1.375, 1.75, 2.25, 3.0),
     5: (
@@ -142,7 +142,7 @@ _POS_CB: dict[int, tuple[float, ...]] = {
         3.2607325,
     ),
 }
-_POS_CB_ALPHA: dict[int, float] = {2: 1.0, 3: 1.0, 4: 1.0915, 5: 1.0}
+_POS_CB_ALPHA: dict[int, float] = {2: 0.8275857, 3: 1.0, 4: 1.0915, 5: 1.0}
 
 # DP-optimal 5-bit float8_e4m3fn codebook (used atomically for both encode & decode
 # when GIGAKV_5B_FP8_MMA=1; cuts 5b E4M3 codebook penalty 5.4x vs naive rounding).
@@ -180,6 +180,7 @@ _S4D_SWAR_F32_CACHE: dict[str, torch.Tensor] = {}
 _RHT2_SIGNS_CACHE: dict[tuple[int, str, int], tuple[torch.Tensor, torch.Tensor]] = {}
 _SM_COUNT_CACHE: dict[int, int] = {}
 _SM_MAJOR_CACHE: dict[int, int] = {}
+_SM_SMEM_OPTIN_CACHE: dict[int, int] = {}
 _FP8_MMA_CAP_CACHE: dict[int, bool] = {}
 
 # Optional constant scale factor `alpha` folded into FP8-E4M3FN LUT centroids (and
@@ -1068,7 +1069,9 @@ def prewarm_manifold_device_caches(
             get_lloyd_max_codebook(bits, device)
             _get_unpack_cb_f32(bits, device)
             _get_cb_fp16(bits, device)
-            if bits in (2, 3, 4) and _supports_fp8_mma(device):
+            if (
+                bits in (2, 3, 4) or (bits == 5 and _is_5b_fp8_mma_enabled())
+            ) and _supports_fp8_mma(device):
                 _get_cb_fp8(bits, device)
     _cast_r_t(R_v, device, torch.float32)
     if active_dtype in (torch.bfloat16, torch.float16):
@@ -1129,6 +1132,22 @@ def _get_sm_major(device: torch.device) -> int:
         maj = int(torch.cuda.get_device_capability(idx)[0])
         _SM_MAJOR_CACHE[idx] = maj
     return maj
+
+
+def _get_smem_optin_bytes(device: torch.device) -> int:
+    if device.type != "cuda":
+        return 0
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    smem = _SM_SMEM_OPTIN_CACHE.get(idx)
+    if smem is None:
+        props = torch.cuda.get_device_properties(idx)
+        smem = int(
+            getattr(props, "shared_memory_per_block_optin", 0)
+            or getattr(props, "shared_memory_per_block", 0)
+            or 0
+        )
+        _SM_SMEM_OPTIN_CACHE[idx] = smem
+    return smem
 
 
 def _is_5b_fp8_mma_enabled() -> bool:
@@ -1770,6 +1789,10 @@ _QUANTIZED_LINEAR_ATTRS: tuple[str, ...] = (
     "weight_shape",
     "marlin_qweight",
     "quant_state",
+    "base_layer",
+    "lora_a_stacked",
+    "lora_b_stacked",
+    "punica_wrapper",
 )
 
 
@@ -1910,6 +1933,64 @@ def _resolve_qkv_v_slice(
     return (v_start, v_sz)
 
 
+def _has_non_commuting_output_gate(mod: object, attn: object | None) -> bool:
+    """True if `mod` applies a per-channel (non-scalar) gate/norm between attention
+    output and `o_proj` that does NOT commute with orthogonal `R_v`."""
+    if getattr(mod, "attn_output_gate", False) or getattr(mod, "gated", False):
+        return True
+    if getattr(mod, "o_norm", None) is not None:
+        return True
+    gate_proj = getattr(mod, "gate_proj", None)
+    if gate_proj is not None:
+        gw = getattr(gate_proj, "weight", None)
+        g_out = int(gw.shape[0]) if isinstance(gw, torch.Tensor) and gw.ndim >= 1 else int(
+            getattr(gate_proj, "output_size", 0) or 0
+        )
+        n_heads = int(
+            getattr(attn, "num_heads", 0)
+            or getattr(mod, "total_num_heads", 0)
+            or getattr(mod, "num_heads", 0)
+            or 0
+        )
+        # Scalar per-head gate (output_size == num_heads, e.g. Lfm3Attention) commutes;
+        # per-channel D-dim gate (output_size > num_heads) does NOT.
+        if g_out <= 0 or n_heads <= 0 or g_out > n_heads:
+            return True
+    return False
+
+
+def _is_dflash_or_dspark_object(obj: object) -> bool:
+    """True for DFlash/DSpark draft models/modules whose fused context-KV buffers hold
+    copies of raw `W_V` created before `load_model()` returns."""
+    return any(
+        hasattr(obj, attr)
+        for attr in (
+            "precompute_and_store_context_kv",
+            "_fused_kv_weight",
+            "_fused_k_weight",
+            "_context_kv_proj",
+        )
+    )
+
+
+def _is_non_manifold_attn(attn: object | None) -> bool:
+    if attn is None:
+        return False
+    if "ENCODER" in type(attn).__name__.upper():
+        return True
+    kv_dt = getattr(attn, "kv_cache_dtype", None)
+    if isinstance(kv_dt, str) and kv_dt:
+        if not kv_dt.lower().startswith(("giga_", "manifold_")):
+            return True
+    impl = getattr(attn, "impl", None)
+    if impl is not None:
+        impl_dt = getattr(impl, "kv_cache_dtype", None)
+        if isinstance(impl_dt, str) and impl_dt:
+            if not impl_dt.lower().startswith(("giga_", "manifold_")):
+                return True
+    return False
+
+
 def absorb_value_rotation_into_model(
     model: torch.nn.Module,
     *,
@@ -1928,12 +2009,17 @@ def absorb_value_rotation_into_model(
 
     Safety guarantees:
       - Strictly guards on unquantized BF16/FP16/FP32 linear layers (`UnquantizedLinearMethod`,
-        no `weight_scale`/`qweight`/quant params). Quantized layers are never mutated and are
+        no `weight_scale`/`qweight`/quant params/LoRA). Quantized layers are never mutated and are
         explicitly marked `_mkv_absorbed_rv = False` so decode falls back cleanly to online `R_v`.
+      - Never mutates DFlash/DSpark models, KV-sharing consumer layers, per-channel output-gated
+        attention (`attn_output_gate`/`gated`/`o_norm`), or non-GigaKV/encoder layers.
       - Resolves local TP-sharded `Hk` from `attn.num_kv_heads` / validated `output_sizes`,
         failing safe (skip + online fallback) if ambiguous.
       - Idempotent: skips layers already tagged `_mkv_absorbed_rv = True`.
     """
+    if _is_dflash_or_dspark_object(model):
+        model.absorbed_manifold_rv = False  # type: ignore[attr-defined]
+        return 0
     rht2_flag = is_rht2_enabled() if use_rht2 is None else bool(use_rht2)
     cfg = getattr(model, "config", None)
     absorbed = 0
@@ -1966,12 +2052,31 @@ def absorb_value_rotation_into_model(
             o_proj = getattr(mod, "o_proj", None)
             v_proj = getattr(mod, "v_proj", None)
             qkv_proj = getattr(mod, "qkv_proj", None)
-            if o_proj is None or (v_proj is None and qkv_proj is None):
-                continue
             attn = getattr(mod, "attn", None)
+            if _is_non_manifold_attn(attn):
+                continue
+            kv_sharing_target = (
+                getattr(attn, "kv_sharing_target_layer_name", None)
+                or getattr(getattr(attn, "impl", None), "kv_sharing_target_layer_name", None)
+                if attn is not None
+                else None
+            )
+            if o_proj is None or (v_proj is None and qkv_proj is None):
+                if attn is not None or kv_sharing_target is not None:
+                    # Explicitly mark KV-sharing / partial-projection attention layers as
+                    # unabsorbed so plugin post-load never propagates model_absorbed_rv=True
+                    # onto an unabsorbed o_proj.
+                    total_candidates += 1
+                    _mark_skipped(mod, attn)
+                continue
             total_candidates += 1
 
-            if _has_weighted_v_norm(mod):
+            if (
+                kv_sharing_target is not None
+                or _is_dflash_or_dspark_object(mod)
+                or _has_weighted_v_norm(mod)
+                or _has_non_commuting_output_gate(mod, attn)
+            ):
                 _mark_skipped(mod, attn)
                 continue
             if not _is_unquantized_float_linear(o_proj):
@@ -3056,6 +3161,11 @@ if HAVE_TRITON:
             return tl.interleave(v0, v1)
 
     @triton.jit
+    def _to_fp16_clamped(x_f32):
+        x_clean = tl.where(x_f32 == x_f32, x_f32, 0.0)
+        return tl.minimum(tl.maximum(x_clean, -65504.0), 65504.0).to(tl.float16)
+
+    @triton.jit
     def _dc_compute_mu_contig(
         k_ptr,
         v_ptr,
@@ -3081,34 +3191,36 @@ if HAVE_TRITON:
         if USE_LOOP:
             TILE_M: tl.constexpr = 8
             kn_sum = 0.0
-            if not HAS_SINK_MASK:
-                for tb in range(0, SUB_BLK, TILE_M):
-                    tok = (tok_start + tb + tl.arange(0, TILE_M)).to(tl.int64)
-                    kt = tl.load(
-                        k_ptr
-                        + tok[:, None] * stride_kn
-                        + pid_h * stride_kh
-                        + offs_d[None, :]
-                    ).to(tl.float32)
-                    kn_sum += tl.sum(
-                        tl.sqrt(tl.maximum(tl.sum(kt * kt, axis=1), 1e-12))
-                    )
-            thr0 = 2.0 * tl.maximum(kn_sum / SUB_BLK, 1e-6)
+            base_cnt = 0.0
+            for tb in range(0, SUB_BLK, TILE_M):
+                tok = (tok_start + tb + tl.arange(0, TILE_M)).to(tl.int64)
+                kt = tl.load(
+                    k_ptr
+                    + tok[:, None] * stride_kn
+                    + pid_h * stride_kh
+                    + offs_d[None, :]
+                ).to(tl.float32)
+                bm = (tl.load(sink_mask_ptr + tok) == 0) if HAS_SINK_MASK else (tok >= 0)
+                kn = tl.sqrt(tl.maximum(tl.sum(kt * kt, axis=1), 1e-12))
+                kn_ok = bm & (kn == kn) & (kn < 1e30)
+                base_cnt += tl.sum(kn_ok.to(tl.float32))
+                kn_sum += tl.sum(tl.where(kn_ok, kn, 0.0))
+            thr0 = 2.0 * tl.maximum(kn_sum / tl.maximum(base_cnt, 1.0), 1e-6)
             w0_sum = 0.0
             kn0_sum = 0.0
-            if not HAS_SINK_MASK:
-                for tb in range(0, SUB_BLK, TILE_M):
-                    tok = (tok_start + tb + tl.arange(0, TILE_M)).to(tl.int64)
-                    kt = tl.load(
-                        k_ptr
-                        + tok[:, None] * stride_kn
-                        + pid_h * stride_kh
-                        + offs_d[None, :]
-                    ).to(tl.float32)
-                    kn = tl.sqrt(tl.maximum(tl.sum(kt * kt, axis=1), 1e-12))
-                    m0 = kn <= thr0
-                    w0_sum += tl.sum(m0.to(tl.float32))
-                    kn0_sum += tl.sum(tl.where(m0, kn, 0.0))
+            for tb in range(0, SUB_BLK, TILE_M):
+                tok = (tok_start + tb + tl.arange(0, TILE_M)).to(tl.int64)
+                kt = tl.load(
+                    k_ptr
+                    + tok[:, None] * stride_kn
+                    + pid_h * stride_kh
+                    + offs_d[None, :]
+                ).to(tl.float32)
+                bm = (tl.load(sink_mask_ptr + tok) == 0) if HAS_SINK_MASK else (tok >= 0)
+                kn = tl.sqrt(tl.maximum(tl.sum(kt * kt, axis=1), 1e-12))
+                m0 = bm & (kn <= thr0)
+                w0_sum += tl.sum(m0.to(tl.float32))
+                kn0_sum += tl.sum(tl.where(m0, kn, 0.0))
             thr1 = 3.0 * tl.maximum(kn0_sum / tl.maximum(w0_sum, 1.0), 1e-6)
             k_sum = tl.zeros((HEAD_DIM,), dtype=tl.float32)
             v_sum = tl.zeros((HEAD_DIM,), dtype=tl.float32)
@@ -3121,11 +3233,9 @@ if HAVE_TRITON:
                     + pid_h * stride_kh
                     + offs_d[None, :]
                 ).to(tl.float32)
-                if HAS_SINK_MASK:
-                    m = tl.load(sink_mask_ptr + tok) == 0
-                else:
-                    kn = tl.sqrt(tl.maximum(tl.sum(kt * kt, axis=1), 1e-12))
-                    m = kn <= thr1
+                bm = (tl.load(sink_mask_ptr + tok) == 0) if HAS_SINK_MASK else (tok >= 0)
+                kn = tl.sqrt(tl.maximum(tl.sum(kt * kt, axis=1), 1e-12))
+                m = bm & (kn <= thr1)
                 cnt_sum += tl.sum(m.to(tl.float32))
                 k_sum += tl.sum(tl.where(m[:, None], kt, 0.0), axis=0)
                 vt = tl.load(
@@ -3143,15 +3253,16 @@ if HAVE_TRITON:
             k = tl.load(
                 k_ptr + tok[:, None] * stride_kn + pid_h * stride_kh + offs_d[None, :]
             ).to(tl.float32)
-            if HAS_SINK_MASK:
-                m = tl.load(sink_mask_ptr + tok) == 0
-            else:
-                kn = tl.sqrt(tl.maximum(tl.sum(k * k, axis=1), 1e-12))
-                m0 = kn <= 2.0 * tl.maximum(tl.sum(kn) / SUB_BLK, 1e-6)
-                m1 = tl.sum(tl.where(m0, kn, 0.0)) / tl.maximum(
-                    tl.sum(m0.to(tl.float32)), 1.0
-                )
-                m = kn <= 3.0 * tl.maximum(m1, 1e-6)
+            bm = (tl.load(sink_mask_ptr + tok) == 0) if HAS_SINK_MASK else (tok >= 0)
+            kn = tl.sqrt(tl.maximum(tl.sum(k * k, axis=1), 1e-12))
+            kn_ok = bm & (kn == kn) & (kn < 1e30)
+            base_cnt = tl.maximum(tl.sum(kn_ok.to(tl.float32)), 1.0)
+            m0 = kn_ok & (kn <= 2.0 * tl.maximum(tl.sum(tl.where(kn_ok, kn, 0.0)) / base_cnt, 1e-6))
+            m1 = tl.sum(tl.where(m0, kn, 0.0)) / tl.maximum(
+                tl.sum(m0.to(tl.float32)), 1.0
+            )
+            m_in = bm & (kn <= 3.0 * tl.maximum(m1, 1e-6))
+            m = tl.where(tl.sum(m_in.to(tl.float32)) > 0.0, m_in, bm)
             cnt = tl.maximum(tl.sum(m.to(tl.float32)), 1.0)
             km_f32 = tl.sum(tl.where(m[:, None], k, 0.0), axis=0) / cnt
             v = tl.load(
@@ -3171,23 +3282,33 @@ if HAVE_TRITON:
             k1 = tl.load(
                 k_ptr + t1[:, None] * stride_kn + pid_h * stride_kh + offs_d[None, :]
             ).to(tl.float32)
-            if HAS_SINK_MASK:
-                m_lo = tl.load(sink_mask_ptr + t0) == 0
-                m_hi = tl.load(sink_mask_ptr + t1) == 0
-            else:
-                kn0 = tl.sqrt(tl.maximum(tl.sum(k0 * k0, axis=1), 1e-12))
-                kn1 = tl.sqrt(tl.maximum(tl.sum(k1 * k1, axis=1), 1e-12))
-                thr0 = 2.0 * tl.maximum((tl.sum(kn0) + tl.sum(kn1)) / SUB_BLK, 1e-6)
-                m0l, m0h = kn0 <= thr0, kn1 <= thr0
-                c0 = tl.maximum(
-                    tl.sum(m0l.to(tl.float32)) + tl.sum(m0h.to(tl.float32)), 1.0
-                )
-                thr1 = 3.0 * tl.maximum(
-                    (tl.sum(tl.where(m0l, kn0, 0.0)) + tl.sum(tl.where(m0h, kn1, 0.0)))
-                    / c0,
-                    1e-6,
-                )
-                m_lo, m_hi = kn0 <= thr1, kn1 <= thr1
+            bm0 = (tl.load(sink_mask_ptr + t0) == 0) if HAS_SINK_MASK else (t0 >= 0)
+            bm1 = (tl.load(sink_mask_ptr + t1) == 0) if HAS_SINK_MASK else (t1 >= 0)
+            kn0 = tl.sqrt(tl.maximum(tl.sum(k0 * k0, axis=1), 1e-12))
+            kn1 = tl.sqrt(tl.maximum(tl.sum(k1 * k1, axis=1), 1e-12))
+            ok0 = bm0 & (kn0 == kn0) & (kn0 < 1e30)
+            ok1 = bm1 & (kn1 == kn1) & (kn1 < 1e30)
+            base_c = tl.maximum(
+                tl.sum(ok0.to(tl.float32)) + tl.sum(ok1.to(tl.float32)), 1.0
+            )
+            thr0 = 2.0 * tl.maximum(
+                (tl.sum(tl.where(ok0, kn0, 0.0)) + tl.sum(tl.where(ok1, kn1, 0.0)))
+                / base_c,
+                1e-6,
+            )
+            m0l, m0h = ok0 & (kn0 <= thr0), ok1 & (kn1 <= thr0)
+            c0 = tl.maximum(
+                tl.sum(m0l.to(tl.float32)) + tl.sum(m0h.to(tl.float32)), 1.0
+            )
+            thr1 = 3.0 * tl.maximum(
+                (tl.sum(tl.where(m0l, kn0, 0.0)) + tl.sum(tl.where(m0h, kn1, 0.0)))
+                / c0,
+                1e-6,
+            )
+            in_lo, in_hi = bm0 & (kn0 <= thr1), bm1 & (kn1 <= thr1)
+            has_in = (tl.sum(in_lo.to(tl.float32)) + tl.sum(in_hi.to(tl.float32))) > 0.0
+            m_lo = tl.where(has_in, in_lo, bm0)
+            m_hi = tl.where(has_in, in_hi, bm1)
             cnt = tl.maximum(
                 tl.sum(m_lo.to(tl.float32)) + tl.sum(m_hi.to(tl.float32)), 1.0
             )
@@ -3303,12 +3424,22 @@ if HAVE_TRITON:
             tok = (tok_start + sub_t).to(tl.int64)
             valid = sub_t < SUB_BLK
             v_raw = tl.load(
-                v_ptr + tok[:, None] * stride_vn + pid_h * stride_vh + offs_d[None, :]
+                v_ptr + tok[:, None] * stride_vn + pid_h * stride_vh + offs_d[None, :],
+                mask=valid[:, None],
+                other=0.0,
             ).to(tl.float32)
             sc, gate = _decode_sc_gate_i16(
-                tl.load((sub_base + VSC_OFF).to(tl.pointer_type(tl.int16)) + sub_t)
+                tl.load(
+                    (sub_base + VSC_OFF).to(tl.pointer_type(tl.int16)) + sub_t,
+                    mask=valid,
+                    other=0,
+                )
             )
-            y = v_raw - tl.where(gate[:, None] > 0.0, v_mu[None, :], 0.0)
+            y = tl.where(
+                valid[:, None],
+                v_raw - tl.where(gate[:, None] > 0.0, v_mu[None, :], 0.0),
+                0.0,
+            )
             q_vals = _unpack_codes_2d(
                 sub_base,
                 V_OFF,
@@ -3361,6 +3492,7 @@ if HAVE_TRITON:
         cb_v_ptr,
         thr_v_ptr,
         cb_v_unpack_ptr,
+        num_kv_blks,
         stride_kn,
         stride_kh,
         stride_vn,
@@ -3389,7 +3521,11 @@ if HAVE_TRITON:
         pid_m, pid_h = tl.program_id(0), tl.program_id(1)
         sub_id = tl.load(sub_ids_ptr + pid_m).to(tl.int64)
         tok_start = tl.load(tok_starts_ptr + pid_m).to(tl.int64)
+        if sub_id < 0:
+            return
         blk = sub_id // N_SUB
+        if blk >= num_kv_blks:
+            return
         sub_base = (
             kv_sub_ptr
             + blk * stride_cb
@@ -4719,6 +4855,7 @@ if HAVE_TRITON:
         kv_bf16_ptr,
         tail_blk_table_ptr,
         b2s_len,
+        n_sink_slots,
         n_tail_blks,
         stride_kb,
         stride_kq,
@@ -4769,11 +4906,15 @@ if HAVE_TRITON:
         if HAS_EXACT_SINKS and pos < 4:
             blk0 = tl.load(block_table_ptr + pid_b * stride_btb).to(tl.int64)
             valid_b0 = (blk0 >= 0) & (blk0 < b2s_len)
-            s_slot = tl.load(blk_to_sink_ptr + blk0, mask=valid_b0, other=-1)
-            if s_slot >= 0:
+            s_slot = tl.load(blk_to_sink_ptr + blk0, mask=valid_b0, other=-1).to(tl.int64)
+            if (s_slot >= 0) and (s_slot < n_sink_slots):
+                kv_f = kv.to(tl.float32)
+                vv_f = vv.to(tl.float32)
+                kv_c = tl.where((kv_f == kv_f) & (tl.abs(kv_f) < 1e38), kv_f, 0.0)
+                vv_c = tl.where((vv_f == vv_f) & (tl.abs(vv_f) < 1e38), vv_f, 0.0)
                 sk_off = s_slot * stride_sks + pos * stride_skt + pid_h * stride_skh
-                tl.store(sink_k_ptr + sk_off + offs_d, kv.to(sink_k_ptr.dtype.element_ty))
-                tl.store(sink_v_ptr + sk_off + offs_d, vv.to(sink_v_ptr.dtype.element_ty))
+                tl.store(sink_k_ptr + sk_off + offs_d, kv_c.to(sink_k_ptr.dtype.element_ty))
+                tl.store(sink_v_ptr + sk_off + offs_d, vv_c.to(sink_v_ptr.dtype.element_ty))
         tb_i = slot_in_ring // TOKS_PER_BLK
         if tb_i >= STRIDE_TBT:
             return
@@ -4802,7 +4943,9 @@ if HAVE_TRITON:
         cb_v_ptr,
         thr_v_ptr,
         b2s_len,
+        n_sink_slots,
         n_tail_blks,
+        num_kv_blks,
         stride_kb,
         stride_kh,
         stride_vb,
@@ -4852,16 +4995,20 @@ if HAVE_TRITON:
             if HAS_EXACT_SINKS and pos < 4:
                 blk0 = tl.load(block_table_ptr + pid_b * stride_btb).to(tl.int64)
                 valid_b0 = (blk0 >= 0) & (blk0 < b2s_len)
-                s_slot = tl.load(blk_to_sink_ptr + blk0, mask=valid_b0, other=-1)
-                if s_slot >= 0:
+                s_slot = tl.load(blk_to_sink_ptr + blk0, mask=valid_b0, other=-1).to(tl.int64)
+                if (s_slot >= 0) and (s_slot < n_sink_slots):
+                    kv_f = kv.to(tl.float32)
+                    vv_f = vv.to(tl.float32)
+                    kv_c = tl.where((kv_f == kv_f) & (tl.abs(kv_f) < 1e38), kv_f, 0.0)
+                    vv_c = tl.where((vv_f == vv_f) & (tl.abs(vv_f) < 1e38), vv_f, 0.0)
                     sk_off = s_slot * stride_sks + pos * stride_skt + pid_h * stride_skh
                     tl.store(
                         sink_k_ptr + sk_off + offs_d,
-                        kv.to(sink_k_ptr.dtype.element_ty),
+                        kv_c.to(sink_k_ptr.dtype.element_ty),
                     )
                     tl.store(
                         sink_v_ptr + sk_off + offs_d,
-                        vv.to(sink_v_ptr.dtype.element_ty),
+                        vv_c.to(sink_v_ptr.dtype.element_ty),
                     )
             tb_i0 = off // TOKS_PER_BLK
             if tb_i0 >= STRIDE_TBT:
@@ -4901,7 +5048,7 @@ if HAVE_TRITON:
         blk_idx = pos_last // BLOCK_SIZE
         sub_in_blk = (pos_last - blk_idx * BLOCK_SIZE) // TAIL_SUB_BLK_C
         phys_blk = tl.load(block_table_ptr + pid_b * stride_btb + blk_idx).to(tl.int64)
-        if phys_blk < 0:
+        if (phys_blk < 0) or (phys_blk >= num_kv_blks):
             return
         sub_base = (
             kv_sub_ptr
@@ -5069,7 +5216,7 @@ if HAVE_TRITON:
         w = ex * tl.where(denom > 0.0, 1.0 / tl.maximum(denom, 1e-30), 0.0)
         mo_base = mid_o_ptr + pid_bq * stride_moq + pid_h * stride_moh
         mo = tl.load(mo_base + offs_s[:, None] * stride_mos + offs_d[None, :])
-        acc = tl.sum(w[:, None] * mo, axis=0)
+        acc = tl.sum(tl.where(w[:, None] > 0.0, w[:, None] * mo, 0.0), axis=0)
         tl.store(
             out_rot_ptr + pid_bq * stride_oq + pid_h * stride_oh + offs_d,
             acc.to(out_rot_ptr.dtype.element_ty),
@@ -5086,11 +5233,17 @@ if HAVE_TRITON:
         l_i,
         Q_LEN: tl.constexpr,
         SW: tl.constexpr,
+        CAUSAL: tl.constexpr = True,
     ):
         if Q_LEN > 1:
-            pv = valid[None, :] & (pos[None, :] <= (past_len + q_step[:, None]))
-            if SW > 0:
-                pv = pv & (pos[None, :] >= (past_len + q_step[:, None] - SW + 1))
+            pv = valid[None, :]
+            q_pos = past_len + q_step[:, None]
+            if CAUSAL:
+                pv = pv & (pos[None, :] <= q_pos)
+                if SW > 0:
+                    pv = pv & (pos[None, :] >= (q_pos - SW + 1))
+            elif SW > 0:
+                pv = pv & (pos[None, :] >= (q_pos - SW + 1)) & (pos[None, :] <= (q_pos + SW - 1))
             logits = tl.where(pv, raw_logits, -float("inf"))
         else:
             logits = tl.where(valid[None, :], raw_logits, -float("inf"))
@@ -5104,13 +5257,26 @@ if HAVE_TRITON:
 
     @triton.jit
     def _sink_softmax(
-        dot_s, st, past_len, q_step, m_i, l_i, Q_LEN: tl.constexpr, SW: tl.constexpr
+        dot_s,
+        st,
+        past_len,
+        q_step,
+        m_i,
+        l_i,
+        Q_LEN: tl.constexpr,
+        SW: tl.constexpr,
+        CAUSAL: tl.constexpr = True,
     ):
         if Q_LEN > 1:
-            sv_m = st <= (past_len + q_step)
-            if SW > 0:
-                sv_m = sv_m & (st >= (past_len + q_step - SW + 1))
-            dot_s = tl.where(sv_m, dot_s, -float("inf"))
+            q_pos = past_len + q_step
+            if CAUSAL:
+                sv_m = st <= q_pos
+                if SW > 0:
+                    sv_m = sv_m & (st >= (q_pos - SW + 1))
+                dot_s = tl.where(sv_m, dot_s, -float("inf"))
+            elif SW > 0:
+                sv_m = (st >= (q_pos - SW + 1)) & (st <= (q_pos + SW - 1))
+                dot_s = tl.where(sv_m, dot_s, -float("inf"))
         m_new = tl.maximum(m_i, dot_s)
         log2e: tl.constexpr = 1.4426950408889634
         alpha = tl.where(m_new > -1e30, tl.exp2((m_i - m_new) * log2e), 0.0)
@@ -5518,7 +5684,7 @@ if HAVE_TRITON:
         b0 = codes & 1
         sign = tl.where(b1 == 1, 1.0, -1.0)
         large = tl.where(b1 == b0, 1.0, 0.0)
-        return (sign * (0.45278003 + 1.05763758 * large)).to(tl.float8e4nv)
+        return (sign * (0.375 + 0.875 * large)).to(tl.float8e4nv)
 
     @triton.jit
     def _unpack_4b_lut_fp8_tile(
@@ -5614,12 +5780,18 @@ if HAVE_TRITON:
         l_i,
         Q_LEN: tl.constexpr,
         SW: tl.constexpr,
+        CAUSAL: tl.constexpr = True,
     ):
         LOG2E: tl.constexpr = 1.4426950408889634
         if Q_LEN > 1:
-            pv = valid[None, :] & (pos[None, :] <= (past_len + q_step[:, None]))
-            if SW > 0:
-                pv = pv & (pos[None, :] >= (past_len + q_step[:, None] - SW + 1))
+            pv = valid[None, :]
+            q_pos = past_len + q_step[:, None]
+            if CAUSAL:
+                pv = pv & (pos[None, :] <= q_pos)
+                if SW > 0:
+                    pv = pv & (pos[None, :] >= (q_pos - SW + 1))
+            elif SW > 0:
+                pv = pv & (pos[None, :] >= (q_pos - SW + 1)) & (pos[None, :] <= (q_pos + SW - 1))
             logits = tl.where(pv, raw_logits, -float("inf"))
         else:
             logits = tl.where(valid[None, :], raw_logits, -float("inf"))
@@ -5634,14 +5806,27 @@ if HAVE_TRITON:
 
     @triton.jit
     def _sink_softmax_exp2(
-        dot_s, st, past_len, q_step, m_i, l_i, Q_LEN: tl.constexpr, SW: tl.constexpr
+        dot_s,
+        st,
+        past_len,
+        q_step,
+        m_i,
+        l_i,
+        Q_LEN: tl.constexpr,
+        SW: tl.constexpr,
+        CAUSAL: tl.constexpr = True,
     ):
         LOG2E: tl.constexpr = 1.4426950408889634
         if Q_LEN > 1:
-            sv_m = st <= (past_len + q_step)
-            if SW > 0:
-                sv_m = sv_m & (st >= (past_len + q_step - SW + 1))
-            dot_s = tl.where(sv_m, dot_s, -float("inf"))
+            q_pos = past_len + q_step
+            if CAUSAL:
+                sv_m = st <= q_pos
+                if SW > 0:
+                    sv_m = sv_m & (st >= (q_pos - SW + 1))
+                dot_s = tl.where(sv_m, dot_s, -float("inf"))
+            elif SW > 0:
+                sv_m = (st >= (q_pos - SW + 1)) & (st <= (q_pos + SW - 1))
+                dot_s = tl.where(sv_m, dot_s, -float("inf"))
         m_new = tl.maximum(m_i, dot_s)
         alpha = tl.where(m_new > -1e30, tl.math.exp2((m_i - m_new) * LOG2E), 0.0)
         ps = tl.where(m_new > -1e30, tl.math.exp2((dot_s - m_new) * LOG2E), 0.0)
@@ -5650,7 +5835,7 @@ if HAVE_TRITON:
     @triton.jit
     def _ld16(base, op, mul: tl.constexpr, k: tl.constexpr, mask):
         v = tl.load(base + op[None, :] * mul + k, mask=mask, other=0.0).to(tl.float32)
-        return tl.minimum(tl.maximum(v, -65504.0), 65504.0).to(tl.float16)
+        return _to_fp16_clamped(v)
 
     @triton.jit
     def _ld32(base, op, mul: tl.constexpr, k: tl.constexpr):
@@ -5769,6 +5954,7 @@ if HAVE_TRITON:
         HAS_ANCHOR_DC: tl.constexpr = False,
         ANCHOR_MACRO_MASK: tl.constexpr = 3,
         HAS_DUAL_BAND: tl.constexpr = False,
+        CAUSAL: tl.constexpr = True,
     ):
         K_PACK: tl.constexpr = (HEAD_DIM * K_BITS) // 8
         V_PACK: tl.constexpr = (HEAD_DIM * V_BITS) // 8
@@ -5914,6 +6100,7 @@ if HAVE_TRITON:
                                 l_i,
                                 Q_LEN,
                                 SLIDING_WINDOW,
+                                CAUSAL,
                             )
                             a2, p2 = alpha[:, None], ps[:, None]
                             acc0 = acc0 * a2 + p2 * _ld32(svp, op, 4, 0)
@@ -5963,6 +6150,7 @@ if HAVE_TRITON:
                                 l_i,
                                 Q_LEN,
                                 SLIDING_WINDOW,
+                                CAUSAL,
                             )
                             pt16, a2 = pt.to(tl.float16), alpha[:, None]
                             tv_b = tk_b + HK_CONST * HEAD_DIM
@@ -6045,6 +6233,7 @@ if HAVE_TRITON:
                     l_i,
                     Q_LEN,
                     SLIDING_WINDOW,
+                    CAUSAL,
                 )
                 v_sc, g_v = _decode_sc_gate_i16(
                     tl.load(
@@ -6122,6 +6311,7 @@ if HAVE_TRITON:
                                 l_i,
                                 Q_LEN,
                                 SLIDING_WINDOW,
+                                CAUSAL,
                             )
                             a2, p2 = alpha[:, None], ps[:, None]
                             acc0 = acc0 * a2 + p2 * _ld32(svp, op, 2, 0)
@@ -6170,6 +6360,7 @@ if HAVE_TRITON:
                                 l_i,
                                 Q_LEN,
                                 SLIDING_WINDOW,
+                                CAUSAL,
                             )
                             pt16, a2 = pt.to(tl.float16), alpha[:, None]
                             tv_b = tk_b + HK_CONST * HEAD_DIM
@@ -6229,6 +6420,7 @@ if HAVE_TRITON:
                     l_i,
                     Q_LEN,
                     SLIDING_WINDOW,
+                    CAUSAL,
                 )
                 v_sc, g_v = _decode_sc_gate_i16(
                     tl.load(
@@ -6261,7 +6453,7 @@ if HAVE_TRITON:
             # + 3-bit + Causal Anchor-Page P=16 DC mode + FP64-reanchored Dual-Band DC
             offs_d = tl.arange(0, HEAD_DIM)
             q_f32 = tl.load(q_base + offs_d[None, :], mask=mv2, other=0.0).to(tl.float32)
-            q_f16 = tl.minimum(tl.maximum(q_f32, -65504.0), 65504.0).to(tl.float16)
+            q_f16 = _to_fp16_clamped(q_f32)
             acc = tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32)
             if HAS_DUAL_BAND:
                 offs_db = tl.arange(0, 16)
@@ -6299,6 +6491,7 @@ if HAVE_TRITON:
                                 l_i,
                                 Q_LEN,
                                 SLIDING_WINDOW,
+                                CAUSAL,
                             )
                             acc = acc * alpha[:, None] + ps[:, None] * sv_v[None, :]
 
@@ -6330,9 +6523,11 @@ if HAVE_TRITON:
                                 MAX_TBT_IDX,
                             )
                             vt2 = valid_t[:, None]
-                            tk_16 = tl.load(
-                                tk_b + offs_d[None, :], mask=vt2, other=0.0
-                            ).to(tl.float16)
+                            tk_16 = _to_fp16_clamped(
+                                tl.load(
+                                    tk_b + offs_d[None, :], mask=vt2, other=0.0
+                                ).to(tl.float32)
+                            )
                             dt = scale * tl.dot(q_f16, tl.trans(tk_16), out_dtype=tl.float32)
                             if HAS_DUAL_BAND:
                                 dt = dt + _dual_band_tile_addback(
@@ -6348,11 +6543,14 @@ if HAVE_TRITON:
                                 l_i,
                                 Q_LEN,
                                 SLIDING_WINDOW,
+                                CAUSAL,
                             )
                             tv_b = tk_b + HK_CONST * HEAD_DIM
-                            tv_16 = tl.load(
-                                tv_b + offs_d[None, :], mask=vt2, other=0.0
-                            ).to(tl.float16)
+                            tv_16 = _to_fp16_clamped(
+                                tl.load(
+                                    tv_b + offs_d[None, :], mask=vt2, other=0.0
+                                ).to(tl.float32)
+                            )
                             acc = tl.dot(
                                 pt.to(tl.float16),
                                 tv_16,
@@ -6440,6 +6638,7 @@ if HAVE_TRITON:
                     l_i,
                     Q_LEN,
                     SLIDING_WINDOW,
+                    CAUSAL,
                 )
                 v_sc, g_v = _decode_sc_gate_i16(
                     tl.load(
@@ -6580,6 +6779,7 @@ if HAVE_TRITON:
         HAS_ANCHOR_DC: tl.constexpr = False,
         ANCHOR_MACRO_MASK: tl.constexpr = 3,
         HAS_DUAL_BAND: tl.constexpr = False,
+        CAUSAL: tl.constexpr = True,
         CB_K_INV_ALPHA: tl.constexpr = 1.0,
         CB_V_INV_ALPHA: tl.constexpr = 1.0,
     ):
@@ -6722,12 +6922,13 @@ if HAVE_TRITON:
                             l_i,
                             Q_LEN,
                             SLIDING_WINDOW,
+                            CAUSAL,
                         )
                         acc = acc * alpha[:, None] + ps[:, None] * sv_v[None, :]
 
         if HAS_EXACT_TAIL and (SUB_BLK == TAIL_SUB_BLK_C) and pid_s == 0:  # noqa: SIM102
             if use_tail:
-                q_f16 = q_f32.to(tl.float16)
+                q_f16 = _to_fp16_clamped(q_f32)
                 for tail_off in tl.static_range(
                     0, TAIL_RING_PAGES * TAIL_SUB_BLK_C, TILE_T
                 ):
@@ -6754,9 +6955,11 @@ if HAVE_TRITON:
                             MAX_TBT_IDX,
                         )
                         vt2 = valid_t[:, None]
-                        tk_16 = tl.load(
-                            tk_b + offs_d[None, :], mask=vt2, other=0.0
-                        ).to(tl.float16)
+                        tk_16 = _to_fp16_clamped(
+                            tl.load(
+                                tk_b + offs_d[None, :], mask=vt2, other=0.0
+                            ).to(tl.float32)
+                        )
                         dt = scale * tl.dot(q_f16, tl.trans(tk_16), out_dtype=tl.float32)
                         if HAS_DUAL_BAND:
                             dt = dt + _dual_band_tile_addback(
@@ -6772,11 +6975,14 @@ if HAVE_TRITON:
                             l_i,
                             Q_LEN,
                             SLIDING_WINDOW,
+                            CAUSAL,
                         )
                         tv_b = tk_b + HK_CONST * HEAD_DIM
-                        tv_16 = tl.load(
-                            tv_b + offs_d[None, :], mask=vt2, other=0.0
-                        ).to(tl.float16)
+                        tv_16 = _to_fp16_clamped(
+                            tl.load(
+                                tv_b + offs_d[None, :], mask=vt2, other=0.0
+                            ).to(tl.float32)
+                        )
                         acc = tl.dot(
                             pt.to(tl.float16),
                             tv_16,
@@ -6897,6 +7103,7 @@ if HAVE_TRITON:
                 l_i,
                 Q_LEN,
                 SLIDING_WINDOW,
+                CAUSAL,
             )
             v_sc, g_v = _decode_sc_gate_i16(
                 tl.load(
@@ -7102,12 +7309,12 @@ if HAVE_TRITON:
         offs_d = tl.arange(0, HEAD_DIM)
         offs_t = tl.arange(0, TILE_T)
 
-        q_f16 = tl.load(
+        q_f32 = tl.load(
             q_rot_ptr + offs_q[:, None] * stride_qq + pid_hq * stride_qh + offs_d[None, :],
             mask=q_valid[:, None],
             other=0.0,
-        ).to(tl.float16)
-        q_f32 = q_f16.to(tl.float32)
+        ).to(tl.float32)
+        q_f16 = _to_fp16_clamped(q_f32)
         if HAS_DUAL_BAND:
             offs_db = tl.arange(0, 16)
             db_base_p = offs_q[:, None] * stride_dbq + pid_hq * stride_dbh
@@ -7318,7 +7525,9 @@ if HAVE_TRITON:
                             + pid_kv * stride_th
                         )
                         vt2 = valid_t[:, None]
-                        tk_16 = tl.load(tk_b + offs_d[None, :], mask=vt2, other=0.0).to(tl.float16)
+                        tk_16 = _to_fp16_clamped(
+                            tl.load(tk_b + offs_d[None, :], mask=vt2, other=0.0).to(tl.float32)
+                        )
                         dt = scale * tl.dot(q_f16, tl.trans(tk_16), out_dtype=tl.float32)
                         if HAS_DUAL_BAND:
                             dt = dt + _dual_band_tile_addback(
@@ -7338,7 +7547,9 @@ if HAVE_TRITON:
                         m_i = m_new
                         l_i = l_i * alpha + tl.sum(pt, axis=1)
                         tv_b = tk_b + HK_CONST * HEAD_DIM
-                        tv_16 = tl.load(tv_b + offs_d[None, :], mask=vt2, other=0.0).to(tl.float16)
+                        tv_16 = _to_fp16_clamped(
+                            tl.load(tv_b + offs_d[None, :], mask=vt2, other=0.0).to(tl.float32)
+                        )
                         acc = tl.dot(
                             pt.to(tl.float16), tv_16, acc * alpha[:, None], out_dtype=tl.float32
                         )
@@ -7597,7 +7808,28 @@ def _compute_full_subblock_dc(
     ns_cnt.index_add_(0, inv, non_sink_v.to(torch.int32))
 
     full_u = counts == sub_blk
-    partial_exact_u = (counts < sub_blk) & has_off0_u & (ns_cnt >= 4)
+    copy_dst_u = torch.zeros(U, device=device, dtype=torch.bool)
+    if (
+        copy_sub_src is not None
+        and copy_sub_dst is not None
+        and copy_sub_src.numel() > 0
+        and copy_sub_dst.numel() > 0
+    ):
+        dst_chk = copy_sub_dst.to(device=device, dtype=torch.int64)
+        src_chk = copy_sub_src.to(device=device, dtype=torch.int64)
+        n_chk = min(int(src_chk.shape[0]), int(dst_chk.shape[0]))
+        max_sid = num_kv_blks * n_sub
+        v_chk = (
+            (src_chk[:n_chk] >= 0)
+            & (src_chk[:n_chk] < max_sid)
+            & (dst_chk[:n_chk] >= 0)
+            & (dst_chk[:n_chk] < max_sid)
+        )
+        if bool(v_chk.any()):
+            copy_dst_u = (uniq_subs.unsqueeze(1) == dst_chk[:n_chk][v_chk].unsqueeze(0)).any(dim=1)
+    # Only freeze a partial exact mean on sub-blocks that do NOT have a lower-variance
+    # carry-forward donor (`~copy_dst_u`) and meet the non-sink count threshold.
+    partial_exact_u = (counts < sub_blk) & has_off0_u & (ns_cnt >= 4) & (~copy_dst_u)
     cont_u = (counts < sub_blk) & (~has_off0_u)
     comp_mask = cont_u & has_end_u
     completing_subs = (
@@ -7628,13 +7860,19 @@ def _compute_full_subblock_dc(
         sorted_subs = full_sub_of_tok[order].view(M, sub_blk)[:, 0]
 
         k_grp, v_grp = k_rot[sorted_idx].float(), v_rot[sorted_idx].float()
+        k_norm = k_grp.square().sum(dim=-1).sqrt()
+        # Exclude BOTH exact sink positions AND mid-sequence >3x norm spikes from DC mean
+        # so giant outlier keys never pollute k_mu (critical for 2b2b 32K needles!).
+        inlier_m = (
+            k_norm <= 3.0 * k_norm.median(dim=1, keepdim=True).values.clamp_min(1e-6)
+        ).unsqueeze(-1)
         if sink_token_mask is not None:
-            m = (~sink_token_mask[sorted_idx]).unsqueeze(-1).unsqueeze(-1)
+            ns_m = (~sink_token_mask[sorted_idx]).unsqueeze(-1).unsqueeze(-1)
+            m_both = ns_m & inlier_m
+            has_both = m_both.any(dim=1, keepdim=True)
+            m = torch.where(has_both, m_both, ns_m)
         else:
-            k_norm = k_grp.square().sum(dim=-1).sqrt()
-            m = (
-                k_norm <= 3.0 * k_norm.median(dim=1, keepdim=True).values.clamp_min(1e-6)
-            ).unsqueeze(-1)
+            m = inlier_m
         cnt = m.float().sum(dim=1).clamp_min(1.0)
         k_mu_fp16 = (
             torch.nan_to_num(
@@ -7675,7 +7913,7 @@ def _compute_full_subblock_dc(
         kg[flat_idx] = (gk.reshape(-1, Hk).to(torch.uint8) & 1) | 2
         vg[flat_idx] = gv.reshape(-1, Hk).to(torch.uint8) & 1
 
-    # Step B: Partial prefill sub-blocks starting at off_t == 0 with >= 4 non-sink tokens
+    # Step B: Partial prefill sub-blocks starting at off_t == 0 (without carry-forward donor)
     if bool(partial_exact_u.any()):
         pe_subs_idx = partial_exact_u.nonzero(as_tuple=False).squeeze(-1)
         P_e = int(pe_subs_idx.numel())
@@ -7689,11 +7927,26 @@ def _compute_full_subblock_dc(
         kf_pe = k_rot[pe_tok_idx].float()
         vf_pe = v_rot[pe_tok_idx].float()
         ns_pos = pe_ns.nonzero(as_tuple=False).squeeze(-1)
+        # Outlier-robust mean: reject tokens >3x per-(group, head) mean key norm
+        kn_ns = kf_pe[ns_pos].square().sum(dim=-1).sqrt()  # [N_ns, Hk]
+        kn_sum = torch.zeros((P_e, Hk), device=device, dtype=torch.float32)
+        kn_sum.index_add_(0, pe_grp[ns_pos], kn_ns)
+        kn_mean = (kn_sum / ns_cnt[pe_subs_idx].to(torch.float32).clamp_min(1.0).unsqueeze(-1)).clamp_min(1e-6)
+        inlier_ns = kn_ns <= (3.0 * kn_mean[pe_grp[ns_pos]])  # [N_ns, Hk]
+        w_ns = inlier_ns.to(torch.float32)
+        w_cnt = torch.zeros((P_e, Hk), device=device, dtype=torch.float32)
+        w_cnt.index_add_(0, pe_grp[ns_pos], w_ns)
+        use_inlier = w_cnt >= 1.0
+        w_eff = torch.where(use_inlier[pe_grp[ns_pos]], w_ns, torch.ones_like(w_ns))
         k_sum = torch.zeros((P_e, Hk, D), device=device, dtype=torch.float32)
         v_sum = torch.zeros((P_e, Hk, D), device=device, dtype=torch.float32)
-        k_sum.index_add_(0, pe_grp[ns_pos], kf_pe[ns_pos])
-        v_sum.index_add_(0, pe_grp[ns_pos], vf_pe[ns_pos])
-        denom = ns_cnt[pe_subs_idx].to(torch.float32).clamp_min(1.0).view(P_e, 1, 1)
+        k_sum.index_add_(0, pe_grp[ns_pos], kf_pe[ns_pos] * w_eff.unsqueeze(-1))
+        v_sum.index_add_(0, pe_grp[ns_pos], vf_pe[ns_pos] * w_eff.unsqueeze(-1))
+        denom = torch.where(
+            use_inlier,
+            w_cnt,
+            ns_cnt[pe_subs_idx].to(torch.float32).clamp_min(1.0).unsqueeze(-1),
+        ).clamp_min(1.0).unsqueeze(-1)
         k_mu_pe = (
             torch.nan_to_num(k_sum / denom, nan=0.0, posinf=65504.0, neginf=-65504.0)
             .clamp(-65504.0, 65504.0)
@@ -7863,7 +8116,7 @@ def _launch_planar_store(
 
 
 def find_contiguous_full_subblocks(
-    sm: torch.Tensor, sub_blk: int
+    sm: torch.Tensor, sub_blk: int, *, max_slots: int | None = None
 ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, bool]:
     """Identify all contiguous aligned `sub_blk`-token runs in `slot_mapping`.
 
@@ -7886,6 +8139,8 @@ def find_contiguous_full_subblocks(
         else sm.to(torch.int64).contiguous()
     )
     is_step = (sm64[1:] == (sm64[:-1] + 1)) & (sm64[:-1] >= 0)
+    if max_slots is not None:
+        is_step = is_step & (sm64[1:] < max_slots)
     cs = torch.empty(N, device=sm64.device, dtype=torch.int32)
     cs[0] = 0
     torch.cumsum(is_step, dim=0, dtype=torch.int32, out=cs[1:])
@@ -7896,6 +8151,8 @@ def find_contiguous_full_subblocks(
         & ((starts_cand & (sub_blk - 1)) == 0)
         & ((cs[sub_blk - 1 :] - cs[:m_cand]) == (sub_blk - 1))
     )
+    if max_slots is not None:
+        full_mask = full_mask & ((starts_cand + sub_blk) <= max_slots)
     tok_starts = full_mask.nonzero(as_tuple=False).squeeze(-1)
     m_full = int(tok_starts.numel())
     if m_full == 0:
@@ -7906,7 +8163,10 @@ def find_contiguous_full_subblocks(
     covered = torch.zeros(N, device=sm64.device, dtype=torch.bool)
     ar = torch.arange(sub_blk, device=sm64.device, dtype=torch.int64)
     covered[(tok_starts[:, None] + ar[None, :]).reshape(-1)] = True
-    rem_idx = (~covered & (sm64 >= 0)).nonzero(as_tuple=False).squeeze(-1)
+    valid_rem = sm64 >= 0
+    if max_slots is not None:
+        valid_rem = valid_rem & (sm64 < max_slots)
+    rem_idx = (~covered & valid_rem).nonzero(as_tuple=False).squeeze(-1)
     if rem_idx.numel() == 0:
         return tok_starts.contiguous(), sub_ids, None, False
     rem_has_full = False
@@ -8177,11 +8437,16 @@ def manifold_store(
     # Rule B pure-GPU zero-host-sync fast path for uniform decode (`q_len == 1`) &
     # uniform spec-verify (`2 <= q_len < sub_blk`). Never bypass `eff_q < sub_blk`
     # during CG capture: `eff_q >= sub_blk` spans multiple sub-block boundaries in
-    # parallel and would race on `KMU_OFF`/`VMU_OFF`.
+    # parallel and would race on `KMU_OFF`/`VMU_OFF`. Also require exact
+    # `N == num_reqs * eff_q` so a caller passing `block_table`/`seq_lens` for
+    # multi-token prefill with default `q_len=1` NEVER silently drops tokens `1..N-1`!
     use_causal_fast = (
         block_table is not None
         and seq_lens is not None
         and eff_q < sub_blk
+        and int(seq_lens.shape[0]) > 0
+        and int(block_table.shape[0]) >= int(seq_lens.shape[0])
+        and N == int(seq_lens.shape[0]) * eff_q
     )
 
     if use_causal_fast:
@@ -8468,8 +8733,10 @@ def manifold_store(
             return copy_sub_src, copy_sub_dst
         if block_table is None or seq_lens is None:
             return None, None
-        n_sub_d = block_size // sub_blk
         B_d = int(seq_lens.shape[0])
+        if B_d <= 0 or N != B_d * eff_q:
+            return None, None
+        n_sub_d = block_size // sub_blk
         max_bt_d = int(block_table.shape[1])
         idx_iter = (
             sel_orig_idx.tolist() if sel_orig_idx is not None else list(range(N))
@@ -8548,7 +8815,7 @@ def manifold_store(
                 else:
                     is_s0 = torch.zeros_like(is_s0)
             elif block_table is not None:
-                if seq_lens is not None:
+                if seq_lens is not None and int(seq_lens.shape[0]) > 0 and N == int(seq_lens.shape[0]) * eff_q:
                     orig_idx = (
                         sel_orig_idx
                         if sel_orig_idx is not None
@@ -8645,22 +8912,35 @@ def manifold_store(
             sub_ids: torch.Tensor | None = None
             rem_idx: torch.Tensor | None = None
             rem_has_full = False
+            max_slots_cap = int(kv_sub4d.shape[0]) * block_size
             if subblock_plan is not None:
                 tok_starts, sub_ids, rem_idx, rem_has_full = subblock_plan
             elif contig_hint is True:
                 m_fast = N // sub_blk
                 aligned_n = m_fast * sub_blk
-                tok_starts = torch.arange(
+                cand_starts = torch.arange(
                     0, aligned_n, sub_blk, device=key.device, dtype=torch.int64
                 )
-                sub_ids = (sm[tok_starts] // sub_blk).contiguous()
-                if aligned_n < N:
-                    rem_idx = torch.arange(
-                        aligned_n, N, device=key.device, dtype=torch.int64
+                cand_sm = sm[cand_starts]
+                valid_c = (cand_sm >= 0) & ((cand_sm + sub_blk) <= max_slots_cap)
+                if bool(valid_c.all()):
+                    tok_starts = cand_starts
+                    sub_ids = (cand_sm // sub_blk).contiguous()
+                    if aligned_n < N:
+                        rem_idx = torch.arange(
+                            aligned_n, N, device=key.device, dtype=torch.int64
+                        )
+                else:
+                    tok_starts, sub_ids, rem_idx, rem_has_full = (
+                        find_contiguous_full_subblocks(
+                            sm, sub_blk, max_slots=max_slots_cap
+                        )
                     )
             elif contig_hint is not False:
                 tok_starts, sub_ids, rem_idx, rem_has_full = (
-                    find_contiguous_full_subblocks(sm, sub_blk)
+                    find_contiguous_full_subblocks(
+                        sm, sub_blk, max_slots=max_slots_cap
+                    )
                 )
 
             if tok_starts is not None and sub_ids is not None and tok_starts.numel() > 0:
@@ -8682,6 +8962,7 @@ def manifold_store(
                     cb_v,
                     thr_v,
                     cb_v_unpack,
+                    int(kv_sub4d.shape[0]),
                     k_rot.stride(0),
                     k_rot.stride(1),
                     v_rot.stride(0),
@@ -9267,7 +9548,9 @@ def _launch_tail_op(
         tail_kv_buf if tail_kv_buf is not None else _kv_as_bf16_blocks(kv_cache)
     )
     b2s_len = int(blk_to_sink.numel()) if (has_sinks and blk_to_sink is not None) else 0
+    n_sink_slots = int(sink_k.shape[0]) if (has_sinks and sink_k is not None) else 0
     n_tail_blks = int(kv_bf16.shape[0])
+    num_kv_blks = int(kv_sub4d.shape[0])
     _manifold_tail_update_and_flush_kernel[(bt.shape[0], Hk)](
         kr,
         vr,
@@ -9284,7 +9567,9 @@ def _launch_tail_op(
         cb_v,
         thr_v,
         b2s_len,
+        n_sink_slots,
         n_tail_blks,
+        num_kv_blks,
         kr.stride(0) if do_append else 0,
         kr.stride(1) if do_append else 0,
         vr.stride(0) if do_append else 0,
@@ -9410,6 +9695,9 @@ def manifold_tail_write_verify(
         b2s_len = (
             int(blk_to_sink.numel()) if (has_sinks and blk_to_sink is not None) else 0
         )
+        n_sink_slots = (
+            int(sink_k.shape[0]) if (has_sinks and sink_k is not None) else 0
+        )
         _manifold_tail_write_verify_kernel[(B * q_len, Hk)](
             k_rot_bf16,
             v_rot_bf16,
@@ -9421,6 +9709,7 @@ def manifold_tail_write_verify(
             kv_bf16,
             tbt,
             b2s_len,
+            n_sink_slots,
             int(kv_bf16.shape[0]),
             k_rot_bf16.stride(0),
             k_rot_bf16.stride(1),
@@ -9801,12 +10090,19 @@ def _launch_splitk(
     dual_band_ab: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     pos_offset: int = 0,
     absorbed_rv: bool = False,
+    causal: bool = True,
 ) -> torch.Tensor:
     B, q_len, Hq, D = q_rot.shape
     _, block_size, Hk, ss = kv_cache.shape
     num_kv_groups = Hq // Hk
     is_xpu = getattr(q_rot, "is_xpu", False)
     has_anchor_dc = anchor_dc_slab is not None
+    if has_anchor_dc:
+        mp_i = int(anchor_macro_period)
+        if mp_i <= 0 or (mp_i & (mp_i - 1)) != 0:
+            raise ValueError(
+                f"anchor_macro_period must be a positive power of two, got {anchor_macro_period}"
+            )
     sub_blk = block_size if has_anchor_dc else dc_subblock_size(block_size)
     kv_sub4d = as_planar_subblocks(kv_cache, sub_blk)
     bt = (
@@ -9931,7 +10227,14 @@ def _launch_splitk(
         else _manifold_paged_decode_splitk_kernel
     )
     kernel_extra: dict[str, object] = {"num_warps": 4}
-    if not is_xpu and _get_sm_major(q_rot.device) >= 9:
+    # Gate num_stages=3 on large-SMEM Hopper/Blackwell DC GPUs (>=160 KiB optin SMEM, e.g.
+    # sm_90/sm_100) or small D<=128 so sm_120 (100 KiB SMEM, RTX PRO 6000 / 5090) never hits
+    # OutOfResources on D=256/512 FP8-MMA tiles.
+    if (
+        not is_xpu
+        and _get_sm_major(q_rot.device) >= 9
+        and (_get_smem_optin_bytes(q_rot.device) >= 163840 or D <= 128)
+    ):
         kernel_extra["num_stages"] = 3
     if use_fp8_mma:
         kernel_extra["CB_K_INV_ALPHA"] = 1.0 / _get_cb_fp8_scale(
@@ -10016,6 +10319,7 @@ def _launch_splitk(
         HAS_ANCHOR_DC=has_anchor_dc,
         ANCHOR_MACRO_MASK=max(0, int(anchor_macro_period) - 1),
         HAS_DUAL_BAND=has_dual_band,
+        CAUSAL=bool(causal),
         **kernel_extra,
     )
 
@@ -10085,6 +10389,7 @@ def manifold_paged_batched_verify_attention(
     dual_band_carrier: object | None = None,
     pos_offset: int = 0,
     absorbed_rv: bool = False,
+    causal: bool = True,
 ) -> torch.Tensor:
     """Single batched `(B, q_len)` MTP / speculative verify attention under `UNIFORM_BATCH`.
 
@@ -10156,6 +10461,7 @@ def manifold_paged_batched_verify_attention(
             dual_band_ab=db_ab,
             pos_offset=pos_offset,
             absorbed_rv=absorbed_rv,
+            causal=causal,
         )
 
     out = torch.zeros_like(query)
@@ -10187,6 +10493,7 @@ def manifold_paged_batched_verify_attention(
             dual_band_carrier=dual_band_carrier,
             pos_offset=pos_offset,
             absorbed_rv=absorbed_rv,
+            causal=causal,
         )
     return out
 
@@ -10219,6 +10526,7 @@ def _pytorch_chunked_causal_attention(
     pos_offset: int = 0,
     absorbed_rv: bool = False,
     slab_tokens: int | None = None,
+    causal: bool = True,
 ) -> torch.Tensor:
     """Bounded-memory online-softmax chunk-and-merge attention over compressed history slabs.
 
@@ -10377,9 +10685,11 @@ def _pytorch_chunked_causal_attention(
 
         for qs in range(0, q_len, q_chunk):
             qe = min(qs + q_chunk, q_len)
-            if q_start_pos + qe - 1 < ks:
+            if causal and q_start_pos + qe - 1 < ks:
                 continue
             if sw > 0 and (ke - 1) < (q_start_pos + qs - sw + 1):
+                continue
+            if (not causal) and sw > 0 and ks > (q_start_pos + qe - 1 + sw - 1):
                 continue
             logits = torch.bmm(q_rot_h[:, qs:qe, :], kh.transpose(1, 2)) * scale
             if db_active and dual_band_carrier is not None:
@@ -10387,11 +10697,18 @@ def _pytorch_chunked_causal_attention(
                     query[qs:qe], dual_band_carrier, int(pos_offset) + ks, ke - ks
                 ).transpose(0, 1)
                 logits = logits + dz_db * scale
-            if not (sw <= 0 and (ke - 1) <= (q_start_pos + qs)):
+            if causal:
+                if not (sw <= 0 and (ke - 1) <= (q_start_pos + qs)):
+                    q_pos = q_pos_all[qs:qe]
+                    mask = k_pos[None, :] <= q_pos[:, None]
+                    if sw > 0:
+                        mask = mask & (k_pos[None, :] >= (q_pos[:, None] - sw + 1))
+                    logits = logits.masked_fill(~mask.unsqueeze(0), float("-inf"))
+            elif sw > 0:
                 q_pos = q_pos_all[qs:qe]
-                mask = k_pos[None, :] <= q_pos[:, None]
-                if sw > 0:
-                    mask = mask & (k_pos[None, :] >= (q_pos[:, None] - sw + 1))
+                mask = (k_pos[None, :] >= (q_pos[:, None] - sw + 1)) & (
+                    k_pos[None, :] <= (q_pos[:, None] + sw - 1)
+                )
                 logits = logits.masked_fill(~mask.unsqueeze(0), float("-inf"))
             m_i = m_all[:, qs:qe]
             m_new = torch.maximum(m_i, logits.amax(dim=-1))
@@ -10440,6 +10757,7 @@ def manifold_paged_verify_attention(
     dual_band_carrier: object | None = None,
     pos_offset: int = 0,
     absorbed_rv: bool = False,
+    causal: bool = True,
 ) -> torch.Tensor:
     eff_macro = int(macro_period) if macro_period is not None else int(anchor_macro_period)
     q_len, Hq, D = query.shape
@@ -10498,6 +10816,7 @@ def manifold_paged_verify_attention(
             dual_band_ab=db_ab,
             pos_offset=pos_offset,
             absorbed_rv=absorbed_rv,
+            causal=causal,
         ).squeeze(0)
 
     # PyTorch fallback for CPU / non-Triton / D < 64 (bounded-slab online-softmax)
@@ -10540,6 +10859,7 @@ def manifold_paged_verify_attention(
         dual_band_carrier=dual_band_carrier,
         pos_offset=pos_offset,
         absorbed_rv=absorbed_rv,
+        causal=causal,
     )
 
 

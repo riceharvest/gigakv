@@ -439,7 +439,7 @@ if HAVE_TRITON:
             + offs_s[:, None] * stride_pos
             + offs_d[None, :] * stride_pod
         )
-        out = tl.sum(po * w_norm[:, None], axis=0)
+        out = tl.sum(tl.where(w_norm[:, None] > 0.0, po * w_norm[:, None], 0.0), axis=0)
         tl.store(
             Out_ptr + b_idx * stride_ob + h_idx * stride_oh + g_idx * stride_og + offs_d * stride_od,
             out.to(tl.float16),
@@ -502,7 +502,9 @@ if HAVE_TRITON:
             valid_t = (tok_pos < seq_len) & (phys_blk >= 0)
             phys_blk_safe = tl.maximum(phys_blk, 0)
             k_fp8 = tl.load(
-                K_ptr + phys_blk_safe * stride_kb + h_idx * stride_kh + offs_t[:, None] * stride_kt + offs_d[None, :] * stride_kd
+                K_ptr + phys_blk_safe * stride_kb + h_idx * stride_kh + offs_t[:, None] * stride_kt + offs_d[None, :] * stride_kd,
+                mask=valid_t[:, None],
+                other=0.0,
             )
             k_sc = tl.load(
                 KSc_ptr + phys_blk_safe * stride_scb + h_idx * stride_sch + offs_t * stride_sct,
@@ -523,7 +525,9 @@ if HAVE_TRITON:
             )
 
             v_fp8 = tl.load(
-                V_ptr + phys_blk_safe * stride_kb + h_idx * stride_kh + offs_t[:, None] * stride_kt + offs_d[None, :] * stride_kd
+                V_ptr + phys_blk_safe * stride_kb + h_idx * stride_kh + offs_t[:, None] * stride_kt + offs_d[None, :] * stride_kd,
+                mask=valid_t[:, None],
+                other=0.0,
             )
             v_sc = tl.load(
                 VSc_ptr + phys_blk_safe * stride_scb + h_idx * stride_sch + offs_t * stride_sct,
@@ -700,6 +704,28 @@ _S4D_LUT_CACHE: dict[torch.device, torch.Tensor] = {}
 _S4D_SHAPES16_U32_CACHE: dict[torch.device, torch.Tensor] = {}
 
 
+_SMEM_OPTIN_CACHE: dict[torch.device, int] = {}
+
+
+def _get_smem_optin_bytes(device: torch.device) -> int:
+    cached = _SMEM_OPTIN_CACHE.get(device)
+    if cached is not None:
+        return cached
+    smem = 49152
+    if device.type == "cuda":
+        try:
+            props = torch.cuda.get_device_properties(device)
+            smem = int(
+                getattr(props, "shared_memory_per_block_optin", 0)
+                or getattr(props, "shared_memory_per_block", 49152)
+            )
+        except Exception:  # noqa: BLE001
+            smem = 49152
+    if not _is_cuda_capturing(device):
+        _SMEM_OPTIN_CACHE[device] = smem
+    return smem
+
+
 def _get_cb4_fp8(device: torch.device) -> torch.Tensor:
     t = _CB4_FP8_CACHE.get(device)
     if t is None:
@@ -786,7 +812,15 @@ def _decode_manifold_hopper_impl(
     cb4 = _get_cb4_fp8(q_rot.device)
     e8_off = _get_e8_off(q_rot.device)
     s4d_shapes16 = _get_s4d_shapes16_u32(q_rot.device)
-    stages = 2 if (is_e8_k or is_e8_v) else 3
+    stages = (
+        2
+        if (
+            is_e8_k
+            or is_e8_v
+            or (D > 128 and _get_smem_optin_bytes(q_rot.device) < 163840)
+        )
+        else 3
+    )
 
     if splits == 1:
         out = torch.empty((B, H_kv, G, D), device=q_rot.device, dtype=torch.float16)
@@ -958,7 +992,8 @@ def decode_fp8_kv_hopper(
         part_o.stride(0), part_o.stride(1), part_o.stride(2), part_o.stride(3), part_o.stride(4),
         part_lse.stride(0), part_lse.stride(1), part_lse.stride(2), part_lse.stride(3),
         sm_scale,
-        G=G, BLOCK_H=block_h, D=D, NUM_SPLITS=splits, num_warps=4, num_stages=3,
+        G=G, BLOCK_H=block_h, D=D, NUM_SPLITS=splits, num_warps=4,
+        num_stages=(2 if (D > 128 and _get_smem_optin_bytes(q.device) < 163840) else 3),
     )
     if splits == 1:
         return part_o[:, :, :, 0, :].to(torch.float16)
@@ -1030,7 +1065,8 @@ def decode_tq4_bf16_hopper(
         part_o.stride(0), part_o.stride(1), part_o.stride(2), part_o.stride(3), part_o.stride(4),
         part_lse.stride(0), part_lse.stride(1), part_lse.stride(2), part_lse.stride(3),
         sm_scale,
-        G=G, BLOCK_H=block_h, D=D, NUM_SPLITS=splits, num_warps=4, num_stages=3,
+        G=G, BLOCK_H=block_h, D=D, NUM_SPLITS=splits, num_warps=4,
+        num_stages=(2 if (D > 128 and _get_smem_optin_bytes(q.device) < 163840) else 3),
     )
     if splits == 1:
         return part_o[:, :, :, 0, :].to(torch.float16)

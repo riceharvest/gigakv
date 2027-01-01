@@ -247,23 +247,59 @@ def _print_dtype_table() -> int:
 
 def _launch(argv: List[str], dtype: str) -> int:
     """Run vLLM's CLI with `argv`; returns a process exit status, never tracebacks."""
+    os.environ["GIGAKV_DTYPE"] = dtype
     os.environ[DTYPE_ENV_VAR] = dtype
+    os.environ.pop("GIGA_KV", None)
 
     # 1. Preferred: call vLLM's CLI in-process so the plugin entry point and any
     #    --kv-cache-dtype validation happen exactly as in `vllm serve`.
     for mod_path in _VLLM_CLI_MODULES:
         try:
             import importlib
+            import inspect
 
             cli = importlib.import_module(mod_path)
         except Exception:  # noqa: BLE001 - fall through to the console script
             continue
         entry = getattr(cli, "main", None)
         if callable(entry):
+            takes_argv = False
             try:
-                rc = entry(argv)
+                sig = inspect.signature(entry)
+                takes_argv = any(
+                    p.kind
+                    in (
+                        inspect.Parameter.POSITIONAL_ONLY,
+                        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                        inspect.Parameter.VAR_POSITIONAL,
+                    )
+                    for p in sig.parameters.values()
+                )
+            except (TypeError, ValueError):
+                takes_argv = True
+            old_argv = sys.argv
+            try:
+                if takes_argv:
+                    rc = entry(argv)
+                else:
+                    sys.argv = ["vllm", *argv]
+                    rc = entry()
             except SystemExit as exc:  # argparse inside vLLM
                 return int(exc.code or 0)
+            except TypeError:
+                # Fallback if signature inspection missed a 0-arg C/wrapped entry
+                if takes_argv:
+                    try:
+                        sys.argv = ["vllm", *argv]
+                        rc = entry()
+                    except SystemExit as exc:
+                        return int(exc.code or 0)
+                    finally:
+                        sys.argv = old_argv
+                    return int(rc or 0)
+                raise
+            finally:
+                sys.argv = old_argv
             return int(rc or 0)
 
     # 2. Fall back to the `vllm` console script if it is on PATH.
@@ -340,32 +376,37 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         parser.error("MODEL is required unless --list-kv-cache-dtypes/--dry-run is used")
     assert ns.model is not None
 
-    if ns.anchor_page_16:
-        target_env["VLLM_MANIFOLD_ANCHOR_PAGE_16"] = "1"
-    if ns.skip_l0_keys:
-        target_env["MANIFOLD_KV_SKIP_L0_KEYS"] = "1"
-    if ns.value_coherence:
-        target_env["VLLM_MANIFOLD_VALUE_COHERENCE"] = "1"
-    if ns.dual_band_dc:
-        target_env["VLLM_MANIFOLD_DUAL_BAND_DC"] = "1"
-    if ns.auto_demote:
-        target_env["VLLM_MANIFOLD_AUTO_DEMOTE"] = "1"
-    if ns.demote_high_water is not None:
-        target_env["VLLM_MANIFOLD_DEMOTE_HIGH_WATER"] = str(ns.demote_high_water)
-    if ns.protected_recent_turns is not None:
-        target_env["VLLM_MANIFOLD_PROTECTED_RECENT_TURNS"] = str(ns.protected_recent_turns)
-    if ns.protected_recent_pages is not None:
-        target_env["VLLM_MANIFOLD_PROTECTED_RECENT_PAGES"] = str(ns.protected_recent_pages)
-    if ns.max_demote_tier is not None:
-        target_env["VLLM_MANIFOLD_MAX_DEMOTE_TIER"] = ns.max_demote_tier
-        target_env["VLLM_MANIFOLD_ALLOW_K2_DEMOTE"] = "1" if ns.max_demote_tier == "k2v2" else "0"
+    def _set_override(env_k: str, env_v: str) -> None:
+        target_env[env_k] = env_v
         if profile_info is not None:
-            profile_info["env"]["VLLM_MANIFOLD_MAX_DEMOTE_TIER"] = ns.max_demote_tier
-            profile_info["env"]["VLLM_MANIFOLD_ALLOW_K2_DEMOTE"] = target_env["VLLM_MANIFOLD_ALLOW_K2_DEMOTE"]
+            profile_info["env"][env_k] = env_v
+
+    if ns.anchor_page_16:
+        _set_override("VLLM_MANIFOLD_ANCHOR_PAGE_16", "1")
+    if ns.skip_l0_keys:
+        _set_override("MANIFOLD_KV_SKIP_L0_KEYS", "1")
+    if ns.value_coherence:
+        _set_override("VLLM_MANIFOLD_VALUE_COHERENCE", "1")
+    if ns.dual_band_dc:
+        _set_override("VLLM_MANIFOLD_DUAL_BAND_DC", "1")
+    if ns.auto_demote:
+        _set_override("VLLM_MANIFOLD_AUTO_DEMOTE", "1")
+    if ns.demote_high_water is not None:
+        _set_override("VLLM_MANIFOLD_DEMOTE_HIGH_WATER", str(ns.demote_high_water))
+    if ns.protected_recent_turns is not None:
+        _set_override("VLLM_MANIFOLD_PROTECTED_RECENT_TURNS", str(ns.protected_recent_turns))
+    if ns.protected_recent_pages is not None:
+        _set_override("VLLM_MANIFOLD_PROTECTED_RECENT_PAGES", str(ns.protected_recent_pages))
+    if ns.max_demote_tier is not None:
+        _set_override("VLLM_MANIFOLD_MAX_DEMOTE_TIER", ns.max_demote_tier)
+        _set_override(
+            "VLLM_MANIFOLD_ALLOW_K2_DEMOTE",
+            "1" if ns.max_demote_tier == "k2v2" else "0",
+        )
     if ns.absorbed_rv:
-        target_env["MANIFOLD_KV_ABSORBED_RV"] = "1"
+        _set_override("MANIFOLD_KV_ABSORBED_RV", "1")
     if ns.rotation is not None:
-        target_env["VLLM_MANIFOLD_ROTATION"] = ns.rotation
+        _set_override("VLLM_MANIFOLD_ROTATION", ns.rotation)
 
     vllm_argv = build_vllm_argv(ns.model, dtype, vllm_passthrough)
     if profile_info is not None or not ns.dry_run:

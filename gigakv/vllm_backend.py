@@ -594,6 +594,8 @@ class ManifoldNestedDemotionController:
                 page_obj = None
         if freed:
             self.freed_block_ids.extend(freed)
+            if len(self.freed_block_ids) > 4096:
+                del self.freed_block_ids[:-2048]
             if callable(self.on_blocks_freed):
                 self.on_blocks_freed(freed)
         self._notify_demotion_state()
