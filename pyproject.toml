@@ -8,7 +8,8 @@ version = "0.5.0"
 description = "GigaKV: training-free 2-5 bit paged KV-cache compression for stock vLLM V1 (giga_4b4b, giga_5b5b, FP8-MMA decode, absorbed value rotation, and full manifold_kv compatibility)"
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "Apache-2.0" }
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 authors = [{ name = "Dario Albers" }]
 keywords = [
   "kv-cache",
@@ -22,7 +23,6 @@ classifiers = [
   "Development Status :: 4 - Beta",
   "Intended Audience :: Developers",
   "Intended Audience :: Science/Research",
-  "License :: OSI Approved :: Apache Software License",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3.10",
   "Programming Language :: Python :: 3.11",

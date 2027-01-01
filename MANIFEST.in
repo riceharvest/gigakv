@@ -1,0 +1,12 @@
+include LICENSE README.md pyproject.toml
+recursive-include gigakv *.py
+recursive-include manifold_kv *.py
+prune lean
+prune paper
+prune results
+prune scripts
+prune vllm_pr
+prune benchmarks
+prune docs
+prune tests
+global-exclude __pycache__ *.py[cod] *.bin *.pt *.log
