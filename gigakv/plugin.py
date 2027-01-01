@@ -869,20 +869,23 @@ def _unpickle_manifold_backend_enum(enum_name: str, cls_path: str) -> Any:
 
 def _is_manifold_attn_module(attn: Any) -> bool:
     """True if `attn` is a GigaKV / ManifoldKV attention layer (or a bare unit-test mock
-    with no `kv_cache_dtype`/`impl` attributes). Rejects vision encoders,
-    `--kv-cache-dtype-skip-layers` layers, and non-GigaKV drafter layers.
+    with no `kv_cache_dtype`/`impl` attributes). Rejects vision encoders, MLA attention
+    modules, `--kv-cache-dtype-skip-layers` layers, and non-GigaKV drafter layers.
     """
+    cls_u = type(attn).__name__.upper()
+    if "ENCODER" in cls_u or "MLA" in cls_u or bool(getattr(attn, "use_mla", False)):
+        return False
+    impl = getattr(attn, "impl", None)
+    if impl is not None and "MLA" in type(impl).__name__.upper():
+        return False
     kv_dtype = getattr(attn, "kv_cache_dtype", None)
     if isinstance(kv_dtype, str):
         return kv_dtype.startswith(DTYPE_PREFIXES)
-    impl = getattr(attn, "impl", None)
     if impl is not None:
         impl_dtype = getattr(impl, "kv_cache_dtype", None)
         if isinstance(impl_dtype, str):
             return impl_dtype.startswith(DTYPE_PREFIXES)
         return type(impl).__name__ in ("ManifoldAttentionImpl", "GigaAttentionImpl")
-    if "ENCODER" in type(attn).__name__.upper():
-        return False
     return True
 
 
@@ -1061,95 +1064,168 @@ _install_dflash_non_causal_hook = _install_non_causal_drafter_hooks
 
 
 def _install_attention_layer_fallback_hook() -> None:
-    """Universal safety net on `vllm.attention.layer.Attention.__init__`: if a layer
-    inherits a GigaKV/ManifoldKV `cache_dtype` but uses a feature GigaKV declines
-    (encoder/cross-attention, `logits_soft_cap`, `alibi_slopes`, unsupported `head_size`,
-    `use_mm_prefix`, `use_adaptive_verification`, or non-causal when
+    """Universal safety net on `Attention.__init__` and `MLAAttention.__init__`: if a
+    layer inherits a GigaKV/ManifoldKV `cache_dtype` but uses a feature GigaKV declines
+    (MLA, encoder/cross-attention, `logits_soft_cap`, `alibi_slopes`, unsupported
+    `head_size`, `use_mm_prefix`, `use_adaptive_verification`, or non-causal when
     `GIGAKV_NON_CAUSAL_NATIVE=0`), cleanly downgrade that layer's `cache_dtype` to
     `"auto"` before `get_attn_backend()` runs.
     """
-    try:
-        attn_mod = importlib.import_module("vllm.attention.layer")
-    except Exception:  # noqa: BLE001
-        return
-    attn_cls = getattr(attn_mod, "Attention", None)
-    if attn_cls is None or getattr(attn_cls, "_mkv_layer_fallback_patched", False):
-        return
-    orig_init = attn_cls.__init__
-    try:
-        orig_sig: Optional[inspect.Signature] = inspect.signature(orig_init)
-    except (ValueError, TypeError):
-        orig_sig = None
+    def _patch_mla_cls(mla_cls: Any) -> None:
+        if mla_cls is None or getattr(mla_cls, "_mkv_layer_fallback_patched", False):
+            return
+        orig_mla_init = mla_cls.__init__
+        try:
+            mla_sig: Optional[inspect.Signature] = inspect.signature(orig_mla_init)
+        except (ValueError, TypeError):
+            mla_sig = None
 
-    def _mkv_attention_init(self, *args, **kwargs):
-        bound = None
-        if orig_sig is not None:
-            try:
-                bound = orig_sig.bind_partial(self, *args, **kwargs)
-            except TypeError:
-                bound = None
-        arg_map: Dict[str, Any] = dict(kwargs)
-        if bound is not None:
-            for k_b, v_b in bound.arguments.items():
-                if k_b == "self":
-                    continue
-                if (
-                    orig_sig is not None
-                    and k_b in orig_sig.parameters
-                    and orig_sig.parameters[k_b].kind == inspect.Parameter.VAR_KEYWORD
-                    and isinstance(v_b, dict)
-                ):
-                    arg_map.update(v_b)
-                else:
-                    arg_map[k_b] = v_b
-        cache_cfg = arg_map.get("cache_config", None)
-        kv_dtype = getattr(cache_cfg, "cache_dtype", None) if cache_cfg is not None else None
-        if isinstance(kv_dtype, str) and kv_dtype in _ALL_BACKEND_ENUM_MAP:
-            head_size = arg_map.get("head_size", args[1] if len(args) > 1 else None)
-            attn_type = arg_map.get("attn_type", None)
-            atype_u = (
-                str(getattr(attn_type, "value", attn_type)).upper()
-                if attn_type is not None
-                else ""
+        def _mkv_mla_attention_init(self, *args, **kwargs):
+            bound = None
+            if mla_sig is not None:
+                try:
+                    bound = mla_sig.bind_partial(self, *args, **kwargs)
+                except TypeError:
+                    bound = None
+            arg_map: Dict[str, Any] = dict(kwargs)
+            if bound is not None:
+                for k_b, v_b in bound.arguments.items():
+                    if k_b == "self":
+                        continue
+                    if (
+                        mla_sig is not None
+                        and k_b in mla_sig.parameters
+                        and mla_sig.parameters[k_b].kind == inspect.Parameter.VAR_KEYWORD
+                        and isinstance(v_b, dict)
+                    ):
+                        arg_map.update(v_b)
+                    else:
+                        arg_map[k_b] = v_b
+            cache_cfg = arg_map.get("cache_config", None)
+            kv_dtype = (
+                getattr(cache_cfg, "cache_dtype", None) if cache_cfg is not None else None
             )
-            logits_soft_cap = arg_map.get("logits_soft_cap", None)
-            alibi_slopes = arg_map.get("alibi_slopes", None)
-            use_mm_prefix = bool(arg_map.get("use_mm_prefix", False))
-            use_adaptive = bool(arg_map.get("use_adaptive_verification", False))
-            is_non_causal = bool(arg_map.get("use_non_causal", False)) or (
-                arg_map.get("causal", True) is False
-            )
-            bad_head = isinstance(head_size, int) and head_size not in (64, 128, 256, 512)
-            should_downgrade = (
-                "ENCODER" in atype_u
-                or "CROSS" in atype_u
-                or logits_soft_cap is not None
-                or alibi_slopes is not None
-                or bad_head
-                or use_mm_prefix
-                or use_adaptive
-                or (is_non_causal and not _is_non_causal_native_enabled())
-            )
-            if should_downgrade:
+            direct_kv_dtype = arg_map.get("kv_cache_dtype", None)
+            downgraded = False
+            if isinstance(kv_dtype, str) and kv_dtype in _ALL_BACKEND_ENUM_MAP:
                 cache_copy = copy.copy(cache_cfg)
                 cache_copy.cache_dtype = "auto"
-                _LOG.info(
-                    "GigaKV: layer fallback to kv_cache_dtype='auto' (attn_type=%s, head_size=%s, "
-                    "soft_cap=%s, alibi=%s, non_causal=%s).",
-                    atype_u or "DECODER",
-                    head_size,
-                    logits_soft_cap is not None,
-                    alibi_slopes is not None,
-                    is_non_causal,
+                _LOG.warning(
+                    "GigaKV: MLAAttention does not support compressed kv_cache_dtype=%r; "
+                    "falling back to kv_cache_dtype='auto'.",
+                    kv_dtype,
                 )
                 if bound is not None and "cache_config" in bound.arguments:
                     bound.arguments["cache_config"] = cache_copy
-                    return orig_init(*bound.args, **bound.kwargs)
-                kwargs["cache_config"] = cache_copy
-        return orig_init(self, *args, **kwargs)
+                    downgraded = True
+                else:
+                    kwargs["cache_config"] = cache_copy
+            if isinstance(direct_kv_dtype, str) and direct_kv_dtype in _ALL_BACKEND_ENUM_MAP:
+                if bound is not None and "kv_cache_dtype" in bound.arguments:
+                    bound.arguments["kv_cache_dtype"] = "auto"
+                    downgraded = True
+                else:
+                    kwargs["kv_cache_dtype"] = "auto"
+            if downgraded and bound is not None:
+                return orig_mla_init(*bound.args, **bound.kwargs)
+            return orig_mla_init(self, *args, **kwargs)
 
-    attn_cls.__init__ = _mkv_attention_init
-    attn_cls._mkv_layer_fallback_patched = True
+        mla_cls.__init__ = _mkv_mla_attention_init
+        mla_cls._mkv_layer_fallback_patched = True
+
+    attn_mod = None
+    try:
+        attn_mod = importlib.import_module("vllm.attention.layer")
+    except Exception:  # noqa: BLE001
+        attn_mod = None
+    if attn_mod is not None:
+        attn_cls = getattr(attn_mod, "Attention", None)
+        if attn_cls is not None and not getattr(attn_cls, "_mkv_layer_fallback_patched", False):
+            orig_init = attn_cls.__init__
+            try:
+                orig_sig: Optional[inspect.Signature] = inspect.signature(orig_init)
+            except (ValueError, TypeError):
+                orig_sig = None
+
+            def _mkv_attention_init(self, *args, **kwargs):
+                bound = None
+                if orig_sig is not None:
+                    try:
+                        bound = orig_sig.bind_partial(self, *args, **kwargs)
+                    except TypeError:
+                        bound = None
+                arg_map: Dict[str, Any] = dict(kwargs)
+                if bound is not None:
+                    for k_b, v_b in bound.arguments.items():
+                        if k_b == "self":
+                            continue
+                        if (
+                            orig_sig is not None
+                            and k_b in orig_sig.parameters
+                            and orig_sig.parameters[k_b].kind == inspect.Parameter.VAR_KEYWORD
+                            and isinstance(v_b, dict)
+                        ):
+                            arg_map.update(v_b)
+                        else:
+                            arg_map[k_b] = v_b
+                cache_cfg = arg_map.get("cache_config", None)
+                kv_dtype = getattr(cache_cfg, "cache_dtype", None) if cache_cfg is not None else None
+                if isinstance(kv_dtype, str) and kv_dtype in _ALL_BACKEND_ENUM_MAP:
+                    head_size = arg_map.get("head_size", args[1] if len(args) > 1 else None)
+                    attn_type = arg_map.get("attn_type", None)
+                    atype_u = (
+                        str(getattr(attn_type, "value", attn_type)).upper()
+                        if attn_type is not None
+                        else ""
+                    )
+                    logits_soft_cap = arg_map.get("logits_soft_cap", None)
+                    alibi_slopes = arg_map.get("alibi_slopes", None)
+                    use_mla = bool(arg_map.get("use_mla", False))
+                    use_mm_prefix = bool(arg_map.get("use_mm_prefix", False))
+                    use_adaptive = bool(arg_map.get("use_adaptive_verification", False))
+                    is_non_causal = bool(arg_map.get("use_non_causal", False)) or (
+                        arg_map.get("causal", True) is False
+                    )
+                    bad_head = isinstance(head_size, int) and head_size not in (64, 128, 256, 512)
+                    should_downgrade = (
+                        use_mla
+                        or "ENCODER" in atype_u
+                        or "CROSS" in atype_u
+                        or logits_soft_cap is not None
+                        or alibi_slopes is not None
+                        or bad_head
+                        or use_mm_prefix
+                        or use_adaptive
+                        or (is_non_causal and not _is_non_causal_native_enabled())
+                    )
+                    if should_downgrade:
+                        cache_copy = copy.copy(cache_cfg)
+                        cache_copy.cache_dtype = "auto"
+                        _LOG.info(
+                            "GigaKV: layer fallback to kv_cache_dtype='auto' (attn_type=%s, head_size=%s, "
+                            "use_mla=%s, soft_cap=%s, alibi=%s, non_causal=%s).",
+                            atype_u or "DECODER",
+                            head_size,
+                            use_mla,
+                            logits_soft_cap is not None,
+                            alibi_slopes is not None,
+                            is_non_causal,
+                        )
+                        if bound is not None and "cache_config" in bound.arguments:
+                            bound.arguments["cache_config"] = cache_copy
+                            return orig_init(*bound.args, **bound.kwargs)
+                        kwargs["cache_config"] = cache_copy
+                return orig_init(self, *args, **kwargs)
+
+            attn_cls.__init__ = _mkv_attention_init
+            attn_cls._mkv_layer_fallback_patched = True
+        _patch_mla_cls(getattr(attn_mod, "MLAAttention", None))
+
+    try:
+        mla_mod = importlib.import_module("vllm.model_executor.layers.attention.mla_attention")
+        _patch_mla_cls(getattr(mla_mod, "MLAAttention", None))
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _install_metadata_builder_dtype_hook() -> None:
@@ -1231,7 +1307,9 @@ def _install_metadata_builder_dtype_hook() -> None:
                         layer_dtype = "fp8_e5m2"
                     elif qname.startswith("FP8"):
                         layer_dtype = "fp8_e4m3"
-                if layer_dtype is not None and layer_dtype != cache_dtype:
+                if layer_dtype is None or layer_dtype in _ALL_BACKEND_ENUM_MAP:
+                    layer_dtype = "auto"
+                if layer_dtype != cache_dtype:
                     cfg_copy = copy.copy(vllm_config)
                     cache_copy = copy.copy(cache_cfg)
                     cache_copy.cache_dtype = layer_dtype
@@ -1761,7 +1839,6 @@ def _install_vllm_backend_and_hooks() -> List[str]:
     # BaseModelLoader and subclasses that override load_model without super().
     def _wrap_load_model(orig_fn):
         def _mkv_load_model(self, vllm_config, model_config, *args, **kwargs):
-            model = orig_fn(self, vllm_config, model_config, *args, **kwargs)
             cache_dtype = getattr(
                 getattr(vllm_config, "cache_config", None), "cache_dtype", ""
             )
@@ -1774,12 +1851,26 @@ def _install_vllm_backend_and_hooks() -> List[str]:
                 isinstance(spec_kv_dtype, str) and spec_kv_dtype.startswith(DTYPE_PREFIXES)
             )
             if is_mkv_active:
-                # Install worker-only lazy hooks strictly before draft-model load
-                # and KV-cache metadata builder creation (zero process-0 imports).
+                # Install worker-only lazy hooks strictly BEFORE model instantiation
+                # so Attention / MLAAttention fallback and metadata-builder dtype
+                # isolation are active from the very first layer constructed.
                 _install_metadata_builder_dtype_hook()
                 _install_attention_layer_fallback_hook()
                 if getattr(vllm_config, "speculative_config", None) is not None:
                     _install_non_causal_drafter_hooks()
+
+            model = orig_fn(self, vllm_config, model_config, *args, **kwargs)
+            is_mla_model = bool(
+                getattr(model_config, "use_mla", False)
+                or getattr(getattr(vllm_config, "model_config", None), "use_mla", False)
+            )
+            if is_mkv_active and is_mla_model:
+                _LOG.warning(
+                    "GigaKV: skipping compressed KV attachment/absorption for MLA model "
+                    "(use_mla=True); layers run on native MLA backend with kv_cache_dtype='auto'."
+                )
+                return model
+            if is_mkv_active:
 
                 from gigakv.vllm_ops import (
                     _detect_hybrid_attention_model,
