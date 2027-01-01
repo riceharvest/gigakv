@@ -221,6 +221,7 @@ LLOYD_MAX_CENTROIDS: Dict[int, Tuple[float, ...]] = {
 #: Provably DP-optimal symmetric ``float8_e4m3fn`` codebooks (exact in FP32, FP16,
 #: BF16, and E4M3FN) with zero-op scale-folding factor ``alpha``.
 DP_E4M3_CENTROIDS: Dict[int, Tuple[float, ...]] = {
+    2: (-1.25, -0.375, 0.375, 1.25),
     4: (
         -3.0,
         -2.25,
@@ -274,7 +275,7 @@ DP_E4M3_CENTROIDS: Dict[int, Tuple[float, ...]] = {
         4.5,
     ),
 }
-DP_E4M3_ALPHA: Dict[int, float] = {4: 1.0915, 5: 1.3930}
+DP_E4M3_ALPHA: Dict[int, float] = {2: 0.8275857, 4: 1.0915, 5: 1.3930}
 
 LM_DELTA: Dict[int, float] = {
     1: 0.36338023,

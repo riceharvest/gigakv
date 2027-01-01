@@ -2178,16 +2178,16 @@ def test_finalize_completing_subs_skip4_only_on_s0():
     lay = subblock_layout(D, preset, sub_blk=sub_blk)
 
     # Case 1: block_size=64, block 1 completes s_idx=1 with 2D M-RoPE positions (3, N).
-    # First 4 tokens carry huge +100 signal; tokens 4..63 are +1.
+    # First 4 tokens carry inlier -2.5 signal (within 3x outlier guard); tokens 4..63 are +1.
     # Leave KMU/VMU == 0.0 before token 63 so _finalize_completing_subs actually runs:
-    # if skip4 were wrongly set to 1 on s_idx=1, k_mu would be ~1; with skip4=0,
-    # k_mu includes the 4 huge tokens -> mean ~ (4*100 + 60*1)/64 = 7.1875.
+    # if skip4 were wrongly set to 1 on s_idx=1, k_mu would be ~1.0; with skip4=0,
+    # k_mu includes the 4 tokens -> mean ~ (4*(-2.5) + 60*1)/64 = 0.78125.
     ss64 = slot_size(D, preset, block_size=64)
     kv = torch.zeros((4, 64, Hk, ss64), device=dev, dtype=torch.uint8)
     k_s1 = torch.ones((64, Hk, D), device=dev, dtype=torch.float32)
-    k_s1[:4] = 100.0
+    k_s1[:4] = -2.5
     v_s1 = torch.ones((64, Hk, D), device=dev, dtype=torch.float32)
-    v_s1[:4] = 100.0
+    v_s1[:4] = -2.5
     sm_head = torch.arange(64, 68, device=dev, dtype=torch.int64)
     sm_mid = torch.arange(68, 127, device=dev, dtype=torch.int64)
     sm_last = torch.tensor([127], device=dev, dtype=torch.int64)
@@ -2212,7 +2212,7 @@ def test_finalize_completing_subs_skip4_only_on_s0():
     )
     k_mu_rot = kv4d[1, 0, :, lay["k_mu"][0] : lay["k_mu"][1]].contiguous().view(torch.float16).float()
     k_mu_orig = torch.matmul(k_mu_rot, R.T)
-    assert k_mu_orig.mean().item() > 5.0, (
+    assert k_mu_orig.mean().item() < 0.85, (
         f"s_idx=1 wrongly skipped tokens 0..3: k_mu_orig mean={k_mu_orig.mean().item():.3f}"
     )
 

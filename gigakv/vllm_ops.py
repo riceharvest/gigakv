@@ -144,6 +144,18 @@ _POS_CB: dict[int, tuple[float, ...]] = {
 }
 _POS_CB_ALPHA: dict[int, float] = {2: 0.8275857, 3: 1.0, 4: 1.0915, 5: 1.0}
 
+# Continuous Max-1960 4-bit centroids (opt-in via GIGAKV_4B_CODEBOOK=lm4 for A/B).
+_POS_CB_4B_LM: tuple[float, ...] = (
+    0.1283978,
+    0.3880492,
+    0.6567580,
+    0.9423438,
+    1.2561598,
+    1.6180494,
+    2.0690169,
+    2.7325926,
+)
+
 # DP-optimal 5-bit float8_e4m3fn codebook (used atomically for both encode & decode
 # when GIGAKV_5B_FP8_MMA=1; cuts 5b E4M3 codebook penalty 5.4x vs naive rounding).
 _POS_CB_5B_E4M3: tuple[float, ...] = (
@@ -523,6 +535,12 @@ def is_auto_absorb_rv_enabled() -> bool:
 def is_absorbed_rv_enabled(layer: object | None = None) -> bool:
     """True when `R_v`/`R_v^T` is already absorbed into `W_V`/`W_O` (0 online V/O rotation GEMMs)."""
     if layer is not None:
+        # KV-sharing consumers have an o_proj without matching v_proj and NEVER absorb R_v.
+        if getattr(layer, "kv_sharing_target_layer_name", None) is not None:
+            return False
+        impl = getattr(layer, "impl", None)
+        if impl is not None and getattr(impl, "kv_sharing_target_layer_name", None) is not None:
+            return False
         flag = getattr(layer, "_mkv_absorbed_rv", None)
         if flag is not None:
             return bool(flag)
@@ -823,19 +841,41 @@ def unpack_scale_gate_u16(u16: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor
     return (ui & 0x7FFF).to(torch.int16).view(torch.float16).float(), gate
 
 
+def _is_4b_lm4_codebook_enabled() -> bool:
+    """True when continuous Max-1960 4-bit codebook is requested via `GIGAKV_4B_CODEBOOK=lm4`
+    (default `dp4` uses exact E4M3FN-aligned DP4 `(0.140625..3.0)` with `alpha_4=1.0915`)."""
+    return os.environ.get("GIGAKV_4B_CODEBOOK", "dp4").strip().lower() in (
+        "lm4",
+        "continuous",
+        "max1960",
+        "legacy",
+    )
+
+
+def _cb_cache_variant(bits: int) -> bool:
+    if bits == 5:
+        return _is_5b_fp8_mma_enabled()
+    if bits == 4:
+        return _is_4b_lm4_codebook_enabled()
+    return False
+
+
 def get_lloyd_max_codebook(
     bits: int, device: torch.device | str
 ) -> tuple[torch.Tensor, torch.Tensor]:
     dev = torch.device(device)
-    use_5b_e4m3 = (bits == 5) and _is_5b_fp8_mma_enabled()
-    key = (bits, str(dev), use_5b_e4m3)
+    variant = _cb_cache_variant(bits)
+    key = (bits, str(dev), variant)
     if key in _LM_CACHE:
         return _LM_CACHE[key]
     if bits not in _POS_CB:
         raise ValueError(f"Unsupported ManifoldKV bit-width {bits}; expected 2, 3, 4, 5")
-    if use_5b_e4m3:
+    if bits == 5 and variant:
         pos = _POS_CB_5B_E4M3
         alpha = _POS_CB_5B_E4M3_ALPHA
+    elif bits == 4 and variant:
+        pos = _POS_CB_4B_LM
+        alpha = 1.0
     else:
         pos = _POS_CB[bits]
         alpha = _POS_CB_ALPHA.get(bits, 1.0)
@@ -872,8 +912,8 @@ def _get_unpack_cb_f32(bits: int, device: torch.device) -> torch.Tensor:
 
 
 def _get_cb_fp16(bits: int, device: torch.device) -> torch.Tensor:
-    use_5b_e4m3 = (bits == 5) and _is_5b_fp8_mma_enabled()
-    key = (bits, str(device), use_5b_e4m3)
+    variant = _cb_cache_variant(bits)
+    key = (bits, str(device), variant)
     t = _CB_FP16_CACHE.get(key)
     if t is None:
         t = _get_unpack_cb_f32(bits, device).to(torch.float16).contiguous()
@@ -889,8 +929,8 @@ def _get_cb_fp8_scale(bits: int, is_s4d: bool = False) -> float:
 
 
 def _get_cb_fp8(bits: int, device: torch.device) -> torch.Tensor:
-    use_5b_e4m3 = (bits == 5) and _is_5b_fp8_mma_enabled()
-    key = (bits, str(device), use_5b_e4m3)
+    variant = _cb_cache_variant(bits)
+    key = (bits, str(device), variant)
     t = _CB_FP8_CACHE.get(key)
     if t is None:
         alpha = _get_cb_fp8_scale(bits)
@@ -1187,13 +1227,25 @@ def _should_use_fp8_mma(
 ) -> bool:
     """Decide whether `_launch_splitk` dispatches to native FP8-MMA Tensor Core decode.
 
-    Auto-enables FP8-MMA on `sm >= 89` for `2b`/`3b`/`4b` (`giga_4b4b`, `giga_2b2b`, ...)
-    without requiring `m_act >= 32` (fixes `G=8` single-token decode starvation on 30B/70B).
-    Gates `5b` (`giga_5b5b` / `giga_5b5b_fp16`) behind `GIGAKV_5B_FP8_MMA=1` (default `0`).
+    Restores `m_act >= 32` auto-dispatch gate for `2b`/`3b`/`4b` so HBM-bound single-token
+    decode (`m_act=4..8`, e.g. `giga_4b4b` at 32K) stays on the fast `IS_SYM_FAST` FP16-MMA
+    path (186 regs, 0 spills, 139 cvt on sm_120) while keeping DP4 (`alpha_4=1.0915`) active
+    at 0 overhead. Users can opt into FP8-MMA at any `m_act` via `GIGAKV_FP8_MMA=1` /
+    `VLLM_MANIFOLD_FP8_MMA=1` (or hard-disable via `GIGAKV_DISABLE_FP8_MMA=1` / `=0`).
+    `5b` (`giga_5b5b` / `giga_5b5b_fp16`) remains gated behind `GIGAKV_5B_FP8_MMA=1` (default `0`).
     """
-    _ = m_act  # intentionally unrestricted for sm >= 89 2b/3b/4b decode
     if tile_t < 32:
         return False
+    for dis_env in ("GIGAKV_DISABLE_FP8_MMA", "VLLM_MANIFOLD_DISABLE_FP8_MMA"):
+        if os.environ.get(dis_env, "").strip().lower() in ("1", "true", "yes"):
+            return False
+    force_fp8 = False
+    for en_env in ("GIGAKV_FP8_MMA", "VLLM_MANIFOLD_FP8_MMA"):
+        raw = os.environ.get(en_env, "").strip().lower()
+        if raw in ("0", "false", "no"):
+            return False
+        if raw in ("1", "true", "yes"):
+            force_fp8 = True
     hw_ok = _supports_fp8_mma(device) if supports_fp8_hw is None else bool(supports_fp8_hw)
     if not hw_ok:
         return False
@@ -1201,7 +1253,7 @@ def _should_use_fp8_mma(
         return False
     if preset.k_bits == 5 or preset.v_bits == 5:
         return _is_5b_fp8_mma_enabled()
-    return True
+    return bool(force_fp8 or int(m_act) >= 32)
 
 
 def build_rht_matrix(
@@ -4146,7 +4198,20 @@ if HAVE_TRITON:
             IS_S4D=IS_S4D_K,
         ).to(tl.float32)
         k_vals = tl.where(valid[:, None], k_q * k_sc[:, None], 0.0)
-        k_mu = tl.sum(k_vals, axis=0) / denom
+        kn = tl.sqrt(tl.sum(k_vals * k_vals, axis=1))
+        kn_fin = valid & (kn == kn) & (kn < 1e30)
+        kn_m1 = tl.sum(tl.where(kn_fin, kn, 0.0), axis=0) / tl.maximum(
+            tl.sum(kn_fin.to(tl.float32), axis=0), 1.0
+        )
+        in1 = kn_fin & (kn <= 3.0 * tl.maximum(kn_m1, 1e-6))
+        kn_m2 = tl.sum(tl.where(in1, kn, 0.0), axis=0) / tl.maximum(
+            tl.sum(in1.to(tl.float32), axis=0), 1.0
+        )
+        in2 = kn_fin & (kn <= 3.0 * tl.maximum(kn_m2, 1e-6))
+        n_in = tl.sum(in2.to(tl.float32), axis=0)
+        use_m = tl.where(n_in >= 1.0, in2, valid)
+        eff_denom = tl.maximum(tl.where(n_in >= 1.0, n_in, denom), 1.0)
+        k_mu = tl.sum(tl.where(use_m[:, None], k_vals, 0.0), axis=0) / eff_denom
         k_mu_f16 = tl.where(
             k_mu == k_mu, tl.minimum(tl.maximum(k_mu, -65504.0), 65504.0), 0.0
         ).to(tl.float16)
@@ -4169,8 +4234,8 @@ if HAVE_TRITON:
             V_BITS,
             IS_S4D=IS_S4D_V,
         ).to(tl.float32)
-        v_vals = tl.where(valid[:, None], v_q * v_sc[:, None], 0.0)
-        v_mu = tl.sum(v_vals, axis=0) / denom
+        v_vals = tl.where(use_m[:, None], v_q * v_sc[:, None], 0.0)
+        v_mu = tl.sum(v_vals, axis=0) / eff_denom
         v_mu_f16 = tl.where(
             v_mu == v_mu, tl.minimum(tl.maximum(v_mu, -65504.0), 65504.0), 0.0
         ).to(tl.float16)
@@ -4556,8 +4621,8 @@ if HAVE_TRITON:
             if (HEAD_DIM >= 256 and SUB_BLK >= 8)
             else (16 if SUB_BLK >= 16 else SUB_BLK)
         )
-        k_sum = tl.zeros((HEAD_DIM,), dtype=tl.float32)
-        v_sum = tl.zeros((HEAD_DIM,), dtype=tl.float32)
+        kn_sum1 = tl.zeros((), dtype=tl.float32)
+        kn_cnt1 = tl.zeros((), dtype=tl.float32)
         for tb in tl.static_range(0, SUB_BLK, TILE_T):
             offs_t = tl.arange(0, TILE_T)
             sub_t = tb + offs_t
@@ -4580,7 +4645,46 @@ if HAVE_TRITON:
                 K_BITS,
                 IS_S4D=IS_S4D_K,
             ).to(tl.float32)
-            k_sum += tl.sum(tl.where(valid[:, None], k_q * k_sc[:, None], 0.0), axis=0)
+            kv_t = tl.where(valid[:, None], k_q * k_sc[:, None], 0.0)
+            kn_t = tl.sqrt(tl.sum(kv_t * kv_t, axis=1))
+            f_t = valid & (kn_t == kn_t) & (kn_t < 1e30)
+            kn_sum1 += tl.sum(tl.where(f_t, kn_t, 0.0), axis=0)
+            kn_cnt1 += tl.sum(f_t.to(tl.float32), axis=0)
+        thr_fin = 3.0 * tl.maximum(kn_sum1 / tl.maximum(kn_cnt1, 1.0), 1e-6)
+
+        k_sum = tl.zeros((HEAD_DIM,), dtype=tl.float32)
+        v_sum = tl.zeros((HEAD_DIM,), dtype=tl.float32)
+        k_sum_all = tl.zeros((HEAD_DIM,), dtype=tl.float32)
+        v_sum_all = tl.zeros((HEAD_DIM,), dtype=tl.float32)
+        in_cnt = tl.zeros((), dtype=tl.float32)
+        for tb in tl.static_range(0, SUB_BLK, TILE_T):
+            offs_t = tl.arange(0, TILE_T)
+            sub_t = tb + offs_t
+            valid = sub_t >= min_t
+            k_sc, _ = _decode_sc_gate_i16(
+                tl.load(
+                    (sub_base + KSC_OFF).to(tl.pointer_type(tl.int16)) + sub_t,
+                    mask=valid,
+                    other=0,
+                )
+            )
+            k_q = _unpack_codes_2d(
+                sub_base,
+                0,
+                tb,
+                offs_t,
+                valid,
+                cb_k_unpack_ptr,
+                HEAD_DIM,
+                K_BITS,
+                IS_S4D=IS_S4D_K,
+            ).to(tl.float32)
+            kv_t = tl.where(valid[:, None], k_q * k_sc[:, None], 0.0)
+            kn_t = tl.sqrt(tl.sum(kv_t * kv_t, axis=1))
+            in_t = valid & (kn_t == kn_t) & (kn_t <= thr_fin)
+            k_sum += tl.sum(tl.where(in_t[:, None], kv_t, 0.0), axis=0)
+            k_sum_all += tl.sum(kv_t, axis=0)
+            in_cnt += tl.sum(in_t.to(tl.float32), axis=0)
             v_sc, _ = _decode_sc_gate_i16(
                 tl.load(
                     (sub_base + VSC_OFF).to(tl.pointer_type(tl.int16)) + sub_t,
@@ -4599,10 +4703,13 @@ if HAVE_TRITON:
                 V_BITS,
                 IS_S4D=IS_S4D_V,
             ).to(tl.float32)
-            v_sum += tl.sum(tl.where(valid[:, None], v_q * v_sc[:, None], 0.0), axis=0)
+            vv_t = tl.where(valid[:, None], v_q * v_sc[:, None], 0.0)
+            v_sum += tl.sum(tl.where(in_t[:, None], vv_t, 0.0), axis=0)
+            v_sum_all += tl.sum(vv_t, axis=0)
 
-        k_mu = k_sum / denom
-        v_mu = v_sum / denom
+        use_in = in_cnt >= 1.0
+        k_mu = tl.where(use_in, k_sum / tl.maximum(in_cnt, 1.0), k_sum_all / denom)
+        v_mu = tl.where(use_in, v_sum / tl.maximum(in_cnt, 1.0), v_sum_all / denom)
         k_mu_f16 = tl.where(
             k_mu == k_mu, tl.minimum(tl.maximum(k_mu, -65504.0), 65504.0), 0.0
         ).to(tl.float16)
@@ -5062,8 +5169,10 @@ if HAVE_TRITON:
         TILE_T: tl.constexpr = (
             4 if HEAD_DIM >= 512 else (8 if HEAD_DIM >= 256 else 16)
         )
-        k_sum = tl.zeros((HEAD_DIM,), dtype=tl.float32)
-        v_sum = tl.zeros((HEAD_DIM,), dtype=tl.float32)
+        # 2-pass >3x key-norm outlier filter on completed decode tail flush so a single
+        # mid-sequence outlier key cannot corrupt k_mu for all 64 tokens (matches prefill DC).
+        kn_sum1 = tl.zeros((), dtype=tl.float32)
+        kn_cnt1 = tl.zeros((), dtype=tl.float32)
         for tb in range(0, TAIL_SUB_BLK_C, TILE_T):
             offs_t = tb + tl.arange(0, TILE_T)
             m_use = (not is_sub0) | (offs_t >= 4)
@@ -5088,25 +5197,78 @@ if HAVE_TRITON:
                 + tb_off[:, None] * stride_tt
                 + pid_h * stride_th
             )
-            k_sum += tl.sum(
-                tl.load(kt + offs_d[None, :], mask=load_m[:, None], other=0.0).to(
-                    tl.float32
-                ),
-                axis=0,
+            k_blk = tl.load(kt + offs_d[None, :], mask=load_m[:, None], other=0.0).to(
+                tl.float32
             )
-            v_sum += tl.sum(
-                tl.load(
-                    kt + HK_CONST * HEAD_DIM + offs_d[None, :],
-                    mask=load_m[:, None],
-                    other=0.0,
-                ).to(tl.float32),
-                axis=0,
-            )
+            kn_b = tl.sqrt(tl.sum(k_blk * k_blk, axis=1))
+            f_b = load_m & (kn_b == kn_b) & (kn_b < 1e30)
+            kn_sum1 += tl.sum(tl.where(f_b, kn_b, 0.0), axis=0)
+            kn_cnt1 += tl.sum(f_b.to(tl.float32), axis=0)
         if DO_APPEND:
-            k_sum += kv.to(tl.float32)
-            v_sum += vv.to(tl.float32)
-        km_f32 = k_sum * inv_cnt
-        vm_f32 = v_sum * inv_cnt
+            kv_f32 = kv.to(tl.float32)
+            kn_app = tl.sqrt(tl.sum(kv_f32 * kv_f32, axis=0))
+            f_app = (kn_app == kn_app) & (kn_app < 1e30)
+            kn_sum1 += tl.where(f_app, kn_app, 0.0)
+            kn_cnt1 += tl.where(f_app, 1.0, 0.0)
+        thr_tail = 3.0 * tl.maximum(kn_sum1 / tl.maximum(kn_cnt1, 1.0), 1e-6)
+
+        k_sum = tl.zeros((HEAD_DIM,), dtype=tl.float32)
+        v_sum = tl.zeros((HEAD_DIM,), dtype=tl.float32)
+        k_sum_all = tl.zeros((HEAD_DIM,), dtype=tl.float32)
+        v_sum_all = tl.zeros((HEAD_DIM,), dtype=tl.float32)
+        in_cnt = tl.zeros((), dtype=tl.float32)
+        for tb in range(0, TAIL_SUB_BLK_C, TILE_T):
+            offs_t = tb + tl.arange(0, TILE_T)
+            m_use = (not is_sub0) | (offs_t >= 4)
+            tb_i = offs_t // TOKS_PER_BLK
+            tb_off = offs_t - tb_i * TOKS_PER_BLK
+            tb_in_range = tb_i < STRIDE_TBT
+            t_phys = tl.load(
+                tail_blk_table_ptr + pid_b * STRIDE_TBT + tb_i,
+                mask=tb_in_range,
+                other=0,
+            ).to(tl.int64)
+            t_ok = tb_in_range & (t_phys > 0) & (t_phys < n_tail_blks)
+            t_phys_safe = tl.where(t_ok, t_phys, 0)
+            load_m = (
+                (m_use & t_ok & (offs_t < (TAIL_SUB_BLK_C - 1)))
+                if DO_APPEND
+                else (m_use & t_ok)
+            )
+            kt = (
+                kv_bf16_ptr
+                + t_phys_safe[:, None] * stride_ts
+                + tb_off[:, None] * stride_tt
+                + pid_h * stride_th
+            )
+            k_blk = tl.load(kt + offs_d[None, :], mask=load_m[:, None], other=0.0).to(
+                tl.float32
+            )
+            v_blk = tl.load(
+                kt + HK_CONST * HEAD_DIM + offs_d[None, :],
+                mask=load_m[:, None],
+                other=0.0,
+            ).to(tl.float32)
+            kn_b = tl.sqrt(tl.sum(k_blk * k_blk, axis=1))
+            in_b = load_m & (kn_b == kn_b) & (kn_b <= thr_tail)
+            k_sum += tl.sum(tl.where(in_b[:, None], k_blk, 0.0), axis=0)
+            v_sum += tl.sum(tl.where(in_b[:, None], v_blk, 0.0), axis=0)
+            k_sum_all += tl.sum(k_blk, axis=0)
+            v_sum_all += tl.sum(v_blk, axis=0)
+            in_cnt += tl.sum(in_b.to(tl.float32), axis=0)
+        if DO_APPEND:
+            kv_f32 = kv.to(tl.float32)
+            vv_f32 = vv.to(tl.float32)
+            kn_app = tl.sqrt(tl.sum(kv_f32 * kv_f32, axis=0))
+            in_app = (kn_app == kn_app) & (kn_app <= thr_tail)
+            k_sum += tl.where(in_app, kv_f32, 0.0)
+            v_sum += tl.where(in_app, vv_f32, 0.0)
+            k_sum_all += kv_f32
+            v_sum_all += vv_f32
+            in_cnt += tl.where(in_app, 1.0, 0.0)
+        use_in = in_cnt >= 1.0
+        km_f32 = tl.where(use_in, k_sum / tl.maximum(in_cnt, 1.0), k_sum_all * inv_cnt)
+        vm_f32 = tl.where(use_in, v_sum / tl.maximum(in_cnt, 1.0), v_sum_all * inv_cnt)
         k_mu_f16 = tl.where(
             km_f32 == km_f32, tl.maximum(tl.minimum(km_f32, 65504.0), -65504.0), 0.0
         ).to(tl.float16)
@@ -7729,11 +7891,19 @@ def _subblock_finalize_dc_cpu(
     k_vals = k_q * k_sc.unsqueeze(-1)
     v_vals = v_q * v_sc.unsqueeze(-1)
     if skip4 and sub_blk > NUM_EXACT_SINKS:
-        k_mu = k_vals[:, NUM_EXACT_SINKS:, :].mean(dim=1)
-        v_mu = v_vals[:, NUM_EXACT_SINKS:, :].mean(dim=1)
+        kv_use = k_vals[:, NUM_EXACT_SINKS:, :]
+        vv_use = v_vals[:, NUM_EXACT_SINKS:, :]
     else:
-        k_mu = k_vals.mean(dim=1)
-        v_mu = v_vals.mean(dim=1)
+        kv_use = k_vals
+        vv_use = v_vals
+    kn_u = kv_use.square().sum(dim=-1).sqrt()
+    kn_med = kn_u.median(dim=1, keepdim=True).values.clamp_min(1e-6)
+    in_m = (torch.isfinite(kn_u) & (kn_u <= 3.0 * kn_med)).unsqueeze(-1)
+    has_in = in_m.any(dim=1, keepdim=True)
+    in_eff = torch.where(has_in, in_m, torch.ones_like(in_m))
+    cnt_eff = in_eff.float().sum(dim=1).clamp_min(1.0)
+    k_mu = torch.where(in_eff, kv_use, 0.0).sum(dim=1) / cnt_eff
+    v_mu = torch.where(in_eff, vv_use, 0.0).sum(dim=1) / cnt_eff
     k_mu_f16 = (
         torch.nan_to_num(k_mu, nan=0.0, posinf=65504.0, neginf=-65504.0)
         .clamp(-65504.0, 65504.0)
@@ -7862,17 +8032,21 @@ def _compute_full_subblock_dc(
         k_grp, v_grp = k_rot[sorted_idx].float(), v_rot[sorted_idx].float()
         k_norm = k_grp.square().sum(dim=-1).sqrt()
         # Exclude BOTH exact sink positions AND mid-sequence >3x norm spikes from DC mean
-        # so giant outlier keys never pollute k_mu (critical for 2b2b 32K needles!).
-        inlier_m = (
-            k_norm <= 3.0 * k_norm.median(dim=1, keepdim=True).values.clamp_min(1e-6)
-        ).unsqueeze(-1)
+        # (mask sinks BEFORE taking median so 25% sinks on sub_blk=16 cannot skew median!).
         if sink_token_mask is not None:
-            ns_m = (~sink_token_mask[sorted_idx]).unsqueeze(-1).unsqueeze(-1)
+            ns_2d = ~sink_token_mask[sorted_idx].to(torch.bool)  # [M, sub_blk]
+            kn_masked = k_norm.masked_fill(~ns_2d.unsqueeze(-1), float("nan"))
+            med_ns = torch.nanmedian(kn_masked, dim=1, keepdim=True).values
+            med_fb = k_norm.median(dim=1, keepdim=True).values
+            med_eff = torch.where(torch.isfinite(med_ns), med_ns, med_fb).clamp_min(1e-6)
+            inlier_m = (torch.isfinite(k_norm) & (k_norm <= 3.0 * med_eff)).unsqueeze(-1)
+            ns_m = ns_2d.unsqueeze(-1).unsqueeze(-1)
             m_both = ns_m & inlier_m
             has_both = m_both.any(dim=1, keepdim=True)
             m = torch.where(has_both, m_both, ns_m)
         else:
-            m = inlier_m
+            med_eff = k_norm.median(dim=1, keepdim=True).values.clamp_min(1e-6)
+            m = (torch.isfinite(k_norm) & (k_norm <= 3.0 * med_eff)).unsqueeze(-1)
         cnt = m.float().sum(dim=1).clamp_min(1.0)
         k_mu_fp16 = (
             torch.nan_to_num(
@@ -7927,12 +8101,22 @@ def _compute_full_subblock_dc(
         kf_pe = k_rot[pe_tok_idx].float()
         vf_pe = v_rot[pe_tok_idx].float()
         ns_pos = pe_ns.nonzero(as_tuple=False).squeeze(-1)
-        # Outlier-robust mean: reject tokens >3x per-(group, head) mean key norm
+        # 2-pass trimmed outlier-robust mean: defeats 100x outliers even in 4-8 tok partials
         kn_ns = kf_pe[ns_pos].square().sum(dim=-1).sqrt()  # [N_ns, Hk]
-        kn_sum = torch.zeros((P_e, Hk), device=device, dtype=torch.float32)
-        kn_sum.index_add_(0, pe_grp[ns_pos], kn_ns)
-        kn_mean = (kn_sum / ns_cnt[pe_subs_idx].to(torch.float32).clamp_min(1.0).unsqueeze(-1)).clamp_min(1e-6)
-        inlier_ns = kn_ns <= (3.0 * kn_mean[pe_grp[ns_pos]])  # [N_ns, Hk]
+        fin_ns = torch.isfinite(kn_ns)
+        kn_safe = torch.where(fin_ns, kn_ns, torch.zeros_like(kn_ns))
+        kn_sum1 = torch.zeros((P_e, Hk), device=device, dtype=torch.float32)
+        kn_sum1.index_add_(0, pe_grp[ns_pos], kn_safe)
+        kn_c1 = torch.zeros((P_e, Hk), device=device, dtype=torch.float32)
+        kn_c1.index_add_(0, pe_grp[ns_pos], fin_ns.to(torch.float32))
+        kn_mean1 = (kn_sum1 / kn_c1.clamp_min(1.0)).clamp_min(1e-6)
+        in1 = fin_ns & (kn_ns <= (3.0 * kn_mean1[pe_grp[ns_pos]]))
+        kn_sum2 = torch.zeros((P_e, Hk), device=device, dtype=torch.float32)
+        kn_sum2.index_add_(0, pe_grp[ns_pos], torch.where(in1, kn_safe, torch.zeros_like(kn_safe)))
+        kn_c2 = torch.zeros((P_e, Hk), device=device, dtype=torch.float32)
+        kn_c2.index_add_(0, pe_grp[ns_pos], in1.to(torch.float32))
+        kn_mean2 = torch.where(kn_c2 >= 1.0, kn_sum2 / kn_c2.clamp_min(1.0), kn_mean1).clamp_min(1e-6)
+        inlier_ns = fin_ns & (kn_ns <= (3.0 * kn_mean2[pe_grp[ns_pos]]))  # [N_ns, Hk]
         w_ns = inlier_ns.to(torch.float32)
         w_cnt = torch.zeros((P_e, Hk), device=device, dtype=torch.float32)
         w_cnt.index_add_(0, pe_grp[ns_pos], w_ns)
@@ -10227,22 +10411,25 @@ def _launch_splitk(
         else _manifold_paged_decode_splitk_kernel
     )
     kernel_extra: dict[str, object] = {"num_warps": 4}
-    # Gate num_stages=3 on large-SMEM Hopper/Blackwell DC GPUs (>=160 KiB optin SMEM, e.g.
-    # sm_90/sm_100) or small D<=128 so sm_120 (100 KiB SMEM, RTX PRO 6000 / 5090) never hits
-    # OutOfResources on D=256/512 FP8-MMA tiles.
-    if (
-        not is_xpu
-        and _get_sm_major(q_rot.device) >= 9
-        and (_get_smem_optin_bytes(q_rot.device) >= 163840 or D <= 128)
-    ):
-        kernel_extra["num_stages"] = 3
+    # Unified num_stages rule (#131 A2 + #132 §3.2 + #133):
+    # - FP8-MMA ALWAYS uses num_stages=2 (eliminates sm_90 28/24B spills and restores
+    #   3 CTA/SM +50% occupancy on sm_120/sm_89).
+    # - FP16-MMA uses num_stages=3 ONLY on large-SMEM Hopper/Blackwell DC GPUs
+    #   (>=160 KiB optin SMEM, e.g. sm_90/sm_100), keeping sm_120 (100 KiB) & 5b5b safe.
     if use_fp8_mma:
+        kernel_extra["num_stages"] = 2
         kernel_extra["CB_K_INV_ALPHA"] = 1.0 / _get_cb_fp8_scale(
             preset.k_bits, preset.is_s4d_k
         )
         kernel_extra["CB_V_INV_ALPHA"] = 1.0 / _get_cb_fp8_scale(
             preset.v_bits, preset.is_s4d_v
         )
+    elif (
+        not is_xpu
+        and _get_sm_major(q_rot.device) >= 9
+        and _get_smem_optin_bytes(q_rot.device) >= 163840
+    ):
+        kernel_extra["num_stages"] = 3
     decode_kernel[(B * num_m_tiles, Hk, ns)](
         q_rot,
         kv_sub4d,
@@ -12158,18 +12345,28 @@ def manifold_anchor_page_store_prefill_batch(
             and page_size > NUM_EXACT_SINKS
             and (bool(any_skip4) if any_skip4 is not None else bool(full_anc_skip4.any()))
         )
+        kn_anc = k_anc.square().sum(dim=-1).sqrt()  # [A, P, Hk]
         if do_skip4 and full_anc_skip4 is not None:
             tok_valid = torch.ones((A, page_size), device=key.device, dtype=torch.bool)
             tok_valid[:, :NUM_EXACT_SINKS] = ~full_anc_skip4.to(
                 device=key.device, dtype=torch.bool
             ).unsqueeze(1)
-            denom = tok_valid.to(torch.float32).sum(dim=1).clamp_min(1.0).view(A, 1, 1)
-            vm4 = tok_valid.view(A, page_size, 1, 1)
-            k_mu = torch.where(vm4, k_anc, 0.0).sum(dim=1) / denom
-            v_mu = torch.where(vm4, v_anc, 0.0).sum(dim=1) / denom
+            tv3 = tok_valid.unsqueeze(-1)
+            kn_m = kn_anc.masked_fill(~tv3, float("nan"))
+            med_a = torch.nanmedian(kn_m, dim=1, keepdim=True).values
+            med_a = torch.where(
+                torch.isfinite(med_a), med_a, kn_anc.median(dim=1, keepdim=True).values
+            ).clamp_min(1e-6)
+            in_a = tv3 & torch.isfinite(kn_anc) & (kn_anc <= 3.0 * med_a)
+            eff_a = torch.where(in_a.any(dim=1, keepdim=True), in_a, tv3)
         else:
-            k_mu = k_anc.mean(dim=1)
-            v_mu = v_anc.mean(dim=1)
+            med_a = kn_anc.median(dim=1, keepdim=True).values.clamp_min(1e-6)
+            in_a = torch.isfinite(kn_anc) & (kn_anc <= 3.0 * med_a)
+            eff_a = torch.where(in_a.any(dim=1, keepdim=True), in_a, torch.ones_like(in_a))
+        denom = eff_a.to(torch.float32).sum(dim=1).clamp_min(1.0).unsqueeze(-1)
+        vm4 = eff_a.unsqueeze(-1)
+        k_mu = torch.where(vm4, k_anc, 0.0).sum(dim=1) / denom
+        v_mu = torch.where(vm4, v_anc, 0.0).sum(dim=1) / denom
         k_mu_f16 = (
             torch.nan_to_num(k_mu, nan=0.0, posinf=65504.0, neginf=-65504.0)
             .clamp(-65504.0, 65504.0)
@@ -12208,8 +12405,17 @@ def manifold_anchor_page_store_prefill_batch(
         idx_2d = (pa_starts.unsqueeze(1) + offs_p.unsqueeze(0)).clamp(0, max(0, N - 1))
         k_pa = k_rot.index_select(0, idx_2d.reshape(-1)).view(PA, page_size, Hk, D).float()
         v_pa = v_rot.index_select(0, idx_2d.reshape(-1)).view(PA, page_size, Hk, D).float()
-        vm4 = tok_valid.view(PA, page_size, 1, 1)
-        denom = tok_valid.to(torch.float32).sum(dim=1).clamp_min(1.0).view(PA, 1, 1)
+        kn_pa = k_pa.square().sum(dim=-1).sqrt()  # [PA, P, Hk]
+        tv_pa = tok_valid.unsqueeze(-1)
+        kn_pa_m = kn_pa.masked_fill(~tv_pa, float("nan"))
+        med_pa = torch.nanmedian(kn_pa_m, dim=1, keepdim=True).values
+        med_pa = torch.where(
+            torch.isfinite(med_pa), med_pa, kn_pa.median(dim=1, keepdim=True).values
+        ).clamp_min(1e-6)
+        in_pa = tv_pa & torch.isfinite(kn_pa) & (kn_pa <= 3.0 * med_pa)
+        eff_pa = torch.where(in_pa.any(dim=1, keepdim=True), in_pa, tv_pa)
+        vm4 = eff_pa.unsqueeze(-1)
+        denom = eff_pa.to(torch.float32).sum(dim=1).clamp_min(1.0).unsqueeze(-1)
         k_mu = torch.where(vm4, k_pa, 0.0).sum(dim=1) / denom
         v_mu = torch.where(vm4, v_pa, 0.0).sum(dim=1) / denom
         k_mu_f16 = (

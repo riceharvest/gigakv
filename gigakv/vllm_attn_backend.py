@@ -1547,9 +1547,28 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             )
             if isinstance(sfc, dict):
                 target = sfc.get(target_name)
+                if target is None:
+                    # Handle prefix mismatches (e.g. "language_model.model.layers.0.self_attn"
+                    # vs "model.layers.0.self_attn") via unique suffix match.
+                    suf_a = "." + target_name
+                    matches = [
+                        v
+                        for k, v in sfc.items()
+                        if isinstance(k, str)
+                        and (k.endswith(suf_a) or target_name.endswith("." + k))
+                    ]
+                    if len(matches) == 1:
+                        target = matches[0]
                 if target is not None:
                     layer._mkv_kv_sharing_target_layer = target
                     return target
+                if not getattr(layer, "_mkv_kv_sharing_warned", False):
+                    layer._mkv_kv_sharing_warned = True
+                    logger.warning(
+                        "GigaKV: could not resolve kv_sharing_target_layer_name=%r in "
+                        "static_forward_context; falling back to local layer sidecars.",
+                        target_name,
+                    )
         except Exception:  # noqa: BLE001
             pass
         return layer
@@ -6311,8 +6330,8 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                         wrote_direct = True
                     else:
                         R_vT_fa = (
-                            getattr(layer, "_mkv_R_vT_bf16", None)
-                            if (layer is not None and fa_dt == torch.bfloat16)
+                            getattr(kv_layer, "_mkv_R_vT_bf16", None)
+                            if (kv_layer is not None and fa_dt == torch.bfloat16)
                             else None
                         )
                         if R_vT_fa is None:

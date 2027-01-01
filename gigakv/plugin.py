@@ -970,9 +970,24 @@ def _install_non_causal_drafter_hooks() -> None:
             "vllm.v1.worker.gpu.spec_decode.dflash.speculator",
         ),
         (
+            "vllm.v1.worker.gpu.spec_decode.dflash2.utils",
+            "load_dflash_model",
+            "vllm.v1.worker.gpu.spec_decode.dflash2.speculator",
+        ),
+        (
             "vllm.v1.worker.gpu.spec_decode.dspark.utils",
             "load_dspark_model",
             "vllm.v1.worker.gpu.spec_decode.dspark.speculator",
+        ),
+        (
+            "vllm.v1.worker.gpu.spec_decode.dspine.utils",
+            "load_dspine_model",
+            "vllm.v1.worker.gpu.spec_decode.dspine.speculator",
+        ),
+        (
+            "vllm.v1.worker.gpu.spec_decode.xpress.utils",
+            "load_xpress_model",
+            "vllm.v1.worker.gpu.spec_decode.xpress.speculator",
         ),
     ):
         try:
@@ -998,7 +1013,10 @@ def _install_non_causal_drafter_hooks() -> None:
 
     for spec_path, cls_name in (
         ("vllm.v1.worker.gpu.spec_decode.dflash.speculator", "DFlashSpeculator"),
+        ("vllm.v1.worker.gpu.spec_decode.dflash2.speculator", "DFlash2Speculator"),
         ("vllm.v1.worker.gpu.spec_decode.dspark.speculator", "DSparkSpeculator"),
+        ("vllm.v1.worker.gpu.spec_decode.dspine.speculator", "DSpineSpeculator"),
+        ("vllm.v1.worker.gpu.spec_decode.xpress.speculator", "XPressSpeculator"),
     ):
         try:
             spec_mod = importlib.import_module(spec_path)
@@ -1058,28 +1076,53 @@ def _install_attention_layer_fallback_hook() -> None:
     if attn_cls is None or getattr(attn_cls, "_mkv_layer_fallback_patched", False):
         return
     orig_init = attn_cls.__init__
+    try:
+        orig_sig: Optional[inspect.Signature] = inspect.signature(orig_init)
+    except (ValueError, TypeError):
+        orig_sig = None
 
     def _mkv_attention_init(self, *args, **kwargs):
-        cache_cfg = kwargs.get("cache_config", None)
+        bound = None
+        if orig_sig is not None:
+            try:
+                bound = orig_sig.bind_partial(self, *args, **kwargs)
+            except TypeError:
+                bound = None
+        arg_map: Dict[str, Any] = dict(kwargs)
+        if bound is not None:
+            for k_b, v_b in bound.arguments.items():
+                if k_b == "self":
+                    continue
+                if (
+                    orig_sig is not None
+                    and k_b in orig_sig.parameters
+                    and orig_sig.parameters[k_b].kind == inspect.Parameter.VAR_KEYWORD
+                    and isinstance(v_b, dict)
+                ):
+                    arg_map.update(v_b)
+                else:
+                    arg_map[k_b] = v_b
+        cache_cfg = arg_map.get("cache_config", None)
         kv_dtype = getattr(cache_cfg, "cache_dtype", None) if cache_cfg is not None else None
         if isinstance(kv_dtype, str) and kv_dtype in _ALL_BACKEND_ENUM_MAP:
-            head_size = kwargs.get("head_size", args[1] if len(args) > 1 else None)
-            attn_type = kwargs.get("attn_type", None)
+            head_size = arg_map.get("head_size", args[1] if len(args) > 1 else None)
+            attn_type = arg_map.get("attn_type", None)
             atype_u = (
                 str(getattr(attn_type, "value", attn_type)).upper()
                 if attn_type is not None
                 else ""
             )
-            logits_soft_cap = kwargs.get("logits_soft_cap", None)
-            alibi_slopes = kwargs.get("alibi_slopes", None)
-            use_mm_prefix = bool(kwargs.get("use_mm_prefix", False))
-            use_adaptive = bool(kwargs.get("use_adaptive_verification", False))
-            is_non_causal = bool(kwargs.get("use_non_causal", False)) or (
-                kwargs.get("causal", True) is False
+            logits_soft_cap = arg_map.get("logits_soft_cap", None)
+            alibi_slopes = arg_map.get("alibi_slopes", None)
+            use_mm_prefix = bool(arg_map.get("use_mm_prefix", False))
+            use_adaptive = bool(arg_map.get("use_adaptive_verification", False))
+            is_non_causal = bool(arg_map.get("use_non_causal", False)) or (
+                arg_map.get("causal", True) is False
             )
             bad_head = isinstance(head_size, int) and head_size not in (64, 128, 256, 512)
             should_downgrade = (
                 "ENCODER" in atype_u
+                or "CROSS" in atype_u
                 or logits_soft_cap is not None
                 or alibi_slopes is not None
                 or bad_head
@@ -1090,7 +1133,6 @@ def _install_attention_layer_fallback_hook() -> None:
             if should_downgrade:
                 cache_copy = copy.copy(cache_cfg)
                 cache_copy.cache_dtype = "auto"
-                kwargs["cache_config"] = cache_copy
                 _LOG.info(
                     "GigaKV: layer fallback to kv_cache_dtype='auto' (attn_type=%s, head_size=%s, "
                     "soft_cap=%s, alibi=%s, non_causal=%s).",
@@ -1100,6 +1142,10 @@ def _install_attention_layer_fallback_hook() -> None:
                     alibi_slopes is not None,
                     is_non_causal,
                 )
+                if bound is not None and "cache_config" in bound.arguments:
+                    bound.arguments["cache_config"] = cache_copy
+                    return orig_init(*bound.args, **bound.kwargs)
+                kwargs["cache_config"] = cache_copy
         return orig_init(self, *args, **kwargs)
 
     attn_cls.__init__ = _mkv_attention_init
@@ -1178,8 +1224,13 @@ def _install_metadata_builder_dtype_hook() -> None:
                     qmode = getattr(
                         getattr(self, "kv_cache_spec", None), "kv_quant_mode", None
                     )
-                    if qmode is not None and getattr(qmode, "name", "") == "NONE":
+                    qname = str(getattr(qmode, "name", "") or "").upper()
+                    if qname == "NONE":
                         layer_dtype = "auto"
+                    elif qname == "FP8_E5M2":
+                        layer_dtype = "fp8_e5m2"
+                    elif qname.startswith("FP8"):
+                        layer_dtype = "fp8_e4m3"
                 if layer_dtype is not None and layer_dtype != cache_dtype:
                     cfg_copy = copy.copy(vllm_config)
                     cache_copy = copy.copy(cache_cfg)
@@ -1197,28 +1248,51 @@ def _compute_hybrid_effective_page_size(
     cache_dtype: str,
     mkv_cls: Any,
 ) -> Optional[int]:
-    """Compute the 1-token page size for hybrid attention/Mamba alignment when
-    a separate drafter (`speculative_config.draft_model_config`) is present.
+    """Compute the 1-token page size for hybrid attention/Mamba AND heterogeneous
+    head-dim (e.g. Gemma-4 `D=256` SWA + `D=512` Global) + external drafter alignment.
 
-    Avoids vLLM's coprime `lcm(target_manifold_1tok, draft_manifold_1tok)` blowup
-    (70-140x when target D=256 and draft D=128) by resolving the drafter's real
-    KV dtype (explicit `speculative_config.kv_cache_dtype`, `"auto"` for
-    non-causal DFlash, or target dtype for same-dtype drafters) and capping
-    `eff_a1 = lcm(t_1, d_1_real)` when `lcm <= 4 * max(t_1, d_1_real)` else
-    `max(t_1, d_1_real)` (`B_max` policy).
+    Avoids vLLM's coprime `lcm(...)` blowup (e.g. Gemma-4 `lcm(2208, 2192) = 137x` or
+    target `D=256` + draft `D=128` `70-140x`) by enumerating every distinct target
+    `(num_kv_heads, head_size)` group plus any external drafter's real KV dtype and
+    folding pairwise via the bounded-LCM `B_max` policy (`lcm` if `lcm <= 4 * max`
+    else `max`).
     """
+    model_config = getattr(vllm_config, "model_config", None)
+    parallel_config = getattr(vllm_config, "parallel_config", None)
+    if model_config is None or parallel_config is None:
+        return None
+
     spec_config = getattr(vllm_config, "speculative_config", None)
     draft_config = (
         getattr(spec_config, "draft_model_config", None)
         if spec_config is not None
         else None
     )
-    if draft_config is None or getattr(draft_config, "use_mla", False):
-        return None
+    if draft_config is not None and getattr(draft_config, "use_mla", False):
+        draft_config = None
 
-    model_config = getattr(vllm_config, "model_config", None)
-    parallel_config = getattr(vllm_config, "parallel_config", None)
-    if model_config is None or parallel_config is None:
+    # Enumerate distinct target (num_kv_heads, head_size) geometries (captures
+    # heterogeneous architectures like Gemma-4 D=256 SWA + D=512 Global).
+    tp_size = max(1, int(getattr(parallel_config, "tensor_parallel_size", 1) or 1))
+    base_nkv = int(model_config.get_num_kv_heads(parallel_config))
+    base_hs = int(model_config.get_head_size())
+    target_geoms: List[Tuple[int, int]] = [(base_nkv, base_hs)]
+    hf_cfg = getattr(model_config, "hf_text_config", None) or getattr(
+        model_config, "hf_config", None
+    )
+    if hf_cfg is not None:
+        text_cfg = getattr(hf_cfg, "text_config", None) or hf_cfg
+        glob_hs = getattr(text_cfg, "global_head_dim", None)
+        if isinstance(glob_hs, int) and glob_hs > 0:
+            raw_glob_nkv = getattr(text_cfg, "num_global_key_value_heads", None)
+            if isinstance(raw_glob_nkv, int) and raw_glob_nkv > 0:
+                glob_nkv = max(1, raw_glob_nkv // tp_size)
+            else:
+                glob_nkv = base_nkv
+            if (glob_nkv, int(glob_hs)) not in target_geoms:
+                target_geoms.append((glob_nkv, int(glob_hs)))
+
+    if draft_config is None and len(target_geoms) <= 1:
         return None
 
     try:
@@ -1230,64 +1304,76 @@ def _compute_hybrid_effective_page_size(
         return None
 
     draft_parallel_config = (
-        getattr(spec_config, "draft_parallel_config", None) or parallel_config
+        (getattr(spec_config, "draft_parallel_config", None) or parallel_config)
+        if spec_config is not None
+        else parallel_config
     )
+    page_sizes: List[int] = []
     with set_current_vllm_config(vllm_config):
         t_qmode = get_kv_quant_mode(cache_dtype)
-        t_spec = AttentionSpec(
-            block_size=1,
-            num_kv_heads=model_config.get_num_kv_heads(parallel_config),
-            head_size=model_config.get_head_size(),
-            dtype=torch.uint8,
-            kv_quant_mode=t_qmode,
-        )
-        t_1 = int(mkv_cls.customize_spec(t_spec).page_size_bytes)
-
-        spec_draft_dtype = getattr(spec_config, "kv_cache_dtype", None)
-        if spec_draft_dtype is not None:
-            eff_draft_dtype = str(spec_draft_dtype)
-        elif (
-            _is_non_causal_drafter(getattr(draft_config, "hf_config", None), spec_config)
-            and not _is_non_causal_native_enabled()
-        ):
-            eff_draft_dtype = "auto"
-        else:
-            eff_draft_dtype = cache_dtype
-
-        d_nkv = draft_config.get_num_kv_heads(draft_parallel_config)
-        d_hs = draft_config.get_head_size()
-        d_qmode = get_kv_quant_mode(eff_draft_dtype)
-        if eff_draft_dtype in _ALL_BACKEND_ENUM_MAP:
-            d_mkv_cls = MANIFOLD_BACKEND_CLASSES.get(eff_draft_dtype, mkv_cls)
-            d_spec = AttentionSpec(
+        for nkv_i, hs_i in target_geoms:
+            t_spec = AttentionSpec(
                 block_size=1,
-                num_kv_heads=d_nkv,
-                head_size=d_hs,
+                num_kv_heads=nkv_i,
+                head_size=hs_i,
                 dtype=torch.uint8,
-                kv_quant_mode=d_qmode,
+                kv_quant_mode=t_qmode,
             )
-            d_1_real = int(d_mkv_cls.customize_spec(d_spec).page_size_bytes)
-        else:
-            draft_model_dtype = getattr(draft_config, "dtype", model_config.dtype)
-            d_torch_dtype = (
-                draft_model_dtype
-                if eff_draft_dtype == "auto"
-                else STR_DTYPE_TO_TORCH_DTYPE.get(eff_draft_dtype, draft_model_dtype)
-            )
-            d_spec = AttentionSpec(
-                block_size=1,
-                num_kv_heads=d_nkv,
-                head_size=d_hs,
-                dtype=d_torch_dtype,
-                kv_quant_mode=d_qmode,
-            )
-            d_1_real = int(d_spec.page_size_bytes)
+            p_i = int(mkv_cls.customize_spec(t_spec).page_size_bytes)
+            if p_i > 0:
+                page_sizes.append(p_i)
 
-    if t_1 <= 0 or d_1_real <= 0:
+        if draft_config is not None:
+            spec_draft_dtype = getattr(spec_config, "kv_cache_dtype", None)
+            if spec_draft_dtype is not None:
+                eff_draft_dtype = str(spec_draft_dtype)
+            elif (
+                _is_non_causal_drafter(getattr(draft_config, "hf_config", None), spec_config)
+                and not _is_non_causal_native_enabled()
+            ):
+                eff_draft_dtype = "auto"
+            else:
+                eff_draft_dtype = cache_dtype
+
+            d_nkv = draft_config.get_num_kv_heads(draft_parallel_config)
+            d_hs = draft_config.get_head_size()
+            d_qmode = get_kv_quant_mode(eff_draft_dtype)
+            if eff_draft_dtype in _ALL_BACKEND_ENUM_MAP:
+                d_mkv_cls = MANIFOLD_BACKEND_CLASSES.get(eff_draft_dtype, mkv_cls)
+                d_spec = AttentionSpec(
+                    block_size=1,
+                    num_kv_heads=d_nkv,
+                    head_size=d_hs,
+                    dtype=torch.uint8,
+                    kv_quant_mode=d_qmode,
+                )
+                d_1_real = int(d_mkv_cls.customize_spec(d_spec).page_size_bytes)
+            else:
+                draft_model_dtype = getattr(draft_config, "dtype", model_config.dtype)
+                d_torch_dtype = (
+                    draft_model_dtype
+                    if eff_draft_dtype == "auto"
+                    else STR_DTYPE_TO_TORCH_DTYPE.get(eff_draft_dtype, draft_model_dtype)
+                )
+                d_spec = AttentionSpec(
+                    block_size=1,
+                    num_kv_heads=d_nkv,
+                    head_size=d_hs,
+                    dtype=d_torch_dtype,
+                    kv_quant_mode=d_qmode,
+                )
+                d_1_real = int(d_spec.page_size_bytes)
+            if d_1_real > 0:
+                page_sizes.append(d_1_real)
+
+    if len(page_sizes) < 2:
         return None
-    pair_max = max(t_1, d_1_real)
-    pair_lcm = math.lcm(t_1, d_1_real)
-    return pair_lcm if pair_lcm <= 4 * pair_max else pair_max
+    eff = page_sizes[0]
+    for p_i in page_sizes[1:]:
+        pair_max = max(eff, p_i)
+        pair_lcm = math.lcm(eff, p_i)
+        eff = pair_lcm if pair_lcm <= 4 * pair_max else pair_max
+    return eff
 
 
 def _make_fixed_page_backend_proxy(mkv_cls: Any, fixed_1tok_bytes: int) -> Any:
@@ -1297,14 +1383,21 @@ def _make_fixed_page_backend_proxy(mkv_cls: Any, fixed_1tok_bytes: int) -> Any:
     class _HybridAlignBackendProxy(mkv_cls):  # type: ignore[misc, valid-type]
         @classmethod
         def customize_spec(cls, spec: Any) -> Any:
-            if hasattr(spec, "num_head_slots") and hasattr(spec, "state_content_bytes"):
+            if (
+                dataclasses.is_dataclass(spec)
+                and hasattr(spec, "num_head_slots")
+                and hasattr(spec, "state_content_bytes")
+            ):
                 return dataclasses.replace(
                     spec,
                     num_head_slots=1,
                     state_content_bytes=int(fixed_1tok_bytes),
                     page_size_padded=None,
                 )
-            return types.SimpleNamespace(page_size_bytes=int(fixed_1tok_bytes))
+            return types.SimpleNamespace(
+                state_content_bytes=int(fixed_1tok_bytes),
+                page_size_bytes=int(fixed_1tok_bytes),
+            )
 
     return _HybridAlignBackendProxy
 
@@ -1366,6 +1459,10 @@ def _install_vllm_backend_and_hooks() -> List[str]:
             return False
         if getattr(attn_selector_config, "use_adaptive_verification", False):
             return False
+        if getattr(attn_selector_config, "logits_soft_cap", None) is not None:
+            return False
+        if getattr(attn_selector_config, "alibi_slopes", None) is not None:
+            return False
         if getattr(attn_selector_config, "use_non_causal", False) and (
             not _is_non_causal_native_enabled()
         ):
@@ -1376,7 +1473,7 @@ def _install_vllm_backend_and_hooks() -> List[str]:
         attn_type = getattr(attn_selector_config, "attn_type", None)
         if attn_type is not None:
             atype_u = str(getattr(attn_type, "value", attn_type)).upper()
-            if "ENCODER" in atype_u:
+            if "ENCODER" in atype_u or "CROSS" in atype_u:
                 return False
         if selected_backend is None:
             return True
@@ -1507,11 +1604,12 @@ def _install_vllm_backend_and_hooks() -> List[str]:
                         ):
                             return registered_enums[kv_dtype].get_path()
                         attn_type = getattr(attn_selector_config, "attn_type", None)
-                        is_encoder = (
-                            attn_type is not None
-                            and "ENCODER"
-                            in str(getattr(attn_type, "value", attn_type)).upper()
+                        atype_x = (
+                            str(getattr(attn_type, "value", attn_type)).upper()
+                            if attn_type is not None
+                            else ""
                         )
+                        is_encoder = "ENCODER" in atype_x or "CROSS" in atype_x
                         hs = getattr(attn_selector_config, "head_size", None)
                         bad_hs = isinstance(hs, int) and hs not in (64, 128, 256, 512)
                         bad_non_causal = bool(
@@ -1526,6 +1624,8 @@ def _install_vllm_backend_and_hooks() -> List[str]:
                             and not getattr(
                                 attn_selector_config, "use_adaptive_verification", False
                             )
+                            and getattr(attn_selector_config, "logits_soft_cap", None) is None
+                            and getattr(attn_selector_config, "alibi_slopes", None) is None
                             and not bad_non_causal
                             and not bad_hs
                             and not is_encoder
@@ -1640,7 +1740,13 @@ def _install_vllm_backend_and_hooks() -> List[str]:
 
                     mkv_cls = MANIFOLD_BACKEND_CLASSES.get(cache_dtype)
                     if mkv_cls is not None:
-                        backend_cls = mkv_cls
+                        eff_a1 = _compute_hybrid_effective_page_size(
+                            vllm_config, cache_dtype, mkv_cls
+                        )
+                        if eff_a1 is not None and eff_a1 > 0:
+                            backend_cls = _make_fixed_page_backend_proxy(mkv_cls, eff_a1)
+                        else:
+                            backend_cls = mkv_cls
                 return orig_align_hetero(cls, vllm_config, backend_cls)
 
             plat_cls._align_heterogeneous_kv_block_size = (
@@ -1737,11 +1843,19 @@ def _install_vllm_backend_and_hooks() -> List[str]:
                 )
                 n_rv_absorbed = 0
                 has_lora = getattr(vllm_config, "lora_config", None) is not None
-                is_dflash_draft = hasattr(model, "precompute_and_store_context_kv")
+                m_cls_l = type(model).__name__.lower()
+                is_spec_draft = (
+                    hasattr(model, "precompute_and_store_context_kv")
+                    or hasattr(model, "dspark_layers")
+                    or any(
+                        tok in m_cls_l
+                        for tok in ("dflash", "dspark", "dspine", "xpress", "speculator")
+                    )
+                )
                 if (
                     is_auto_absorb_rv_enabled()
                     and not has_lora
-                    and not is_dflash_draft
+                    and not is_spec_draft
                     and not getattr(model, "absorbed_manifold_rv", False)
                 ):
                     n_rv_absorbed = _absorb_rv(model)
@@ -1751,7 +1865,6 @@ def _install_vllm_backend_and_hooks() -> List[str]:
                             n_rv_absorbed,
                         )
 
-                model_absorbed_rv = bool(getattr(model, "absorbed_manifold_rv", False))
                 for mod_name, mod in model.named_modules():
                     attn = getattr(mod, "attn", None)
                     if attn is not None and _is_manifold_attn_module(attn):
@@ -1769,8 +1882,6 @@ def _install_vllm_backend_and_hooks() -> List[str]:
                             attn._mkv_absorbed_rv = False
                         elif mod_flag is not None:
                             attn._mkv_absorbed_rv = bool(mod_flag)
-                        elif model_absorbed_rv:
-                            attn._mkv_absorbed_rv = True
                         if should_skip_layer0_keys(
                             layer_name=mod_name,
                             is_hybrid=is_hybrid,

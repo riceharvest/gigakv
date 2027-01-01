@@ -221,23 +221,41 @@ def test_fp8_mma_dispatch_m_act_8_and_5b_gate(monkeypatch):
     p2 = vllm_ops.get_manifold_preset("giga_2b2b")
     p5 = vllm_ops.get_manifold_preset("giga_5b5b")
 
-    # On sm >= 89, 4b4b and 2b2b auto-enable FP8-MMA at m_act=8 (G=8 single-token decode!)
+    # Restored m_act >= 32 auto-dispatch gate (#131 A1 + #132):
+    # - Single-token decode (m_act=1..8) stays on fast IS_SYM_FAST FP16-MMA by default!
+    assert vllm_ops._should_use_fp8_mma(p4, dev, tile_t=64, m_act=8, supports_fp8_hw=True) is False
+    assert vllm_ops._should_use_fp8_mma(p4, dev, tile_t=32, m_act=1, supports_fp8_hw=True) is False
+    assert vllm_ops._should_use_fp8_mma(p2, dev, tile_t=64, m_act=8, supports_fp8_hw=True) is False
+    # - High-G / multi-token verify (m_act >= 32) auto-enables FP8-MMA on sm >= 89!
+    assert vllm_ops._should_use_fp8_mma(p4, dev, tile_t=64, m_act=32, supports_fp8_hw=True) is True
+    assert vllm_ops._should_use_fp8_mma(p2, dev, tile_t=64, m_act=32, supports_fp8_hw=True) is True
+    # - Explicit opt-in via GIGAKV_FP8_MMA=1 enables FP8-MMA at any m_act
+    monkeypatch.setenv("GIGAKV_FP8_MMA", "1")
     assert vllm_ops._should_use_fp8_mma(p4, dev, tile_t=64, m_act=8, supports_fp8_hw=True) is True
-    assert vllm_ops._should_use_fp8_mma(p4, dev, tile_t=32, m_act=1, supports_fp8_hw=True) is True
     assert vllm_ops._should_use_fp8_mma(p2, dev, tile_t=64, m_act=8, supports_fp8_hw=True) is True
-    # Tile < 32 or sm < 89 -> False
-    assert vllm_ops._should_use_fp8_mma(p4, dev, tile_t=16, m_act=8, supports_fp8_hw=True) is False
-    assert vllm_ops._should_use_fp8_mma(p4, dev, tile_t=64, m_act=8, supports_fp8_hw=False) is False
+    # - Hard disable via GIGAKV_DISABLE_FP8_MMA=1 overrides even m_act=32 + GIGAKV_FP8_MMA=1
+    monkeypatch.setenv("GIGAKV_DISABLE_FP8_MMA", "1")
+    assert vllm_ops._should_use_fp8_mma(p4, dev, tile_t=64, m_act=32, supports_fp8_hw=True) is False
+    monkeypatch.delenv("GIGAKV_DISABLE_FP8_MMA", raising=False)
+    monkeypatch.delenv("GIGAKV_FP8_MMA", raising=False)
 
-    # 5b5b stays on tuned FP16-MMA by default, enables on GIGAKV_5B_FP8_MMA=1
+    # Tile < 32 or sm < 89 -> False
+    assert vllm_ops._should_use_fp8_mma(p4, dev, tile_t=16, m_act=32, supports_fp8_hw=True) is False
+    assert vllm_ops._should_use_fp8_mma(p4, dev, tile_t=64, m_act=32, supports_fp8_hw=False) is False
+
+    # 5b5b stays on tuned FP16-MMA by default (untouched!), enables on GIGAKV_5B_FP8_MMA=1
     assert vllm_ops._should_use_fp8_mma(p5, dev, tile_t=64, m_act=8, supports_fp8_hw=True) is False
+    assert vllm_ops._should_use_fp8_mma(p5, dev, tile_t=64, m_act=32, supports_fp8_hw=True) is False
     monkeypatch.setenv("GIGAKV_5B_FP8_MMA", "1")
     assert vllm_ops._should_use_fp8_mma(p5, dev, tile_t=64, m_act=8, supports_fp8_hw=True) is True
 
 
 def test_splitk_direct_out_dtype_and_sm90_num_stages(monkeypatch):
     """Verify `_launch_splitk` allocates direct `out_dtype` on `ns==1, absorbed_rv=True`
-    and passes `num_stages=3` on `sm90`/`sm100`."""
+    and applies the unified num_stages rule:
+    - FP16-MMA on sm_90/sm_100 (>=160 KiB optin SMEM) -> num_stages=3
+    - FP16-MMA on sm_120 (100 KiB optin SMEM) -> num_stages omitted (no SMEM bloat)
+    - FP8-MMA (any GPU, even sm_90) -> num_stages=2 (0 spills, 3 CTA/SM)."""
     captured: dict[str, object] = {}
 
     class _FakeKernel:
@@ -256,6 +274,7 @@ def test_splitk_direct_out_dtype_and_sm90_num_stages(monkeypatch):
     monkeypatch.setattr(vllm_ops, "_manifold_paged_decode_fp8mma_kernel", _FakeKernel())
     monkeypatch.setattr(vllm_ops, "_supports_fp8_mma", lambda dev: False)
     monkeypatch.setattr(vllm_ops, "_get_sm_major", lambda dev: 9)
+    monkeypatch.setattr(vllm_ops, "_get_smem_optin_bytes", lambda dev: 232448)
 
     B, q_len, Hq, Hk, D = 1, 1, 8, 2, 128
     block_size = 64
@@ -267,7 +286,7 @@ def test_splitk_direct_out_dtype_and_sm90_num_stages(monkeypatch):
     sl = torch.tensor([64], dtype=torch.int32)
     R = vllm_ops.build_rht_matrix(D, "cpu")
 
-    # Case A: ns=1, absorbed_rv=True, sinks=None -> direct bfloat16 mid_o + num_stages=3
+    # Case A: sm_90 (228 KiB SMEM), ns=1, absorbed_rv=True, sinks=None -> direct bfloat16 + num_stages=3
     out = vllm_ops._launch_splitk(
         q_rot,
         kv_cache,
@@ -306,6 +325,28 @@ def test_splitk_direct_out_dtype_and_sm90_num_stages(monkeypatch):
     )
     assert out_unabs.dtype == torch.bfloat16
     assert captured["mid_o"].dtype == torch.float32
+
+    # Case C: sm_120 (100 KiB SMEM, major=12) FP16-MMA D=128 -> MUST NOT force num_stages=3!
+    monkeypatch.setattr(vllm_ops, "_get_sm_major", lambda dev: 12)
+    monkeypatch.setattr(vllm_ops, "_get_smem_optin_bytes", lambda dev: 101376)
+    vllm_ops._launch_splitk(
+        q_rot, kv_cache, bt, sl, R, preset,
+        scale=1.0 / math.sqrt(D), sw=0, sinks=None,
+        num_splits=1, max_seq_len=64, out_dtype=torch.bfloat16, absorbed_rv=True,
+    )
+    assert "num_stages" not in captured["kwargs"]
+
+    # Case D: FP8-MMA (even on sm_90 228 KiB SMEM) -> ALWAYS num_stages=2!
+    monkeypatch.setattr(vllm_ops, "_get_sm_major", lambda dev: 9)
+    monkeypatch.setattr(vllm_ops, "_get_smem_optin_bytes", lambda dev: 232448)
+    monkeypatch.setattr(vllm_ops, "_supports_fp8_mma", lambda dev: True)
+    monkeypatch.setenv("GIGAKV_FP8_MMA", "1")
+    vllm_ops._launch_splitk(
+        q_rot, kv_cache, bt, sl, R, preset,
+        scale=1.0 / math.sqrt(D), sw=0, sinks=None,
+        num_splits=1, max_seq_len=64, out_dtype=torch.bfloat16, absorbed_rv=True,
+    )
+    assert captured["kwargs"]["num_stages"] == 2
 
 
 @pytest.mark.parametrize("dtype_name", ["giga_4b4b", "giga_5b5b", "giga_2b2b", "manifold_4b4b"])
@@ -1732,5 +1773,312 @@ def test_plugin_universal_fallback_dspark_attention_init_and_lora_load_model(mon
         m_clean = loader.load_model(vc_no_lora, SimpleNamespace())
         assert vllm_ops.is_absorbed_rv_enabled(m_clean.prod.attn) is True
         assert vllm_ops.is_absorbed_rv_enabled(m_clean.share.attn) is False
+    finally:
+        plugin.reset_registration()
+
+
+# ---------------------------------------------------------------------------
+# 7. Same-Class Audit Sibling Fixes (Classes A–E, #131/#132/#133)
+# ---------------------------------------------------------------------------
+
+
+def test_class_a_4b_codebook_toggle_and_codec_dp2(monkeypatch):
+    """Class A + B5: GIGAKV_4B_CODEBOOK=dp4|lm4 switches cleanly with isolated caches,
+    5b5b stays untouched, and codec.DP_E4M3_CENTROIDS[2] matches exact DP2."""
+    assert codec.DP_E4M3_CENTROIDS[2] == (-1.25, -0.375, 0.375, 1.25)
+    assert math.isclose(codec.DP_E4M3_ALPHA[2], 0.8275857, rel_tol=1e-6)
+
+    dev = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+    monkeypatch.delenv("GIGAKV_4B_CODEBOOK", raising=False)
+    cb_dp4, _ = vllm_ops.get_lloyd_max_codebook(4, dev)
+    assert math.isclose(float(cb_dp4[-1].item()), 3.0, rel_tol=1e-6)
+
+    monkeypatch.setenv("GIGAKV_4B_CODEBOOK", "lm4")
+    cb_lm4, _ = vllm_ops.get_lloyd_max_codebook(4, dev)
+    assert math.isclose(float(cb_lm4[-1].item()), 2.7325926, rel_tol=1e-5)
+
+    # End-to-end store + decode parity under both dp4 and lm4
+    T, Hq, Hk, D, bs = 64, 4, 2, 128, 64
+    preset = vllm_ops.get_manifold_preset("giga_4b4b")
+    ss = vllm_ops.slot_size(D, preset, bs)
+    R = vllm_ops.build_rht_matrix(D, dev)
+    g = torch.Generator(device="cpu").manual_seed(77)
+    k = torch.randn((T, Hk, D), generator=g, dtype=torch.bfloat16).to(dev)
+    v = torch.randn((T, Hk, D), generator=g, dtype=torch.bfloat16).to(dev)
+    q = torch.randn((1, Hq, D), generator=g, dtype=torch.bfloat16).to(dev)
+    scale = 1.0 / math.sqrt(D)
+    ref = torch.einsum(
+        "bht,thd->bhd",
+        (torch.einsum("bhd,thd->bht", q.float(), k.float().repeat_interleave(Hq // Hk, dim=1)) * scale).softmax(dim=-1),
+        v.float().repeat_interleave(Hq // Hk, dim=1),
+    )
+    for mode in ("dp4", "lm4"):
+        monkeypatch.setenv("GIGAKV_4B_CODEBOOK", mode)
+        kv_c = torch.zeros((2, bs, Hk, ss), device=dev, dtype=torch.uint8)
+        vllm_ops.manifold_store(k, v, kv_c, torch.arange(T, device=dev, dtype=torch.int64), R, preset)
+        out = vllm_ops.manifold_paged_decode_attention(
+            q, kv_c, torch.tensor([[0]], device=dev, dtype=torch.int32),
+            torch.tensor([T], device=dev, dtype=torch.int32), R, preset, scale,
+        )
+        cos = F.cosine_similarity(out.float().reshape(-1), ref.reshape(-1), dim=0).item()
+        assert cos > 0.99, f"giga_4b4b ({mode}) cos={cos:.4f}"
+
+
+def test_class_b_outlier_dc_guards_tail_flush_anchor_and_partial():
+    """Class B1–B4: >3x outlier filter in tail flush, P=16 Anchor-Page prefill (full & partial),
+    and 2-pass trimmed mean in _compute_full_subblock_dc Step A (sink-excluded median) & Step B."""
+    dev = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+    Hk, D, bs = 2, 128, 64
+    preset = vllm_ops.get_manifold_preset("giga_2b2b")
+    ss = vllm_ops.slot_size(D, preset, bs)
+    R = vllm_ops.build_rht_matrix(D, dev)
+    g = torch.Generator(device="cpu").manual_seed(31)
+
+    # B1: _manifold_tail_flush_kernel (via manifold_tail_flush_subblock) rejects 1000.0 spike
+    if dev.type == "cuda":
+        kv_tf = torch.zeros((4, bs, Hk, ss), device=dev, dtype=torch.uint8)
+        tail_buf = torch.zeros((4, bs * 2 * Hk * D), device=dev, dtype=torch.bfloat16)
+        k_t = torch.randn((bs, Hk, D), generator=g, dtype=torch.bfloat16).to(dev)
+        v_t = torch.randn((bs, Hk, D), generator=g, dtype=torch.bfloat16).to(dev)
+        k_t[20] = 1000.0
+        tb_v = tail_buf[1].view(bs, 2, Hk, D)
+        tb_v[:, 0] = k_t
+        tb_v[:, 1] = v_t
+        vllm_ops.manifold_tail_flush_subblock(
+            kv_cache=kv_tf,
+            block_table_row=torch.tensor([0], device=dev, dtype=torch.int32),
+            completed_seq_len=bs,
+            preset=preset,
+            head_dim=D,
+            tail_blk_row=torch.tensor([1], device=dev, dtype=torch.int32),
+            tail_kv_buf=tail_buf,
+            tail_sub_blk=bs,
+        )
+        k_mu_off = ss - 4 * D
+        mu_f = kv_tf[0, bs - 1, :, k_mu_off : k_mu_off + 2 * D].contiguous().view(torch.float16).float()
+        assert mu_f.norm(dim=-1).max().item() < 10.0, "Tail flush k_mu corrupted by 1000.0 outlier!"
+
+    # B2: P=16 Anchor-Page prefill (full P=16 AND partial P=10) rejects 1000.0 spike
+    P = 16
+    p16_ss = vllm_ops.anchor_page_slot_size(D, preset, page_size=P)
+    kv_p16 = torch.zeros((4, P, Hk, p16_ss), device=dev, dtype=torch.uint8)
+    adc = torch.zeros((4, Hk, 2, D), device=dev, dtype=torch.float16)
+    k26 = torch.randn((26, Hk, D), generator=g, dtype=torch.bfloat16).to(dev)
+    v26 = torch.randn((26, Hk, D), generator=g, dtype=torch.bfloat16).to(dev)
+    k26[8] = 1000.0   # outlier inside full anchor page 0 (tokens 0..15)
+    k26[22] = 1000.0  # outlier inside partial anchor page 1 (tokens 16..25, len=10)
+    vllm_ops.manifold_anchor_page_store_prefill_batch(
+        k26, v26, kv_p16,
+        slot_mapping=torch.arange(26, device=dev, dtype=torch.int64),
+        phys_ancs=torch.tensor([0] * 16 + [1] * 10, device=dev, dtype=torch.int64),
+        full_anc_starts=torch.tensor([0], device=dev, dtype=torch.int64),
+        full_anc_phys=torch.tensor([0], device=dev, dtype=torch.int64),
+        full_anc_skip4=torch.tensor([True], device=dev, dtype=torch.bool),
+        R_mat=R, preset=preset, anchor_dc_slab=adc,
+        partial_anc_starts=torch.tensor([16], device=dev, dtype=torch.int64),
+        partial_anc_lens=torch.tensor([10], device=dev, dtype=torch.int64),
+        partial_anc_phys=torch.tensor([1], device=dev, dtype=torch.int64),
+        partial_anc_skip4=torch.tensor([False], device=dev, dtype=torch.bool),
+        any_skip4=True,
+    )
+    assert adc[0, :, 0, :].float().norm(dim=-1).max().item() < 10.0, "Full P=16 anchor corrupted!"
+    assert adc[1, :, 0, :].float().norm(dim=-1).max().item() < 10.0, "Partial P=16 anchor corrupted!"
+
+    # B4: _compute_full_subblock_dc Step B 2-pass trimmed mean defeats 100x outlier in 8-tok partial
+    kv_p = torch.zeros((2, bs, Hk, ss), device=dev, dtype=torch.uint8)
+    kv_p4 = vllm_ops.as_planar_subblocks(kv_p, bs)
+    lay = vllm_ops.subblock_layout(D, preset, bs)
+    k8 = torch.randn((8, Hk, D), generator=g, dtype=torch.float32).to(dev)
+    v8 = torch.randn((8, Hk, D), generator=g, dtype=torch.float32).to(dev)
+    k8[5] = 1000.0  # >100x outlier in 8-tok partial subblock
+    vllm_ops._compute_full_subblock_dc(
+        k8, v8, kv_p4, torch.arange(8, device=dev, dtype=torch.int64), bs, bs, lay
+    )
+    kmu0, kmu1 = lay["k_mu"]
+    mu_p8 = kv_p4[0, 0, :, kmu0:kmu1].contiguous().view(torch.float16).float()
+    assert mu_p8.norm(dim=-1).max().item() < 10.0, "Step B 8-tok partial corrupted by 100x outlier!"
+
+
+def test_class_c_d_e_kv_sharing_positional_fallback_and_gemma4_page_size(monkeypatch):
+    """Class C1/C3 + D1/D2/D4 + E1/E2:
+    - C1: is_absorbed_rv_enabled(kv_share_layer) == False even with GIGAKV_ABSORBED_RV=1
+    - D1: positional args to Attention.__init__ caught by bind_partial
+    - D2: logits_soft_cap / alibi_slopes / CROSS_ATTENTION downgraded to 'auto'
+    - D4: AttentionGroup.create_metadata_builders maps FP8_E4M3/FP8_E5M2
+    - E1/E2: Gemma-4 (D=256 Hk=8 + D=512 Hk=4) avoids 137x lcm(2208, 2192) blowup
+             in BOTH _compute_hybrid_effective_page_size AND _align_heterogeneous_kv_block_size."""
+    # C1: late-bound kv_sharing_target_layer_name beats GIGAKV_ABSORBED_RV=1
+    monkeypatch.setenv("GIGAKV_ABSORBED_RV", "1")
+    late_layer = SimpleNamespace(kv_sharing_target_layer_name="model.layers.0.self_attn")
+    assert vllm_ops.is_absorbed_rv_enabled(late_layer) is False
+    late_via_impl = SimpleNamespace(impl=SimpleNamespace(kv_sharing_target_layer_name="model.layers.0.self_attn"))
+    assert vllm_ops.is_absorbed_rv_enabled(late_via_impl) is False
+    monkeypatch.delenv("GIGAKV_ABSORBED_RV", raising=False)
+
+    # D1/D2/D4/E1/E2 with lightweight mocked vLLM modules
+    seen_pos_dtypes: list[object] = []
+    seen_sel_dtypes: list[object] = []
+    seen_mb_dtypes: list[object] = []
+    seen_hetero_bytes: list[int] = []
+
+    class _FakeAttention:
+        def __init__(
+            self, num_heads, head_size, scale, num_kv_heads=None,
+            alibi_slopes=None, cache_config=None, logits_soft_cap=None, attn_type="DECODER",
+        ):
+            seen_pos_dtypes.append(getattr(cache_config, "cache_dtype", None))
+
+    class _FakeEnumMember:
+        def __init__(self, name: str, path: str) -> None:
+            self.name = name
+            self._value_ = path
+
+        def get_path(self) -> str:
+            return self._value_
+
+    class _FakeEnum:
+        @classmethod
+        def register(cls, name: str, path: str):
+            m = _FakeEnumMember(name, path)
+            setattr(cls, name, m)
+            return m
+
+    class _FakeCudaPlatformBase:
+        @classmethod
+        def get_attn_backend_cls(cls, selected_backend, attn_selector_config, *args, **kwargs):
+            seen_sel_dtypes.append(attn_selector_config.kv_cache_dtype)
+            return selected_backend.get_path() if selected_backend is not None else "FLASH_ATTN"
+
+    class _FakePlatform:
+        @classmethod
+        def _align_heterogeneous_kv_block_size(cls, vllm_config, backend_cls):
+            probe = SimpleNamespace(num_head_slots=8, state_content_bytes=None, page_size_padded=None)
+            seen_hetero_bytes.append(int(backend_cls.customize_spec(probe).state_content_bytes))
+            return 64
+
+    class _FakeAttentionGroup:
+        def __init__(self, backend, layer_names, kv_cache_spec):
+            self.backend = backend
+            self.layer_names = layer_names
+            self.kv_cache_spec = kv_cache_spec
+
+        def create_metadata_builders(self, vllm_config, device):
+            seen_mb_dtypes.append(vllm_config.cache_config.cache_dtype)
+
+    @dataclass
+    class _FakeSpec:
+        block_size: int = 1
+        num_kv_heads: int = 8
+        head_size: int = 256
+        dtype: torch.dtype = torch.uint8
+        kv_quant_mode: object = None
+        state_content_bytes: int | None = None
+        page_size_padded: int | None = None
+
+        @property
+        def page_size_bytes(self) -> int:
+            if self.state_content_bytes is not None:
+                return int(self.block_size * self.num_kv_heads * self.state_content_bytes)
+            return int(self.block_size * self.num_kv_heads * self.head_size * 2 * self.dtype.itemsize)
+
+    class _FakeGiga4B4B:
+        @classmethod
+        def customize_spec(cls, spec):
+            ss = vllm_ops.slot_size(spec.head_size, "giga_4b4b", block_size=64)
+            return replace(spec, state_content_bytes=ss)
+
+    def _pkg(name: str):
+        m = types.ModuleType(name)
+        m.__path__ = []
+        return m
+
+    class _NullCtx:
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+
+    mods = {
+        "vllm": _pkg("vllm"),
+        "vllm.attention": _pkg("vllm.attention"),
+        "vllm.attention.layer": types.ModuleType("vllm.attention.layer"),
+        "vllm.config": _pkg("vllm.config"),
+        "vllm.config.vllm": types.ModuleType("vllm.config.vllm"),
+        "vllm.platforms": _pkg("vllm.platforms"),
+        "vllm.platforms.cuda": types.ModuleType("vllm.platforms.cuda"),
+        "vllm.platforms.interface": types.ModuleType("vllm.platforms.interface"),
+        "vllm.utils": _pkg("vllm.utils"),
+        "vllm.utils.torch_utils": types.ModuleType("vllm.utils.torch_utils"),
+        "vllm.v1": _pkg("vllm.v1"),
+        "vllm.v1.attention": _pkg("vllm.v1.attention"),
+        "vllm.v1.attention.backends": _pkg("vllm.v1.attention.backends"),
+        "vllm.v1.attention.backends.registry": types.ModuleType("vllm.v1.attention.backends.registry"),
+        "vllm.v1.kv_cache_interface": types.ModuleType("vllm.v1.kv_cache_interface"),
+        "vllm.v1.worker": _pkg("vllm.v1.worker"),
+        "vllm.v1.worker.utils": types.ModuleType("vllm.v1.worker.utils"),
+    }
+    mods["vllm.attention.layer"].Attention = _FakeAttention
+    mods["vllm.config.vllm"].set_current_vllm_config = lambda cfg: _NullCtx()
+    mods["vllm.platforms.cuda"].CudaPlatformBase = _FakeCudaPlatformBase
+    mods["vllm.platforms.interface"].Platform = _FakePlatform
+    mods["vllm.utils.torch_utils"].STR_DTYPE_TO_TORCH_DTYPE = {"fp8_e4m3": torch.float8_e4m3fn}
+    mods["vllm.v1.attention.backends.registry"].AttentionBackendEnum = _FakeEnum
+    mods["vllm.v1.kv_cache_interface"].AttentionSpec = _FakeSpec
+    mods["vllm.v1.kv_cache_interface"].get_kv_quant_mode = lambda dt: SimpleNamespace(name=str(dt).upper())
+    mods["vllm.v1.worker.utils"].AttentionGroup = _FakeAttentionGroup
+    for k, v in mods.items():
+        monkeypatch.setitem(sys.modules, k, v)
+
+    fake_vab = types.ModuleType("gigakv.vllm_attn_backend")
+    fake_vab.MANIFOLD_BACKEND_CLASSES = {"giga_4b4b": _FakeGiga4B4B}
+    monkeypatch.setitem(sys.modules, "gigakv.vllm_attn_backend", fake_vab)
+    monkeypatch.setattr(plugin, "have_vllm", lambda: True)
+    plugin.reset_registration()
+    try:
+        plugin.register(force=True)
+
+        # D1: POSITIONAL args to Attention.__init__ (alibi_slopes + cache_config passed positionally!)
+        cc = SimpleNamespace(cache_dtype="giga_4b4b")
+        _FakeAttention(8, 128, 0.1, 2, [0.5], cc)  # positional alibi_slopes & cache_config
+        assert seen_pos_dtypes[-1] == "auto"
+        assert cc.cache_dtype == "giga_4b4b"  # original untouched
+
+        # D2: logits_soft_cap, alibi_slopes, CROSS_ATTENTION downgrade selector to 'auto'
+        for sel in (
+            SimpleNamespace(kv_cache_dtype="giga_4b4b", logits_soft_cap=30.0),
+            SimpleNamespace(kv_cache_dtype="giga_4b4b", alibi_slopes=[0.25]),
+            SimpleNamespace(kv_cache_dtype="giga_4b4b", attn_type="CROSS_ATTENTION"),
+        ):
+            assert _FakeCudaPlatformBase.get_attn_backend_cls(None, sel) == "FLASH_ATTN"
+            assert seen_sel_dtypes[-1] == "auto"
+
+        # D4: AttentionGroup.create_metadata_builders maps FP8_PER_TENSOR -> fp8_e4m3 & FP8_E5M2 -> fp8_e5m2
+        fi_be = SimpleNamespace(get_name=lambda: "FLASHINFER", is_ssm=lambda: False)
+        vc_mb = SimpleNamespace(cache_config=SimpleNamespace(cache_dtype="giga_4b4b"))
+        g1 = _FakeAttentionGroup(fi_be, [], SimpleNamespace(kv_quant_mode=SimpleNamespace(name="FP8_PER_TENSOR")))
+        g2 = _FakeAttentionGroup(fi_be, [], SimpleNamespace(kv_quant_mode=SimpleNamespace(name="FP8_E5M2")))
+        g1.create_metadata_builders(vc_mb, "cpu")
+        g2.create_metadata_builders(vc_mb, "cpu")
+        assert seen_mb_dtypes == ["fp8_e4m3", "fp8_e5m2"]
+
+        # E1/E2: Gemma-4 (D=256 Hk=8 -> 2208 B/t + D=512 Hk=4 -> 2192 B/t) avoids 137x lcm(2208, 2192) = 302496!
+        gemma4_vc = SimpleNamespace(
+            cache_config=SimpleNamespace(cache_dtype="giga_4b4b"),
+            parallel_config=SimpleNamespace(tensor_parallel_size=1),
+            speculative_config=None,
+            model_config=SimpleNamespace(
+                use_mla=False,
+                dtype=torch.bfloat16,
+                get_num_kv_heads=lambda pc: 8,
+                get_head_size=lambda: 256,
+                hf_text_config=SimpleNamespace(
+                    global_head_dim=512, num_global_key_value_heads=4
+                ),
+            ),
+        )
+        eff_g4 = plugin._compute_hybrid_effective_page_size(gemma4_vc, "giga_4b4b", _FakeGiga4B4B)
+        assert eff_g4 == 2208, f"Expected B_max=2208 (<0.8% pad), got {eff_g4} (lcm blowup!)"
+        _FakePlatform._align_heterogeneous_kv_block_size(gemma4_vc, _FakeGiga4B4B)
+        assert seen_hetero_bytes == [2208]
     finally:
         plugin.reset_registration()
