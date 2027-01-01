@@ -50,7 +50,7 @@ Reproduce locally with pinned Docker targets (`:vllm-0.20.2` and `:vllm-latest`)
 
 ```bash
 docker build --target vllm-0.20.2 -t gigakv:vllm-0.20.2 .
-docker run --gpus all --rm gigakv:vllm-0.20.2 bash benchmarks/repro_redhat.sh
+docker run --gpus all --ipc=host --rm --entrypoint bash gigakv:vllm-0.20.2 /opt/gigakv/benchmarks/repro_redhat.sh
 ```
 
 ## When to Stick With BF16 or FP8
