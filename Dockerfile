@@ -47,7 +47,7 @@ RUN set -eux; \
             vllm; \
     fi; \
     if [ "${GIGAKV_PIP_SOURCE}" = "pypi" ]; then \
-        pip install --no-cache-dir --no-deps "gigakv[vllm]==0.5.1"; \
+        pip install --no-cache-dir --no-deps "gigakv[vllm]==0.5.2"; \
     else \
         pip install --no-cache-dir --no-deps "${GIGAKV_PIP_SOURCE}[vllm]"; \
     fi; \
@@ -73,7 +73,7 @@ COPY . /opt/gigakv
 
 RUN set -eux; \
     if [ "${GIGAKV_PIP_SOURCE}" = "pypi" ]; then \
-        pip install --no-cache-dir --no-deps "gigakv[vllm]==0.5.1"; \
+        pip install --no-cache-dir --no-deps "gigakv[vllm]==0.5.2"; \
     else \
         pip install --no-cache-dir --no-deps "${GIGAKV_PIP_SOURCE}[vllm]"; \
     fi; \

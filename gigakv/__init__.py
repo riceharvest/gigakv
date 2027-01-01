@@ -28,7 +28,7 @@ from typing import Any, Dict
 from .layout import PRESETS, ManifoldKVConfig
 
 #: Package version; keep in sync with `pyproject.toml`.
-__version__ = "0.5.1"
+__version__ = "0.5.2"
 
 #: Convenience: the headline preset (`giga_5b5b` when registered, else legacy headline).
 DEFAULT_PRESET = "giga_5b5b" if "giga_5b5b" in PRESETS else "manifold_4b2b"

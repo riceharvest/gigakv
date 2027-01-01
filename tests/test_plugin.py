@@ -518,7 +518,7 @@ def test_pyproject_metadata():
 
     project = meta["project"]
     assert project["name"] == "gigakv"
-    assert project["version"] == "0.5.1"
+    assert project["version"] == "0.5.2"
     license_field = project["license"]
     assert (license_field == "Apache-2.0") or (license_field.get("text") == "Apache-2.0")
     assert ">=3.10" in project["requires-python"]
@@ -536,7 +536,7 @@ def test_pyproject_metadata():
 def test_package_is_the_root_package():
     # Guards against the stale vllm_pr/ v1 prototype being imported by mistake.
     assert Path(manifold_kv.__file__).parent == REPO_ROOT / "manifold_kv"
-    assert manifold_kv.__version__ == "0.5.1"
+    assert manifold_kv.__version__ == "0.5.2"
     assert manifold_kv.DEFAULT_PRESET == DEFAULT_HEADLINE
     assert manifold_kv.preset(HEADLINE) is PRESETS[HEADLINE]
     assert manifold_kv.preset(DEFAULT_HEADLINE) is PRESETS[DEFAULT_HEADLINE]

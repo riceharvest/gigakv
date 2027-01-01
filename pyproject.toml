@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gigakv"
-version = "0.5.1"
+version = "0.5.2"
 description = "GigaKV: training-free 2-5 bit paged KV-cache compression for stock vLLM V1 (giga_4b4b, giga_5b5b, FP8-MMA decode, absorbed value rotation, and full manifold_kv compatibility)"
 readme = "README.md"
 requires-python = ">=3.10"
