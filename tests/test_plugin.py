@@ -977,19 +977,41 @@ def test_gemma4_triton_attn_override_and_explicit_backend_preserved(monkeypatch)
     assert _FakeCudaPlatformBase.get_attn_backend_cls(
         _FakeEnum.MANIFOLD_4B4B, sel_4b
     ).endswith("Manifold4B4BBackend")
+    assert _FakeXPUPlatformBase.get_attn_backend_cls(
+        _FakeEnum.MANIFOLD_4B4B, sel_4b
+    ).endswith("Manifold4B4BBackend")
     assert _FakeCudaPlatformBase.get_attn_backend_cls(
         _FakeEnum.FLASH_ATTN, sel_4b
     ) == "vllm.FlashAttentionBackend"
 
-    # 4. Gemma4Config & EmbeddingGemma2ModelConfig hooks route manifold_4b4b directly
-    #    without forcing TRITON_ATTN, while still running non-backend config updates!
+    # 3b. Non-causal (DFlash) and encoder layers must NOT route to Manifold!
+    sel_non_causal = types.SimpleNamespace(
+        kv_cache_dtype="manifold_4b4b", use_mla=False, use_non_causal=True
+    )
+    sel_enc = types.SimpleNamespace(
+        kv_cache_dtype="manifold_4b4b", use_mla=False, attn_type="ENCODER_ONLY"
+    )
+    assert _FakeCudaPlatformBase.get_attn_backend_cls(
+        None, sel_non_causal
+    ) == "FLASH_ATTN"
+    assert _FakeCudaPlatformBase.get_attn_backend_cls(
+        _FakeEnum.TRITON_ATTN, sel_non_causal
+    ) == "vllm.TritonAttentionBackend"
+    assert _FakeCudaPlatformBase.get_attn_backend_cls(
+        None, sel_enc
+    ) == "FLASH_ATTN"
+
+    # 4. Gemma4Config & EmbeddingGemma2ModelConfig are NOT mutated to dynamically-
+    #    registered MANIFOLD_* enums (keeps VllmConfig picklable across spawn, and
+    #    preserves skip-layers / separate drafters). Per-layer platform routing above
+    #    handles TRITON_ATTN -> MANIFOLD_* for manifold_* layers only.
     g4_cfg = types.SimpleNamespace(
         cache_config=types.SimpleNamespace(cache_dtype="manifold_4b4b"),
         attention_config=types.SimpleNamespace(backend=None),
         model_config=types.SimpleNamespace(use_mla=False, max_model_len=32768),
     )
     _FakeGemma4Config.verify_and_update_config(g4_cfg)
-    assert g4_cfg.attention_config.backend is _FakeEnum.MANIFOLD_4B4B
+    assert g4_cfg.attention_config.backend is _FakeEnum.TRITON_ATTN
 
     eg2_cfg = types.SimpleNamespace(
         cache_config=types.SimpleNamespace(cache_dtype="manifold_4b4b"),
@@ -997,7 +1019,7 @@ def test_gemma4_triton_attn_override_and_explicit_backend_preserved(monkeypatch)
         model_config=types.SimpleNamespace(use_mla=False, max_model_len=32768),
     )
     _FakeEmbeddingGemma2ModelConfig.verify_and_update_config(eg2_cfg)
-    assert eg2_cfg.attention_config.backend is _FakeEnum.MANIFOLD_4B4B
+    assert eg2_cfg.attention_config.backend is _FakeEnum.TRITON_ATTN
     assert eg2_cfg.model_config.max_model_len == 8192
 
     # Non-manifold Gemma-4 config still selects TRITON_ATTN as stock vLLM expects
@@ -1008,3 +1030,534 @@ def test_gemma4_triton_attn_override_and_explicit_backend_preserved(monkeypatch)
     )
     _FakeGemma4Config.verify_and_update_config(g4_auto)
     assert g4_auto.attention_config.backend is _FakeEnum.TRITON_ATTN
+
+
+def _spawn_unpickle_enum_worker(payload: bytes) -> dict:
+    """Fresh spawned child target: unpickles AttentionBackendEnum.MANIFOLD_4B4B
+    BEFORE load_general_plugins() runs, verifies zero CUDA init, and re-pickles
+    for a nested 2nd-hop spawn boundary."""
+    import pickle
+    import torch
+
+    member = pickle.loads(payload)
+    cuda_init_after = bool(torch.cuda.is_initialized())
+    # Nested re-pickle before load_general_plugins() must still use custom reducer
+    repickled = pickle.dumps(member, protocol=pickle.HIGHEST_PROTOCOL)
+    member2 = pickle.loads(repickled)
+    # Subsequent plugin registration must be idempotent
+    import manifold_kv.plugin as _plugin
+
+    res = _plugin.register(force=True)
+    return {
+        "name": member.name,
+        "value": member.value,
+        "same_after_repickle": member2 is member,
+        "cuda_init_after": cuda_init_after,
+        "reg_ok": res.ok,
+    }
+
+
+def test_unpickle_manifold_backend_enum_allowlist_and_spawn():
+    """Issue #1 / #1b: allowlist rejects non-Manifold paths, and real spawn
+    child unpickles MANIFOLD_4B4B across protocols 0..5 before plugin load."""
+    with pytest.raises(ValueError, match="refusing to unpickle"):
+        plugin._unpickle_manifold_backend_enum("FLASH_ATTN", "os.system")
+    with pytest.raises(ValueError, match="refusing to unpickle"):
+        plugin._unpickle_manifold_backend_enum("MANIFOLD_4B4B", "evil.Backend")
+
+    try:
+        import vllm.v1.attention.backends.registry as reg_mod
+    except Exception:
+        pytest.skip("vllm not installed in this venv")
+
+    import multiprocessing
+    import pickle
+
+    plugin.register(force=True)
+    enum_cls = reg_mod.AttentionBackendEnum
+    if hasattr(enum_cls, "MANIFOLD_KV"):
+        pytest.skip("in-tree PR #72859 MANIFOLD_KV present")
+    member = enum_cls.MANIFOLD_4B4B
+
+    # Verify all pickle protocols 0..HIGHEST use our top-level unpickler
+    for proto in range(pickle.HIGHEST_PROTOCOL + 1):
+        data = pickle.dumps(member, protocol=proto)
+        assert b"_unpickle_manifold_backend_enum" in data
+        assert pickle.loads(data) is member
+        # Built-in enum still pickles normally
+        fa_data = pickle.dumps(enum_cls.FLASH_ATTN, protocol=proto)
+        assert b"_unpickle_manifold_backend_enum" not in fa_data
+        assert pickle.loads(fa_data) is enum_cls.FLASH_ATTN
+
+    # Real multiprocessing.get_context("spawn") child before load_general_plugins()
+    ctx = multiprocessing.get_context("spawn")
+    payload = pickle.dumps(member, protocol=pickle.HIGHEST_PROTOCOL)
+    with ctx.Pool(1) as pool:
+        info = pool.apply(_spawn_unpickle_enum_worker, (payload,))
+    assert info["name"] == "MANIFOLD_4B4B"
+    assert info["value"].endswith("Manifold4B4BBackend")
+    assert info["same_after_repickle"] is True
+    assert info["cuda_init_after"] is False
+    assert info["reg_ok"] is True
+
+
+def test_hybrid_dflash_alignment_no_coprime_blowup():
+    """Issue #2B / #4: B_max hybrid alignment prevents 70-140x coprime LCM
+    blowup on GDN hybrids + separate DFlash drafter, keeps draft contiguous,
+    preserves block_stride % ratio == 0, and preserves LFM3-1.7B same-dtype."""
+    import math
+    import torch
+    from manifold_kv.vllm_ops import slot_size
+
+    try:
+        from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode
+        from manifold_kv.vllm_attn_backend import MANIFOLD_BACKEND_CLASSES
+    except Exception:
+        pytest.skip("vllm not installed in this venv")
+
+    mkv_cls = MANIFOLD_BACKEND_CLASSES["manifold_4b4b"]
+
+    def _make_cfg(hkt, dt, hkd, dd, spec_dtype, non_causal=False):
+        target_mc = types.SimpleNamespace(
+            dtype=torch.bfloat16,
+            use_mla=False,
+            get_num_kv_heads=lambda pc: hkt,
+            get_head_size=lambda: dt,
+        )
+        draft_hf = types.SimpleNamespace(
+            layer_types=["full_attention"] * 5,
+            is_causal=not non_causal,
+        )
+        draft_mc = types.SimpleNamespace(
+            dtype=torch.bfloat16,
+            use_mla=False,
+            hf_config=draft_hf,
+            get_num_kv_heads=lambda pc: hkd,
+            get_head_size=lambda: dd,
+        )
+        return types.SimpleNamespace(
+            model_config=target_mc,
+            parallel_config=types.SimpleNamespace(),
+            cache_config=types.SimpleNamespace(cache_dtype="manifold_4b4b", block_size=64),
+            speculative_config=types.SimpleNamespace(
+                draft_model_config=draft_mc,
+                draft_parallel_config=None,
+                kv_cache_dtype=spec_dtype,
+            ),
+        )
+
+    def _cdiv(a, b):
+        return (a + b - 1) // b
+
+    cases = [
+        # (name, hkt, dt, hkd, dd, mamba_page, spec_dtype, expected_d1)
+        ("Qwen3.5-2B-auto", 2, 256, 4, 128, 1_085_440, "auto", 4 * 128 * 4),
+        ("Qwen3.5-2B-fp8", 2, 256, 4, 128, 1_085_440, "fp8", 4 * 128 * 2),
+        ("Ornith-9B-auto", 4, 256, 8, 128, 2_146_304, "auto", 8 * 128 * 4),
+        ("Ornith-9B-fp8", 4, 256, 8, 128, 2_146_304, "fp8", 8 * 128 * 2),
+        ("Qwen3.8-27B-auto", 4, 256, 8, 128, 3_207_168, "auto", 8 * 128 * 4),
+        ("Qwen3.8-27B-fp8", 4, 256, 8, 128, 3_207_168, "fp8", 8 * 128 * 2),
+    ]
+    for name, hkt, dt, hkd, dd, mamba_page, spec_dt, d1_exp in cases:
+        cfg = _make_cfg(hkt, dt, hkd, dd, spec_dt)
+        eff_a1 = plugin._compute_hybrid_effective_page_size(cfg, "manifold_4b4b", mkv_cls)
+        t1 = hkt * slot_size(dt, "manifold_4b4b", block_size=64)
+        assert eff_a1 == max(t1, d1_exp), f"{name}: got eff_a1={eff_a1}"
+
+        # Proxy returns exact eff_a1 for both target & draft 1-token probes
+        proxy = plugin._make_fixed_page_backend_proxy(mkv_cls, eff_a1)
+        t_probe = AttentionSpec(
+            block_size=1, num_kv_heads=hkt, head_size=dt, dtype=torch.uint8,
+            kv_quant_mode=KVQuantMode.CUSTOM,
+        )
+        d_probe = AttentionSpec(
+            block_size=1, num_kv_heads=hkd, head_size=dd, dtype=torch.uint8,
+            kv_quant_mode=KVQuantMode.CUSTOM,
+        )
+        assert proxy.customize_spec(t_probe).page_size_bytes == eff_a1
+        assert proxy.customize_spec(d_probe).page_size_bytes == eff_a1
+
+        # Simulate _align_hybrid_block_size + unify_kv_cache_spec_page_size
+        init_bs = 64 * _cdiv(mamba_page, 64 * eff_a1)
+        assert init_bs >= 320, f"{name}: block_size collapsed to {init_bs}"
+        mpad = init_bs * eff_a1
+        d_page = init_bs * d1_exp
+        assert mpad == d_page, f"{name}: draft must have zero padding (mpad={mpad}, d_page={d_page})"
+        # Splitting into kernel_block_size=64 keeps block_stride % ratio == 0
+        ratio = init_bs // 64
+        assert mpad % ratio == 0
+        # Mamba page stays close to mamba_page (never 4.95 MiB coprime blowup!)
+        assert mpad < mamba_page + 64 * eff_a1
+
+    # LFM3-1.7B same-dtype (Dt=128, Dd=128, Hkt=4, Hkd=8): exact 2x LCM preserved
+    lfm_cfg = _make_cfg(4, 128, 8, 128, None, non_causal=False)
+    lfm_a1 = plugin._compute_hybrid_effective_page_size(lfm_cfg, "manifold_4b4b", mkv_cls)
+    ss128 = slot_size(128, "manifold_4b4b", block_size=64)
+    assert lfm_a1 == math.lcm(4 * ss128, 8 * ss128) == 8 * ss128
+
+
+def test_align_heterogeneous_kv_block_size_hook_skip_layer0(monkeypatch):
+    """Issue #6: Platform._align_heterogeneous_kv_block_size swaps non-Manifold
+    backend_classes[0] (when layer 0 is skipped) to Manifold backend."""
+    seen = {}
+
+    class _FakePlat:
+        @classmethod
+        def _align_hybrid_block_size(cls, vllm_config, backend_cls):
+            return backend_cls
+
+        @classmethod
+        def _align_heterogeneous_kv_block_size(cls, vllm_config, backend_cls):
+            seen["backend_cls"] = backend_cls
+            return backend_cls
+
+    class _FakeEnum:
+        _members = {}
+
+        @classmethod
+        def register(cls, name, val):
+            m = types.SimpleNamespace(name=name, _name_=name, _value_=val, get_path=lambda: val)
+            setattr(cls, name, m)
+            cls._members[name] = m
+            return m
+
+    class _FakeFA:
+        pass
+
+    vllm_pkg = types.ModuleType("vllm")
+    vllm_pkg.__path__ = []
+    cfg_pkg = types.ModuleType("vllm.config")
+    cfg_pkg.__path__ = []
+    cache_mod = types.ModuleType("vllm.config.cache")
+    cache_mod.register_kv_cache_dtype = lambda name, handler: None
+    cache_mod.KVQuantMode = types.SimpleNamespace(CUSTOM=15)
+    v1_pkg = types.ModuleType("vllm.v1")
+    v1_pkg.__path__ = []
+    attn_pkg = types.ModuleType("vllm.v1.attention")
+    attn_pkg.__path__ = []
+    backends_pkg = types.ModuleType("vllm.v1.attention.backends")
+    backends_pkg.__path__ = []
+    reg_mod = types.ModuleType("vllm.v1.attention.backends.registry")
+    reg_mod.AttentionBackendEnum = _FakeEnum
+    plat_pkg = types.ModuleType("vllm.platforms")
+    plat_pkg.__path__ = []
+    iface_mod = types.ModuleType("vllm.platforms.interface")
+    iface_mod.Platform = _FakePlat
+
+    for name, mod in {
+        "vllm": vllm_pkg,
+        "vllm.config": cfg_pkg,
+        "vllm.config.cache": cache_mod,
+        "vllm.v1": v1_pkg,
+        "vllm.v1.attention": attn_pkg,
+        "vllm.v1.attention.backends": backends_pkg,
+        "vllm.v1.attention.backends.registry": reg_mod,
+        "vllm.platforms": plat_pkg,
+        "vllm.platforms.interface": iface_mod,
+    }.items():
+        monkeypatch.setitem(sys.modules, name, mod)
+    monkeypatch.setattr(plugin, "have_vllm", lambda: True)
+    # Provide a fake MANIFOLD_BACKEND_CLASSES so this test runs with or without real vLLM
+    fake_mkv_backend = type("FakeManifold4B4BBackend", (), {})
+    fake_vab = types.ModuleType("manifold_kv.vllm_attn_backend")
+    fake_vab.MANIFOLD_BACKEND_CLASSES = {"manifold_4b4b": fake_mkv_backend}
+    monkeypatch.setitem(sys.modules, "manifold_kv.vllm_attn_backend", fake_vab)
+
+    res = plugin.register(force=True)
+    assert res.ok
+    cfg = types.SimpleNamespace(
+        cache_config=types.SimpleNamespace(cache_dtype="manifold_4b4b"),
+        model_config=types.SimpleNamespace(use_mla=False),
+    )
+    _FakePlat._align_heterogeneous_kv_block_size(cfg, _FakeFA)
+    assert seen["backend_cls"] is fake_mkv_backend
+
+    # Non-manifold dtype preserves original backend_cls untouched
+    cfg_auto = types.SimpleNamespace(
+        cache_config=types.SimpleNamespace(cache_dtype="auto"),
+        model_config=types.SimpleNamespace(use_mla=False),
+    )
+    _FakePlat._align_heterogeneous_kv_block_size(cfg_auto, _FakeFA)
+    assert seen["backend_cls"] is _FakeFA
+
+
+def test_metadata_builder_dtype_isolation_hook(monkeypatch):
+    """Issue #5 / #5b: AttentionGroup.create_metadata_builders isolates per-layer
+    cache_dtype for FlashInfer (fp8) & FlashAttention (auto) while preserving
+    kv_cache_layout and keeping Manifold groups untouched."""
+    observed = []
+
+    class _FakeAttentionGroup:
+        def __init__(self, backend, layer_names, kv_cache_spec):
+            self.backend = backend
+            self.layer_names = layer_names
+            self.kv_cache_spec = kv_cache_spec
+
+        def create_metadata_builders(self, vllm_config, device, *args, **kwargs):
+            observed.append((
+                self.backend.get_name(),
+                vllm_config.cache_config.cache_dtype,
+                vllm_config.cache_config.kv_cache_layout,
+            ))
+
+    class _FakeFI:
+        @staticmethod
+        def get_name():
+            return "FLASHINFER"
+
+        @staticmethod
+        def is_ssm():
+            return False
+
+    class _FakeFA:
+        @staticmethod
+        def get_name():
+            return "FLASH_ATTN"
+
+        @staticmethod
+        def is_ssm():
+            return False
+
+    class _FakeMKV:
+        @staticmethod
+        def get_name():
+            return "MANIFOLD_KV"
+
+        @staticmethod
+        def is_ssm():
+            return False
+
+    worker_utils = types.ModuleType("vllm.v1.worker.utils")
+    worker_utils.AttentionGroup = _FakeAttentionGroup
+    backends_utils = types.ModuleType("vllm.v1.attention.backends.utils")
+    backends_utils.get_kv_cache_dtype_from_layers = (
+        lambda cfg, names: "fp8_e4m3" if "draft.0" in names else None
+    )
+    monkeypatch.setitem(sys.modules, "vllm.v1.worker.utils", worker_utils)
+    monkeypatch.setitem(sys.modules, "vllm.v1.attention.backends.utils", backends_utils)
+
+    plugin._install_metadata_builder_dtype_hook()
+    vc = types.SimpleNamespace(
+        cache_config=types.SimpleNamespace(
+            cache_dtype="manifold_4b4b", kv_cache_layout="LBNHC"
+        )
+    )
+
+    g_fi = _FakeAttentionGroup(
+        _FakeFI, ["draft.0"], types.SimpleNamespace(kv_quant_mode=types.SimpleNamespace(name="FP8_PER_TENSOR"))
+    )
+    g_fa = _FakeAttentionGroup(
+        _FakeFA, ["skip.0"], types.SimpleNamespace(kv_quant_mode=types.SimpleNamespace(name="NONE"))
+    )
+    g_mkv = _FakeAttentionGroup(
+        _FakeMKV, ["target.0"], types.SimpleNamespace(kv_quant_mode=types.SimpleNamespace(name="CUSTOM"))
+    )
+    g_fi.create_metadata_builders(vc, "cpu")
+    g_fa.create_metadata_builders(vc, "cpu")
+    g_mkv.create_metadata_builders(vc, "cpu")
+
+    assert observed == [
+        ("FLASHINFER", "fp8_e4m3", "LBNHC"),
+        ("FLASH_ATTN", "auto", "LBNHC"),
+        ("MANIFOLD_KV", "manifold_4b4b", "LBNHC"),
+    ]
+    # Original engine-wide vllm_config is never mutated
+    assert vc.cache_config.cache_dtype == "manifold_4b4b"
+
+
+def test_dflash_non_causal_hook_defaults_to_auto(monkeypatch):
+    """Issue #2A: non-causal DFlash defaults to cache_dtype='auto' when
+    speculative_config.kv_cache_dtype is None, preserving explicit overrides."""
+    seen_dtypes = []
+
+    def _fake_load_dflash(target_model, vllm_config):
+        seen_dtypes.append(vllm_config.cache_config.cache_dtype)
+        return "draft_model"
+
+    class _FakeDFlashSpeculator:
+        def __init__(self, vllm_config):
+            self.vllm_config = vllm_config
+
+        def load_draft_model(self, target_model, target_attn_layer_names):
+            return dflash_spec_mod.load_dflash_model(target_model, self.vllm_config)
+
+    q3d_mod = types.ModuleType("vllm.model_executor.models.qwen3_dflash")
+    q3d_mod.dflash_has_any_non_causal = lambda hf: bool(getattr(hf, "non_causal", False))
+    dflash_utils_mod = types.ModuleType("vllm.v1.worker.gpu.spec_decode.dflash.utils")
+    dflash_utils_mod.load_dflash_model = _fake_load_dflash
+    dflash_spec_mod = types.ModuleType("vllm.v1.worker.gpu.spec_decode.dflash.speculator")
+    dflash_spec_mod.load_dflash_model = _fake_load_dflash
+    dflash_spec_mod.DFlashSpeculator = _FakeDFlashSpeculator
+
+    for name, mod in {
+        "vllm.model_executor.models.qwen3_dflash": q3d_mod,
+        "vllm.v1.worker.gpu.spec_decode.dflash.utils": dflash_utils_mod,
+        "vllm.v1.worker.gpu.spec_decode.dflash.speculator": dflash_spec_mod,
+    }.items():
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    plugin._install_dflash_non_causal_hook()
+
+    # 1. Target manifold_4b4b + DFlash non_causal + kv_cache_dtype=None -> "auto"
+    vc = types.SimpleNamespace(
+        cache_config=types.SimpleNamespace(cache_dtype="manifold_4b4b"),
+        speculative_config=types.SimpleNamespace(
+            kv_cache_dtype=None,
+            draft_model_config=types.SimpleNamespace(
+                hf_config=types.SimpleNamespace(non_causal=True)
+            ),
+        ),
+    )
+    spec = _FakeDFlashSpeculator(vc)
+    assert spec.load_draft_model(None, set()) == "draft_model"
+    assert seen_dtypes[-1] == "auto"
+    assert spec.vllm_config.cache_config.cache_dtype == "manifold_4b4b"
+
+    # 2. Explicit speculative_config.kv_cache_dtype="fp8" -> untouched (target stays manifold_4b4b)
+    vc_fp8 = types.SimpleNamespace(
+        cache_config=types.SimpleNamespace(cache_dtype="manifold_4b4b"),
+        speculative_config=types.SimpleNamespace(
+            kv_cache_dtype="fp8",
+            draft_model_config=types.SimpleNamespace(
+                hf_config=types.SimpleNamespace(non_causal=True)
+            ),
+        ),
+    )
+    spec_fp8 = _FakeDFlashSpeculator(vc_fp8)
+    spec_fp8.load_draft_model(None, set())
+    assert seen_dtypes[-1] == "manifold_4b4b"
+
+
+def test_load_model_hook_skips_non_manifold_layers_and_vlm_hybrid(monkeypatch):
+    """#H4 + MTP BUG-1: _wrap_load_model attaches _mkv_* ONLY to manifold_* layers
+    and resolves VLM config.text_config for hybrid detection."""
+    import torch
+    import torch.nn as nn
+
+    class _Norm(nn.Module):
+        def __init__(self, d):
+            super().__init__()
+            self.weight = nn.Parameter(torch.ones(d))
+
+    class _AttnLayer(nn.Module):
+        def __init__(self, d, kv_dtype):
+            super().__init__()
+            self.head_size = d
+            self.num_heads = 4
+            self.num_kv_heads = 2
+            self.kv_cache_dtype = kv_dtype
+
+    class _Block(nn.Module):
+        def __init__(self, d, kv_dtype):
+            super().__init__()
+            self.attn = _AttnLayer(d, kv_dtype)
+            self.q_norm = _Norm(d)
+            self.k_norm = _Norm(d)
+
+    class _FakeVLM(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = types.SimpleNamespace(
+                model_type="qwen3_5",
+                text_config=types.SimpleNamespace(
+                    layer_types=["linear_attention", "full_attention"],
+                    partial_rotary_factor=0.25,
+                    rope_parameters={"rope_theta": 1e7, "mrope_interleaved": True, "mrope_section": [11, 11, 10]},
+                ),
+            )
+            self.absorbed_manifold_rv = True
+            self.target_mkv = _Block(64, "manifold_4b4b")
+            self.skip_auto = _Block(64, "auto")
+            self.draft_fp8 = _Block(64, "fp8")
+
+    class _FakeBaseLoader:
+        def load_model(self, vllm_config, model_config):
+            return _FakeVLM()
+
+    class _FakeEnum:
+        @classmethod
+        def register(cls, name, val):
+            m = types.SimpleNamespace(name=name, _name_=name, _value_=val, get_path=lambda: val)
+            setattr(cls, name, m)
+            return m
+
+    vllm_pkg = types.ModuleType("vllm")
+    vllm_pkg.__path__ = []
+    cfg_pkg = types.ModuleType("vllm.config")
+    cfg_pkg.__path__ = []
+    cache_mod = types.ModuleType("vllm.config.cache")
+    cache_mod.register_kv_cache_dtype = lambda name, handler: None
+    cache_mod.KVQuantMode = types.SimpleNamespace(CUSTOM=15)
+    v1_pkg = types.ModuleType("vllm.v1")
+    v1_pkg.__path__ = []
+    attn_pkg = types.ModuleType("vllm.v1.attention")
+    attn_pkg.__path__ = []
+    backends_pkg = types.ModuleType("vllm.v1.attention.backends")
+    backends_pkg.__path__ = []
+    reg_mod = types.ModuleType("vllm.v1.attention.backends.registry")
+    reg_mod.AttentionBackendEnum = _FakeEnum
+    me_pkg = types.ModuleType("vllm.model_executor")
+    me_pkg.__path__ = []
+    ml_pkg = types.ModuleType("vllm.model_executor.model_loader")
+    ml_pkg.__path__ = []
+    base_loader_mod = types.ModuleType("vllm.model_executor.model_loader.base_loader")
+    base_loader_mod.BaseModelLoader = _FakeBaseLoader
+
+    for name, mod in {
+        "vllm": vllm_pkg,
+        "vllm.config": cfg_pkg,
+        "vllm.config.cache": cache_mod,
+        "vllm.v1": v1_pkg,
+        "vllm.v1.attention": attn_pkg,
+        "vllm.v1.attention.backends": backends_pkg,
+        "vllm.v1.attention.backends.registry": reg_mod,
+        "vllm.model_executor": me_pkg,
+        "vllm.model_executor.model_loader": ml_pkg,
+        "vllm.model_executor.model_loader.base_loader": base_loader_mod,
+    }.items():
+        monkeypatch.setitem(sys.modules, name, mod)
+    monkeypatch.setattr(plugin, "have_vllm", lambda: True)
+
+    res = plugin.register(force=True)
+    assert res.ok
+    vc = types.SimpleNamespace(
+        cache_config=types.SimpleNamespace(cache_dtype="manifold_4b4b", block_size=64),
+    )
+    model = _FakeBaseLoader().load_model(vc, None)
+
+    # Manifold layer gets QK-norm, RoPE, hybrid flag, absorbed_rv
+    assert hasattr(model.target_mkv.attn, "_mkv_qk_norm")
+    assert getattr(model.target_mkv.attn, "_mkv_is_hybrid", False) is True
+    assert getattr(model.target_mkv.attn, "_mkv_absorbed_rv", False) is True
+    assert model.target_mkv.attn._mkv_qk_norm[2] == 16  # 64 * 0.25 partial_rotary_factor
+
+    # Non-Manifold layers (skip-layer & fp8 drafter) have ZERO _mkv_* attrs!
+    for non_mkv_attn in (model.skip_auto.attn, model.draft_fp8.attn):
+        leaked = [k for k in vars(non_mkv_attn) if k.startswith("_mkv_")]
+        assert leaked == [], f"leaked _mkv_* attrs on non-Manifold layer: {leaked}"
+
+
+def test_serve_default_kv_budget_never_calls_torch_cuda_mem_get_info(monkeypatch):
+    """Issue #7: serve._default_kv_budget_gib never initializes CUDA in process 0."""
+    import torch
+    from manifold_kv import serve
+
+    def _forbid_cuda(*args, **kwargs):
+        raise AssertionError("torch.cuda.mem_get_info must not be called in launcher")
+
+    monkeypatch.setattr(torch.cuda, "mem_get_info", _forbid_cuda)
+
+    # 1. With mocked pynvml
+    fake_pynvml = types.SimpleNamespace(
+        nvmlInit=lambda: None,
+        nvmlDeviceGetHandleByIndex=lambda idx: f"h{idx}",
+        nvmlDeviceGetMemoryInfo=lambda h: types.SimpleNamespace(free=24 * (1024**3)),
+        nvmlShutdown=lambda: None,
+    )
+    monkeypatch.setitem(sys.modules, "pynvml", fake_pynvml)
+    assert serve._default_kv_budget_gib(None) == 18.0
+
+    # 2. Without pynvml -> falls back cleanly to 16.0 GiB without calling torch.cuda
+    monkeypatch.setitem(sys.modules, "pynvml", None)
+    assert serve._default_kv_budget_gib(None) == 16.0
+    assert serve._default_kv_budget_gib(12.5) == 12.5

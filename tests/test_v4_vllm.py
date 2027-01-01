@@ -1138,9 +1138,16 @@ def test_vllm_attn_backend_uniform_batch_p16_and_asymmetric_specs(monkeypatch):
     mods["vllm.v1.kv_cache_interface"].AttentionSpec = _FakeAttentionSpec
     mods["vllm.v1.kv_cache_interface"].KVCacheSpec = object
 
+    import manifold_kv as _mkv_pkg
+
+    had_vab_attr = hasattr(_mkv_pkg, "vllm_attn_backend")
     for k, v in mods.items():
         monkeypatch.setitem(sys.modules, k, v)
     monkeypatch.delitem(sys.modules, "manifold_kv.vllm_attn_backend", raising=False)
+    monkeypatch.setitem(sys.modules, "manifold_kv.vllm_attn_backend", None)
+    sys.modules.pop("manifold_kv.vllm_attn_backend", None)
+    if not had_vab_attr:
+        monkeypatch.setattr(_mkv_pkg, "vllm_attn_backend", None, raising=False)
     vab = importlib.import_module("manifold_kv.vllm_attn_backend")
 
     # 1. P=16 Anchor-Page get_preferred_block_size
@@ -1150,17 +1157,18 @@ def test_vllm_attn_backend_uniform_batch_p16_and_asymmetric_specs(monkeypatch):
     monkeypatch.setenv("VLLM_MANIFOLD_ANCHOR_PAGE_16", "1")
     assert vab.Manifold4BS4D2BBackend.get_preferred_block_size(16) == 16
 
-    # 2. Asymmetric 4b_s4d2b customize_spec under spec decode keeps BlockPool tails ACTIVE!
+    # 2. Asymmetric 4b_s4d2b customize_spec under P=16 & spec decode allocates 0 extra tail blocks
+    #    (P=16 stores directly via anchor_dc_slab; stock spec-decode avoids unhooked tail split-brain).
     spec16 = _FakeAttentionSpec(block_size=16, num_kv_heads=4, head_size=128, dtype=torch.uint8)
     out16 = vab.Manifold4BS4D2BBackend.customize_spec(spec16)
     assert out16.state_content_bytes == anchor_page_slot_size(128, "manifold_4b_s4d2b", page_size=16)
-    assert out16.extra_blocks_per_req > 0  # 2-page commit tail ring active under spec decode!
+    assert out16.extra_blocks_per_req == 0
 
     # 3. Speculative decode CUDA graph support upgraded to UNIFORM_BATCH!
     cg_sup = vab.ManifoldAttentionMetadataBuilder.get_cudagraph_support(fake_cfg, out16)
     assert cg_sup == _FakeCGSupport.UNIFORM_BATCH
 
-    # 4. Metadata builder keeps local 2-page commit tail ring active under spec decode
+    # 4. Metadata builder disables local tail under spec decode / P=16 (zero split-brain)
     vllm_cfg = types.SimpleNamespace(
         scheduler_config=types.SimpleNamespace(max_num_seqs=16, enable_chunked_prefill=False),
         cache_config=types.SimpleNamespace(enable_prefix_caching=True, block_size=16),
@@ -1171,9 +1179,9 @@ def test_vllm_attn_backend_uniform_batch_p16_and_asymmetric_specs(monkeypatch):
     kv_spec_local = types.SimpleNamespace(block_size=16, num_kv_heads=4, head_size=128, extra_blocks_per_req=0)
     builder = vab.ManifoldAttentionMetadataBuilder(kv_spec_local, ["l0"], vllm_cfg, torch.device("cpu"))
     assert builder._has_spec_decode is True
-    assert builder._use_local_tail is True
+    assert builder._use_local_tail is False
     assert builder._tail_sub_blk == 16
-    assert builder._tail_ring_pages == 2
+    assert builder._tail_ring_pages == 1
     assert builder._use_anchor_page_16 is True
 
     # 5. All asymmetric backend classes registered

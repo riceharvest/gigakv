@@ -331,6 +331,7 @@ class ManifoldNestedDemotionController:
         """Drop resident nested tensors for a recycled physical block before rewrite."""
         pid = int(page_idx)
         self._pages.pop(pid, None)
+        self._registered_pages.discard(pid)
         if 0 <= pid < self.max_pages:
             if self._tiers_py[pid] != TIER_K4V4:
                 self.num_demoted_pages = max(0, self.num_demoted_pages - 1)
@@ -340,6 +341,27 @@ class ManifoldNestedDemotionController:
             self._k1_py[pid] = -1
             self.v1_blocks[pid] = -1
             self._v1_py[pid] = -1
+        self._notify_demotion_state()
+
+    def reset(self) -> None:
+        """Clear all warmup/resident nested pages, active sequence state, and counters."""
+        self._pages.clear()
+        self._active_seq_pages.clear()
+        self._seq_turn_starts.clear()
+        self._registered_pages.clear()
+        self.freed_block_ids.clear()
+        self.tiers.fill_(TIER_K4V4)
+        self.k1_blocks.fill_(-1)
+        self.v1_blocks.fill_(-1)
+        self._tiers_py = [TIER_K4V4] * self.max_pages
+        self._k1_py = [-1] * self.max_pages
+        self._v1_py = [-1] * self.max_pages
+        self.num_demoted_pages = 0
+        self.total_demotions_k4v2 = 0
+        self.total_demotions_k2v2 = 0
+        self.demotion_events = 0
+        self.preemptions_avoided = 0
+        self._notify_demotion_state()
 
     @staticmethod
     def _page_physical_bytes(page_obj: Any) -> int:
@@ -424,8 +446,20 @@ class ManifoldNestedDemotionController:
             pids = [int(p) for p in bt_l[r][:n_p] if 0 <= int(p) < self.max_pages]
             if not pids:
                 continue
-            skey = int(seq_keys[r]) if seq_keys is not None and r < len(seq_keys) else r
+            if seq_keys is not None and r < len(seq_keys):
+                skey = int(seq_keys[r])
+            else:
+                blk0 = pids[0]
+                if blk0 not in batch_pages:
+                    skey = blk0
+                elif r not in batch_pages:
+                    skey = r
+                else:
+                    skey = -((blk0 + 1) * 1_000_003 + r)
             prev = self._active_seq_pages.get(skey, [])
+            if prev and (len(pids) < len(prev) or pids[: len(prev)] != prev):
+                self._seq_turn_starts.pop(skey, None)
+                prev = []
             for pid in pids:
                 if pid not in self._registered_pages:
                     # Synthetic unique Plane-1 IDs when not supplied by an external BlockPool
@@ -436,9 +470,14 @@ class ManifoldNestedDemotionController:
                         tier=TIER_K4V4,
                     )
             self._active_seq_pages[skey] = pids
-            if is_prefill or len(pids) > len(prev):
+            if is_prefill or not prev or len(pids) > len(prev):
                 self.record_turn(skey, pids)
             batch_pages[skey] = pids
+        if seq_keys is None:
+            dead_keys = [k for k in self._active_seq_pages if k not in batch_pages]
+            for dk in dead_keys:
+                self._active_seq_pages.pop(dk, None)
+                self._seq_turn_starts.pop(dk, None)
         return batch_pages
 
     def _protected_cutoff(self, seq_key: int, seq_page_indices: List[int]) -> int:

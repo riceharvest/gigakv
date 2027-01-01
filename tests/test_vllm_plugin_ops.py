@@ -682,9 +682,18 @@ def test_kv_budget_sizing_conditional_local_tail_sinks_and_prewarm(monkeypatch):
     mods["vllm.v1.kv_cache_interface"].AttentionSpec = _FakeAttentionSpec
     mods["vllm.v1.kv_cache_interface"].KVCacheSpec = object
 
+    import manifold_kv as _mkv_pkg
+
+    had_vab_attr = hasattr(_mkv_pkg, "vllm_attn_backend")
     for k, v in mods.items():
         monkeypatch.setitem(sys.modules, k, v)
     monkeypatch.delitem(sys.modules, "manifold_kv.vllm_attn_backend", raising=False)
+    # Record `notset` BEFORE import_module so monkeypatch removes both sys.modules
+    # entry and package attribute on teardown (no stub leakage into subsequent tests).
+    monkeypatch.setitem(sys.modules, "manifold_kv.vllm_attn_backend", None)
+    sys.modules.pop("manifold_kv.vllm_attn_backend", None)
+    if not had_vab_attr:
+        monkeypatch.setattr(_mkv_pkg, "vllm_attn_backend", None, raising=False)
     vab = importlib.import_module("manifold_kv.vllm_attn_backend")
 
     monkeypatch.delenv("VLLM_MANIFOLD_LOCAL_TAIL", raising=False)
@@ -713,11 +722,12 @@ def test_kv_budget_sizing_conditional_local_tail_sinks_and_prewarm(monkeypatch):
     for on_preset in ("manifold_2b2b", "manifold_s4d_2b2b", "manifold_3b2b", "manifold_4b2b", "manifold_4b_s4d2b"):
         b = vab.ManifoldAttentionMetadataBuilder(kv_spec, ["l0"], _cfg(on_preset, max_seqs=4), dev)
         assert b._use_local_tail is True, f"{on_preset} should enable local tail by default"
-        assert b._local_tail_cap == 6  # 4 + min(4, 2)
-        assert b._tail_slots == 6
+        assert b._local_tail_cap == 8  # max(2, 2 * max_seqs) so every req can straddle prev+cur
+        assert b._tail_slots == 8
 
-    # Spec decode & auto-demote keep local tail ON even for 4b4b
-    assert vab.ManifoldAttentionMetadataBuilder(kv_spec, ["l0"], _cfg("manifold_4b4b", max_seqs=4, spec=SimpleNamespace()), dev)._use_local_tail is True
+    # Stock vLLM spec-decode disables local tail (prevents split-brain without commit_accepted);
+    # auto-demote keeps local tail ON for B=64 non-spec 4b4b.
+    assert vab.ManifoldAttentionMetadataBuilder(kv_spec, ["l0"], _cfg("manifold_4b4b", max_seqs=4, spec=SimpleNamespace()), dev)._use_local_tail is False
     monkeypatch.setenv("VLLM_MANIFOLD_AUTO_DEMOTE", "1")
     assert vab.ManifoldAttentionMetadataBuilder(kv_spec, ["l0"], _cfg("manifold_4b4b", max_seqs=4), dev)._use_local_tail is True
     monkeypatch.delenv("VLLM_MANIFOLD_AUTO_DEMOTE", raising=False)
@@ -1015,3 +1025,1205 @@ def test_yeasah_prefill_transient_watermark_rotate_large_and_splitk_32k():
             expected_transient = 2048 * 32 * 128 * (2 + 4) + 2 * 2048 * 8 * 128 * 2
             assert peak_delta >= expected_transient - 2 * 1024 * 1024
             vab._SCRATCH_KV.clear()
+
+
+# ---------------------------------------------------------------------------
+# Adversarial Audit Regression Matrix (Parts 1-3)
+# ---------------------------------------------------------------------------
+def _load_stubbed_vab_for_ops(monkeypatch):
+    import importlib
+    import sys
+    import types
+    from dataclasses import dataclass
+    from types import SimpleNamespace
+
+    class _FakeCGSupport:
+        NEVER = "NEVER"
+        UNIFORM_SINGLE_TOKEN_DECODE = "UNIFORM_SINGLE_TOKEN_DECODE"
+        UNIFORM_BATCH = "UNIFORM_BATCH"
+
+    class _FakeAttentionType:
+        DECODER = "DECODER"
+
+    @dataclass(frozen=True)
+    class _FakeAttentionSpec:
+        block_size: int
+        num_kv_heads: int
+        head_size: int
+        dtype: torch.dtype
+        state_content_bytes: int | None = None
+        extra_blocks_per_req: int = 0
+        kv_quant_mode: object | None = None
+
+    @dataclass
+    class _FakeTQMeta:
+        seq_lens: torch.Tensor
+        slot_mapping: torch.Tensor
+        block_table: torch.Tensor
+        query_start_loc: torch.Tensor
+        num_actual_tokens: int
+        max_query_len: int
+        max_seq_len: int
+        is_prefill: bool = False
+        num_decodes: int = 0
+        num_decode_tokens: int = 0
+        query_start_loc_cpu: torch.Tensor | None = None
+        seq_lens_cpu: torch.Tensor | None = None
+
+    class _FakeTQBuilder:
+        _cudagraph_support = _FakeCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
+
+        def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
+            self.kv_cache_spec = kv_cache_spec
+            self.layer_names = layer_names
+            self.vllm_config = vllm_config
+            self.device = device
+            self.reorder_batch_threshold = 1
+
+    def _pkg(name):
+        m = types.ModuleType(name)
+        m.__path__ = []
+        return m
+
+    fwd_ctx = SimpleNamespace(attn_metadata=None)
+    cur_cfg_box = [
+        SimpleNamespace(
+            speculative_config=None,
+            cache_config=SimpleNamespace(enable_prefix_caching=False, block_size=16),
+            scheduler_config=SimpleNamespace(max_num_seqs=8, enable_chunked_prefill=True),
+            model_config=SimpleNamespace(dtype=torch.bfloat16, max_model_len=4096),
+        )
+    ]
+    mods = {
+        "vllm": _pkg("vllm"),
+        "vllm.config": _pkg("vllm.config"),
+        "vllm.config.cache": types.ModuleType("vllm.config.cache"),
+        "vllm.forward_context": types.ModuleType("vllm.forward_context"),
+        "vllm.logger": types.ModuleType("vllm.logger"),
+        "vllm.utils": _pkg("vllm.utils"),
+        "vllm.utils.platform_utils": types.ModuleType("vllm.utils.platform_utils"),
+        "vllm.v1": _pkg("vllm.v1"),
+        "vllm.v1.attention": _pkg("vllm.v1.attention"),
+        "vllm.v1.attention.backend": types.ModuleType("vllm.v1.attention.backend"),
+        "vllm.v1.attention.backends": _pkg("vllm.v1.attention.backends"),
+        "vllm.v1.attention.backends.fa_utils": types.ModuleType("vllm.v1.attention.backends.fa_utils"),
+        "vllm.v1.attention.backends.turboquant_attn": types.ModuleType("vllm.v1.attention.backends.turboquant_attn"),
+        "vllm.v1.attention.backends.utils": types.ModuleType("vllm.v1.attention.backends.utils"),
+        "vllm.v1.kv_cache_interface": types.ModuleType("vllm.v1.kv_cache_interface"),
+    }
+    mods["vllm.config"].get_current_vllm_config = lambda: cur_cfg_box[0]
+    mods["vllm.config.cache"].CacheDType = str
+    mods["vllm.forward_context"].get_forward_context = lambda: fwd_ctx
+    mods["vllm.logger"].init_logger = lambda name: SimpleNamespace(warning=lambda *a, **k: None, info=lambda *a, **k: None)
+    mods["vllm.utils.platform_utils"].is_pin_memory_available = lambda: False
+    mods["vllm.v1.attention.backend"].AttentionCGSupport = _FakeCGSupport
+    mods["vllm.v1.attention.backend"].AttentionType = _FakeAttentionType
+    mods["vllm.v1.attention.backend"].CommonAttentionMetadata = object
+    mods["vllm.v1.attention.backend"].MultipleOf = lambda x: x
+    mods["vllm.v1.attention.backends.fa_utils"].flash_attn_varlen_func = None
+    mods["vllm.v1.attention.backends.fa_utils"].get_flash_attn_version = lambda head_size=128: None
+    mods["vllm.v1.attention.backends.fa_utils"].is_flash_attn_varlen_func_available = lambda: False
+    mods["vllm.v1.attention.backends.turboquant_attn"]._HAS_FLASH_ATTN = False
+    mods["vllm.v1.attention.backends.turboquant_attn"].TurboQuantAttentionBackend = type("TQBackend", (), {})
+    mods["vllm.v1.attention.backends.turboquant_attn"].TurboQuantAttentionImpl = type("TQImpl", (), {})
+    mods["vllm.v1.attention.backends.turboquant_attn"].TurboQuantMetadata = _FakeTQMeta
+    mods["vllm.v1.attention.backends.turboquant_attn"].TurboQuantMetadataBuilder = _FakeTQBuilder
+    mods["vllm.v1.attention.backends.utils"].split_decodes_and_prefills = lambda cam, decode_threshold=1: (0, int(cam.seq_lens.shape[0]), 0, cam.num_actual_tokens)
+    mods["vllm.v1.kv_cache_interface"].AttentionSpec = _FakeAttentionSpec
+    mods["vllm.v1.kv_cache_interface"].KVCacheSpec = object
+
+    import manifold_kv as _mkv_pkg
+
+    had_vab_attr = hasattr(_mkv_pkg, "vllm_attn_backend")
+    for k, v in mods.items():
+        monkeypatch.setitem(sys.modules, k, v)
+    monkeypatch.delitem(sys.modules, "manifold_kv.vllm_attn_backend", raising=False)
+    # Record `notset` BEFORE import_module so monkeypatch removes both sys.modules
+    # entry and package attribute on teardown (no stub leakage into subsequent tests).
+    monkeypatch.setitem(sys.modules, "manifold_kv.vllm_attn_backend", None)
+    sys.modules.pop("manifold_kv.vllm_attn_backend", None)
+    if not had_vab_attr:
+        monkeypatch.setattr(_mkv_pkg, "vllm_attn_backend", None, raising=False)
+    vab = importlib.import_module("manifold_kv.vllm_attn_backend")
+    return vab, fwd_ctx, cur_cfg_box
+
+
+def _causal_ref_attn(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scale: float, sw: int | None = None) -> torch.Tensor:
+    q_len, Hq, D = q.shape
+    kv_len, Hk, _ = k.shape
+    G = Hq // Hk
+    kh = k.float().transpose(0, 1).repeat_interleave(G, dim=0)
+    vh = v.float().transpose(0, 1).repeat_interleave(G, dim=0)
+    qh = q.float().transpose(0, 1)
+    logits = torch.bmm(qh, kh.transpose(1, 2)) * scale
+    qp = torch.arange(kv_len - q_len, kv_len, device=q.device)[:, None]
+    kp = torch.arange(kv_len, device=q.device)[None, :]
+    mask = kp <= qp
+    if sw is not None and sw > 0:
+        mask = mask & (kp >= (qp - sw + 1))
+    logits = logits.masked_fill(~mask.unsqueeze(0), float("-inf"))
+    probs = torch.softmax(logits, dim=-1)
+    return torch.bmm(probs, vh).transpose(0, 1)
+
+
+@pytest.mark.parametrize("use_gpu", [False, True])
+def test_adversarial_p16_anchor_reuse_decode_verify_swa_and_b_ne_16(monkeypatch, use_gpu: bool):
+    """Part 1: P=16 Anchor-Page poisoned anchor_dc_slab reuse across partial prefill,
+    chunked completion, single-tok decode 0..63, q_len=5 spec-verify crossing 4k->4k+1
+    with rejection+retry, SWA macro_period=1, B in {32,64,128} with ANCHOR_PAGE_16=1,
+    and unsliced block_table / slot_mapping==-1 / num_adc_blks < num_kv_blks."""
+    if use_gpu and not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    dev = torch.device("cuda" if use_gpu else "cpu")
+    torch.manual_seed(202701)
+
+    from manifold_kv.vllm_ops import (
+        ANCHOR_PAGE_SIZE,
+        anchor_page_slot_size,
+        build_rht_matrix,
+        get_manifold_preset,
+        manifold_anchor_page_dequant,
+        manifold_anchor_page_store_batch,
+        manifold_anchor_page_store_prefill_batch,
+        manifold_paged_decode_attention,
+        manifold_paged_verify_attention,
+        manifold_store,
+        slot_size,
+    )
+
+    P = ANCHOR_PAGE_SIZE
+    Hq, Hk, D = 8, 2, 128
+    scale = 1.0 / math.sqrt(D)
+    preset = get_manifold_preset("manifold_4b4b")
+    R = build_rht_matrix(D, dev)
+    ss16 = anchor_page_slot_size(D, preset, page_size=P)
+
+    # (a) Partial prefill (1..15) + (b) Chunked completion (10 + 12 crossing into follower 4k+1)
+    # on a POISONED anchor_dc_slab (+500.0 & NaN)
+    n_blks = 8
+    kv = torch.zeros((n_blks, P, Hk, ss16), device=dev, dtype=torch.uint8)
+    adc = torch.full((n_blks, Hk, 2, D), 500.0, device=dev, dtype=torch.float16)
+    adc[0, 0, 0, 0] = float("nan")
+    adc[4, 1, 1, 3] = float("nan")
+
+    L_chunk = 22  # 10 + 12 (completes anchor blk 0 at 16, writes 6 toks to follower blk 1)
+    k_seq = (torch.randn((64, Hk, D), device=dev, dtype=torch.bfloat16) + 0.6).contiguous()
+    v_seq = (torch.randn((64, Hk, D), device=dev, dtype=torch.bfloat16) - 0.5).contiguous()
+    bt = torch.tensor([[0, 1, 2, 3]], device=dev, dtype=torch.int32)
+
+    # Chunk 1: partial 10 tokens in anchor blk 0 -> must zero adc[0] and gate=0
+    sm1 = torch.arange(0, 10, device=dev, dtype=torch.int64)
+    manifold_anchor_page_store_prefill_batch(
+        k_seq[:10], v_seq[:10], kv, sm1,
+        torch.full((10,), -1, device=dev, dtype=torch.int64),
+        None, None, None, R, preset, adc,
+        any_skip4=False,
+        partial_anc_zero_phys=torch.tensor([0], device=dev, dtype=torch.int64),
+    )
+    assert torch.isfinite(adc[0]).all() and adc[0].abs().max().item() == 0.0
+    k_dq1, v_dq1 = manifold_anchor_page_dequant(kv, bt[0], 10, D, R, preset, adc, out_dtype=torch.float32)
+    assert torch.isfinite(k_dq1).all() and torch.isfinite(v_dq1).all()
+    assert (k_dq1 - k_seq[:10].float()).norm() / k_seq[:10].float().norm() < 0.12
+
+    # Chunk 2: tokens 10..21 completing anchor blk 0 at 16 and writing 6 toks to follower blk 1
+    sm2 = torch.arange(10, L_chunk, device=dev, dtype=torch.int64)
+    phys_ancs2 = torch.cat([
+        torch.full((6,), -1, device=dev, dtype=torch.int64),
+        torch.full((6,), 0, device=dev, dtype=torch.int64),
+    ])
+    manifold_anchor_page_store_prefill_batch(
+        k_seq[10:L_chunk], v_seq[10:L_chunk], kv, sm2, phys_ancs2,
+        None, None, None, R, preset, adc,
+        any_skip4=False,
+        completing_anc_phys=torch.tensor([0], device=dev, dtype=torch.int64),
+        completing_anc_skip4=torch.tensor([True], device=dev, dtype=torch.bool),
+    )
+    assert torch.isfinite(adc[0]).all() and adc[0].abs().max().item() > 0.05
+    k_dq2, v_dq2 = manifold_anchor_page_dequant(kv, bt[0], L_chunk, D, R, preset, adc, out_dtype=torch.float32)
+    assert torch.isfinite(k_dq2).all() and torch.isfinite(v_dq2).all()
+    assert (k_dq2 - k_seq[:L_chunk].float()).norm() / k_seq[:L_chunk].float().norm() < 0.12
+    assert (v_dq2 - v_seq[:L_chunk].float()).norm() / v_seq[:L_chunk].float().norm() < 0.12
+
+    # (c) Single-token decode 0..63 on POISONED anchor_dc_slab (+500 / NaN)
+    kv_dec = torch.zeros((n_blks, P, Hk, ss16), device=dev, dtype=torch.uint8)
+    adc_dec = torch.full((n_blks, Hk, 2, D), 500.0, device=dev, dtype=torch.float16)
+    adc_dec[0, :, :, 0] = float("nan")
+    for t in range(64):
+        manifold_anchor_page_store_batch(
+            k_seq[t : t + 1], v_seq[t : t + 1], kv_dec,
+            torch.tensor([t], device=dev, dtype=torch.int64),
+            None, R, preset, adc_dec,
+            block_table=bt,
+            seq_lens=torch.tensor([t + 1], device=dev, dtype=torch.int32),
+            q_len=1,
+        )
+        if t == 0:
+            assert torch.isfinite(adc_dec[0]).all() and adc_dec[0].abs().max().item() == 0.0
+        if t == 15:
+            # Anchor finalized at off_t == 15 from tokens 4..15 (skipping sinks 0..3)
+            assert torch.isfinite(adc_dec[0]).all() and adc_dec[0].abs().max().item() > 0.05
+    k_dq_d, v_dq_d = manifold_anchor_page_dequant(kv_dec, bt[0], 64, D, R, preset, adc_dec, out_dtype=torch.float32)
+    assert torch.isfinite(k_dq_d).all() and torch.isfinite(v_dq_d).all()
+    assert (k_dq_d - k_seq.float()).norm() / k_seq.float().norm() < 0.12
+    assert (v_dq_d - v_seq.float()).norm() / v_seq.float().norm() < 0.12
+
+    # (d) q_len=5 spec-verify crossing 4k -> 4k+1 (off_t=14,15,0,1,2) with poisoned draft rejection + retry
+    kv_v = torch.zeros((n_blks, P, Hk, ss16), device=dev, dtype=torch.uint8)
+    adc_v = torch.full((n_blks, Hk, 2, D), 500.0, device=dev, dtype=torch.float16)
+    adc_v[0, 0, 0, 0] = float("nan")
+    for t in range(14):
+        manifold_anchor_page_store_batch(
+            k_seq[t : t + 1], v_seq[t : t + 1], kv_v,
+            torch.tensor([t], device=dev, dtype=torch.int64),
+            None, R, preset, adc_v,
+            block_table=bt, seq_lens=torch.tensor([t + 1], device=dev, dtype=torch.int32), q_len=1,
+        )
+    # Poisoned draft at pos 15..18 (rejected at 15!)
+    k_bad = k_seq[14:19].clone()
+    v_bad = v_seq[14:19].clone()
+    k_bad[1:] = 800.0
+    v_bad[1:] = -800.0
+    manifold_anchor_page_store_batch(
+        k_bad, v_bad, kv_v, torch.arange(14, 19, device=dev, dtype=torch.int64),
+        None, R, preset, adc_v, block_table=bt,
+        seq_lens=torch.tensor([19], device=dev, dtype=torch.int32), q_len=5,
+    )
+    # Reject 15..18, retry cleanly with real tokens 15..19 (still crosses 15 -> 16!)
+    manifold_anchor_page_store_batch(
+        k_seq[15:20], v_seq[15:20], kv_v, torch.arange(15, 20, device=dev, dtype=torch.int64),
+        None, R, preset, adc_v, block_table=bt,
+        seq_lens=torch.tensor([20], device=dev, dtype=torch.int32), q_len=5,
+    )
+    q_v = torch.randn((5, Hq, D), device=dev, dtype=torch.bfloat16) * 0.25
+    out_v = manifold_paged_verify_attention(
+        q_v, kv_v, bt[0], 20, R, preset, scale, anchor_dc_slab=adc_v,
+    )
+    ref_v = _causal_ref_attn(q_v, k_seq[:20], v_seq[:20], scale)
+    assert torch.isfinite(out_v).all()
+    assert (out_v.float() - ref_v.float()).norm() / ref_v.float().norm() < 0.12
+
+    # (e) SWA + P=16 (macro_period=1): nullify/poison block_table[0] after window slides
+    kv_swa = torch.zeros((n_blks, P, Hk, ss16), device=dev, dtype=torch.uint8)
+    adc_swa = torch.zeros((n_blks, Hk, 2, D), device=dev, dtype=torch.float16)
+    for t in range(64):
+        manifold_anchor_page_store_batch(
+            k_seq[t : t + 1], v_seq[t : t + 1], kv_swa,
+            torch.tensor([t], device=dev, dtype=torch.int64),
+            None, R, preset, adc_swa, block_table=bt,
+            seq_lens=torch.tensor([t + 1], device=dev, dtype=torch.int32),
+            q_len=1, macro_period=1,
+        )
+    # Evict/poison anchor blk 0 after window=32 slides past it!
+    bt_swa = bt.clone()
+    bt_swa[0, 0] = -1
+    adc_swa[0].fill_(float("nan"))
+    q_swa = torch.randn((1, Hq, D), device=dev, dtype=torch.bfloat16) * 0.25
+    out_swa = manifold_paged_decode_attention(
+        q_swa, kv_swa, bt_swa, torch.tensor([64], device=dev, dtype=torch.int32),
+        R, preset, scale, sliding_window=32, anchor_dc_slab=adc_swa, macro_period=1,
+    )
+    ref_swa = _causal_ref_attn(q_swa, k_seq[:64], v_seq[:64], scale, sw=32)
+    assert torch.isfinite(out_swa).all()
+    assert (out_swa.float() - ref_swa.float()).norm() / ref_swa.float().norm() < 0.12
+
+    # (f) Unsliced block_table (shape[0] > seq_lens.shape[0]) + slot_mapping==-1 + num_adc_blks < num_kv_blks
+    adc_small = torch.full((4, Hk, 2, D), 3.0, device=dev, dtype=torch.float16)
+    adc_0_snap = adc_small[0].clone()
+    bt_big = torch.tensor([[0, 1, 2, 3], [5, 6, 7, 7], [5, 6, 7, 7]], device=dev, dtype=torch.int32)
+    sm_pad = torch.tensor([-1, -1, -1, -1, -1], device=dev, dtype=torch.int64)
+    manifold_anchor_page_store_batch(
+        k_seq[:5], v_seq[:5], kv_v, sm_pad, None, R, preset, adc_small,
+        block_table=bt_big[:1], seq_lens=torch.tensor([0], device=dev, dtype=torch.int32), q_len=5,
+    )
+    assert torch.equal(adc_small[0], adc_0_snap), "Padded slot_mapping==-1 must not overwrite anchor_dc_slab[0]"
+    # Decode with phys_blk >= num_adc_blks must not OOB crash
+    q_oob = torch.randn((1, Hq, D), device=dev, dtype=torch.bfloat16) * 0.25
+    out_oob = manifold_paged_decode_attention(
+        q_oob, kv_v, bt_big[1:2], torch.tensor([16], device=dev, dtype=torch.int32),
+        R, preset, scale, anchor_dc_slab=adc_small,
+    )
+    assert torch.isfinite(out_oob).all()
+
+    # (g) VLLM_MANIFOLD_ANCHOR_PAGE_16=1 + block_size in {32, 64, 128} stays on inline-DC!
+    vab, fwd_ctx, _ = _load_stubbed_vab_for_ops(monkeypatch)
+    monkeypatch.setenv("VLLM_MANIFOLD_ANCHOR_PAGE_16", "1")
+    for bs in (32, 64, 128):
+        ss_b = slot_size(D, preset, block_size=bs)
+        kv_b = torch.zeros((4, bs, Hk, ss_b), device=dev, dtype=torch.uint8).transpose(1, 2)
+        impl_b = vab.ManifoldAttentionImpl(Hq, D, scale, Hk, kv_cache_dtype="manifold_4b4b")
+        layer_b = torch.nn.Module()
+        L_b = bs + 12
+        k_b = (torch.randn((L_b, Hk, D), device=dev, dtype=torch.bfloat16) + 0.8).contiguous()
+        v_b = (torch.randn((L_b, Hk, D), device=dev, dtype=torch.bfloat16) - 0.7).contiguous()
+        q_b = torch.randn((1, Hq, D), device=dev, dtype=torch.bfloat16) * 0.25
+        bt_b = torch.tensor([[0, 1]], device=dev, dtype=torch.int32)
+        meta_p = vab.ManifoldMetadata(
+            seq_lens=torch.tensor([L_b], device=dev, dtype=torch.int32),
+            slot_mapping=torch.arange(L_b, device=dev, dtype=torch.int64),
+            block_table=bt_b,
+            query_start_loc=torch.tensor([0, L_b], device=dev, dtype=torch.int32),
+            num_actual_tokens=L_b, max_query_len=L_b, max_seq_len=L_b,
+            is_prefill=True, use_anchor_page_16=False,
+        )
+        fwd_ctx.attn_metadata = meta_p
+        impl_b.do_kv_cache_update(layer_b, k_b.reshape(L_b, -1), v_b.reshape(L_b, -1), kv_b, meta_p.slot_mapping)
+        assert getattr(layer_b, "_mkv_anchor_dc_slab", None) is None
+        meta_d = vab.ManifoldMetadata(
+            seq_lens=torch.tensor([L_b], device=dev, dtype=torch.int32),
+            slot_mapping=torch.tensor([L_b - 1], device=dev, dtype=torch.int64),
+            block_table=bt_b,
+            query_start_loc=torch.tensor([0, 1], device=dev, dtype=torch.int32),
+            num_actual_tokens=1, max_query_len=1, max_seq_len=L_b,
+            is_prefill=False, num_decodes=1, num_decode_tokens=1, use_anchor_page_16=False,
+        )
+        out_b = impl_b.forward(layer_b, q_b.reshape(1, -1), k_b[-1:].reshape(1, -1), v_b[-1:].reshape(1, -1), kv_b, meta_d).view(1, Hq, D)
+        ref_b = _causal_ref_attn(q_b, k_b, v_b, scale)
+        assert (out_b.float() - ref_b.float()).norm() / ref_b.float().norm() < 0.12
+
+
+@pytest.mark.parametrize("block_size", [64, 32])
+@pytest.mark.parametrize("use_gpu", [False, True])
+def test_adversarial_b64_b32_mixed_subblock_kmu_vmu_reuse(block_size: int, use_gpu: bool):
+    """Part 2: Recycle a block containing stale mu=+300 in KMU_OFF/VMU_OFF inside a mixed
+    HAS_GATES=True batch (non-contiguous full subblock + partial subblock at off_t=0)
+    and single-token decode at off_t=0 (both GPU Triton and CPU fallback)."""
+    if use_gpu and not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    dev = torch.device("cuda" if use_gpu else "cpu")
+    torch.manual_seed(202702 + block_size)
+
+    from manifold_kv.vllm_ops import (
+        as_planar_subblocks,
+        build_rht_matrix,
+        dc_subblock_size,
+        get_manifold_preset,
+        manifold_dequant_kv,
+        manifold_store,
+        slot_size,
+        subblock_layout,
+    )
+
+    Hk, D = 2, 128
+    preset = get_manifold_preset("manifold_4b4b")
+    sub_blk = dc_subblock_size(block_size)
+    ss = slot_size(D, preset, block_size=block_size)
+    R = build_rht_matrix(D, dev)
+    kv = torch.zeros((4, block_size, Hk, ss), device=dev, dtype=torch.uint8)
+    layout = subblock_layout(D, preset, sub_blk=sub_blk)
+
+    # 1. Fill block 1 with full subblock having extreme mu = +300
+    k_old = torch.full((sub_blk, Hk, D), 300.0, device=dev, dtype=torch.bfloat16)
+    v_old = torch.full((sub_blk, Hk, D), -300.0, device=dev, dtype=torch.bfloat16)
+    sm_old = torch.arange(block_size, block_size + sub_blk, device=dev, dtype=torch.int64)
+    manifold_store(k_old, v_old, kv, sm_old, R, preset)
+    kv4d = as_planar_subblocks(kv, sub_blk)
+    kmu_old = kv4d[1, 0, :, layout["k_mu"][0] : layout["k_mu"][1]].contiguous().view(torch.float16)
+    assert kmu_old.abs().max().item() > 50.0
+
+    # 2. Mixed batch: non-contiguous full subblock on block 2 (forces HAS_GATES=True in planar store!)
+    #    + partial 17-tok write (>= 4 toks) starting at off_t=0 on recycled block 1:
+    #    Rule A computes exact partial DC (overwriting stale +300.0 with exact rotated mean!).
+    n_part = 17
+    perm_full = torch.randperm(sub_blk, device=dev, dtype=torch.int64) + 2 * block_size
+    sm_part = torch.arange(block_size, block_size + n_part, device=dev, dtype=torch.int64)
+    sm_mix = torch.cat([perm_full, sm_part], dim=0)
+    k_mix = torch.randn((sub_blk + n_part, Hk, D), device=dev, dtype=torch.bfloat16) * 0.5
+    v_mix = torch.randn((sub_blk + n_part, Hk, D), device=dev, dtype=torch.bfloat16) * 0.5
+    manifold_store(k_mix, v_mix, kv, sm_mix, R, preset, contig_hint=False)
+
+    kmu_rec = kv4d[1, 0, :, layout["k_mu"][0] : layout["k_mu"][1]].contiguous().view(torch.float16)
+    vmu_rec = kv4d[1, 0, :, layout["v_mu"][0] : layout["v_mu"][1]].contiguous().view(torch.float16)
+    exp_kmu = torch.matmul(k_mix[sub_blk:].float(), R.float()).mean(dim=0)
+    exp_vmu = torch.matmul(v_mix[sub_blk:].float(), R.float()).mean(dim=0)
+    assert torch.allclose(kmu_rec.float(), exp_kmu, atol=2e-2, rtol=2e-2), "Partial >=4 recycled block KMU_OFF must equal exact partial mean, not stale +300"
+    assert torch.allclose(vmu_rec.float(), exp_vmu, atol=2e-2, rtol=2e-2), "Partial >=4 recycled block VMU_OFF must equal exact partial mean, not stale -300"
+
+    ks_dq, vs_dq = manifold_dequant_kv(
+        kv, torch.tensor([[1]], device=dev, dtype=torch.int32),
+        torch.tensor([n_part], device=dev, dtype=torch.int32),
+        D, R, preset, out_dtype=torch.float32,
+    )
+    assert (ks_dq[0] - k_mix[sub_blk:].float()).norm() / k_mix[sub_blk:].float().norm() < 0.12
+    assert (vs_dq[0] - v_mix[sub_blk:].float()).norm() / v_mix[sub_blk:].float().norm() < 0.12
+
+    # 2b. Partial < 4 tokens (3 toks) at off_t=0 on recycled block 1 (re-poisoned with +300) must zero KMU/VMU
+    manifold_store(k_old, v_old, kv, sm_old, R, preset)
+    assert kv4d[1, 0, :, layout["k_mu"][0] : layout["k_mu"][1]].contiguous().view(torch.float16).abs().max().item() > 50.0
+    sm_small = torch.cat([perm_full, torch.arange(block_size, block_size + 3, device=dev, dtype=torch.int64)], dim=0)
+    k_small = torch.randn((sub_blk + 3, Hk, D), device=dev, dtype=torch.bfloat16) * 0.5
+    v_small = torch.randn((sub_blk + 3, Hk, D), device=dev, dtype=torch.bfloat16) * 0.5
+    manifold_store(k_small, v_small, kv, sm_small, R, preset, contig_hint=False)
+    kmu_sm = kv4d[1, 0, :, layout["k_mu"][0] : layout["k_mu"][1]].contiguous().view(torch.float16)
+    vmu_sm = kv4d[1, 0, :, layout["v_mu"][0] : layout["v_mu"][1]].contiguous().view(torch.float16)
+    assert kmu_sm.abs().max().item() == 0.0, "Recycled <4-tok partial subblock KMU_OFF was not zeroed in mixed HAS_GATES=True batch"
+    assert vmu_sm.abs().max().item() == 0.0, "Recycled <4-tok partial subblock VMU_OFF was not zeroed in mixed HAS_GATES=True batch"
+
+    # 3. Single-token decode at off_t=0 on recycled block 2 (which just had full DC mu!)
+    k_1 = torch.randn((1, Hk, D), device=dev, dtype=torch.bfloat16) * 0.5
+    v_1 = torch.randn((1, Hk, D), device=dev, dtype=torch.bfloat16) * 0.5
+    manifold_store(k_1, v_1, kv, torch.tensor([2 * block_size], device=dev, dtype=torch.int64), R, preset)
+    kmu_2 = kv4d[2, 0, :, layout["k_mu"][0] : layout["k_mu"][1]].contiguous().view(torch.float16)
+    assert kmu_2.abs().max().item() == 0.0
+
+
+def test_adversarial_exact_sinks_1tok_reuse_chunked_lru_and_cg_verify(monkeypatch):
+    """Part 3: Exact BF16 sink reuse on 1-tok prompt, chunked <4 after eviction,
+    active-request LRU protection under churn, and CG UNIFORM_BATCH replay (past_len=0 and 2)."""
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    torch.manual_seed(202703)
+    vab, fwd_ctx, cur_cfg_box = _load_stubbed_vab_for_ops(monkeypatch)
+    monkeypatch.setenv("VLLM_MANIFOLD_SINK_SLOTS", "4")
+    monkeypatch.delenv("VLLM_MANIFOLD_DUAL_BAND_DC", raising=False)
+
+    from manifold_kv.vllm_ops import anchor_page_slot_size
+
+    Hq, Hk, D, P = 8, 2, 128, 16
+    scale = 1.0 / math.sqrt(D)
+    num_blocks = 16
+    ss16 = anchor_page_slot_size(D, "manifold_4b4b", page_size=P)
+    kv = torch.zeros((num_blocks, P, Hk, ss16), device=dev, dtype=torch.uint8).transpose(1, 2)
+    impl = vab.ManifoldAttentionImpl(Hq, D, scale, Hk, kv_cache_dtype="manifold_4b4b")
+    layer = torch.nn.Module()
+
+    # 1. Request A (len=16) populates blk0=2 with extreme +200 sinks
+    k_a = torch.full((16, Hk, D), 200.0, device=dev, dtype=torch.bfloat16)
+    v_a = torch.full((16, Hk, D), -200.0, device=dev, dtype=torch.bfloat16)
+    q_a = torch.randn((16, Hq, D), device=dev, dtype=torch.bfloat16) * 0.25
+    bt_a = torch.tensor([[2]], device=dev, dtype=torch.int32)
+    meta_a = vab.ManifoldMetadata(
+        seq_lens=torch.tensor([16], device=dev, dtype=torch.int32),
+        slot_mapping=torch.arange(2 * P, 3 * P, device=dev, dtype=torch.int64),
+        block_table=bt_a, query_start_loc=torch.tensor([0, 16], device=dev, dtype=torch.int32),
+        num_actual_tokens=16, max_query_len=16, max_seq_len=16, is_prefill=True,
+        query_start_loc_cpu=torch.tensor([0, 16], dtype=torch.int32),
+        seq_lens_cpu=torch.tensor([16], dtype=torch.int32), use_anchor_page_16=True,
+    )
+    fwd_ctx.attn_metadata = meta_a
+    impl.do_kv_cache_update(layer, k_a.reshape(16, -1), v_a.reshape(16, -1), kv, meta_a.slot_mapping)
+    _ = impl.forward(layer, q_a.reshape(16, -1), k_a.reshape(16, -1), v_a.reshape(16, -1), kv, meta_a)
+    assert 2 in layer._mkv_blk_to_sink_map
+
+    # Request B reuses blk0=2 starting with a 1-tok prompt (q_len=1 -> _decode_attention) and decodes 1..10
+    k_b = torch.randn((10, Hk, D), device=dev, dtype=torch.bfloat16) * 0.5
+    v_b = torch.randn((10, Hk, D), device=dev, dtype=torch.bfloat16) * 0.5
+    q_b = torch.randn((10, Hq, D), device=dev, dtype=torch.bfloat16) * 0.25
+    for t in range(10):
+        meta_b = vab.ManifoldMetadata(
+            seq_lens=torch.tensor([t + 1], device=dev, dtype=torch.int32),
+            slot_mapping=torch.tensor([2 * P + t], device=dev, dtype=torch.int64),
+            block_table=bt_a, query_start_loc=torch.tensor([0, 1], device=dev, dtype=torch.int32),
+            num_actual_tokens=1, max_query_len=1, max_seq_len=t + 1,
+            is_prefill=False, num_decodes=1, num_decode_tokens=1, use_anchor_page_16=True,
+        )
+        fwd_ctx.attn_metadata = meta_b
+        impl.do_kv_cache_update(layer, k_b[t : t + 1].reshape(1, -1), v_b[t : t + 1].reshape(1, -1), kv, meta_b.slot_mapping)
+        out_t = impl.forward(layer, q_b[t : t + 1].reshape(1, -1), k_b[t : t + 1].reshape(1, -1), v_b[t : t + 1].reshape(1, -1), kv, meta_b).view(1, Hq, D)
+        ref_t = _causal_ref_attn(q_b[t : t + 1], k_b[: t + 1], v_b[: t + 1], scale)
+        assert (out_t.float() - ref_t.float()).norm() / ref_t.float().norm() < 0.15, f"Step {t}: stale Request A sink leaked into 1-tok reused blk0!"
+
+    # 2. Chunked <4 after eviction: Chunk 1 (q_len=2 on blk0=3) -> evict blk0=3 -> Chunk 2 (q_len=10, cached_r=2)
+    k_c = torch.randn((12, Hk, D), device=dev, dtype=torch.bfloat16) * 0.5
+    v_c = torch.randn((12, Hk, D), device=dev, dtype=torch.bfloat16) * 0.5
+    q_c = torch.randn((12, Hq, D), device=dev, dtype=torch.bfloat16) * 0.25
+    bt_c = torch.tensor([[3]], device=dev, dtype=torch.int32)
+    meta_c1 = vab.ManifoldMetadata(
+        seq_lens=torch.tensor([2], device=dev, dtype=torch.int32),
+        slot_mapping=torch.arange(3 * P, 3 * P + 2, device=dev, dtype=torch.int64),
+        block_table=bt_c, query_start_loc=torch.tensor([0, 2], device=dev, dtype=torch.int32),
+        num_actual_tokens=2, max_query_len=2, max_seq_len=2, is_prefill=True,
+        query_start_loc_cpu=torch.tensor([0, 2], dtype=torch.int32),
+        seq_lens_cpu=torch.tensor([2], dtype=torch.int32), use_anchor_page_16=True,
+    )
+    fwd_ctx.attn_metadata = meta_c1
+    impl.do_kv_cache_update(layer, k_c[:2].reshape(2, -1), v_c[:2].reshape(2, -1), kv, meta_c1.slot_mapping)
+    _ = impl.forward(layer, q_c[:2].reshape(2, -1), k_c[:2].reshape(2, -1), v_c[:2].reshape(2, -1), kv, meta_c1)
+    impl._evict_sink_block(layer, 3)  # Simulate sink eviction before Chunk 2 arrives!
+    meta_c2 = vab.ManifoldMetadata(
+        seq_lens=torch.tensor([12], device=dev, dtype=torch.int32),
+        slot_mapping=torch.arange(3 * P + 2, 3 * P + 12, device=dev, dtype=torch.int64),
+        block_table=bt_c, query_start_loc=torch.tensor([0, 10], device=dev, dtype=torch.int32),
+        num_actual_tokens=10, max_query_len=10, max_seq_len=12, is_prefill=True,
+        query_start_loc_cpu=torch.tensor([0, 10], dtype=torch.int32),
+        seq_lens_cpu=torch.tensor([12], dtype=torch.int32), use_anchor_page_16=True,
+    )
+    fwd_ctx.attn_metadata = meta_c2
+    impl.do_kv_cache_update(layer, k_c[2:].reshape(10, -1), v_c[2:].reshape(10, -1), kv, meta_c2.slot_mapping)
+    _ = impl.forward(layer, q_c[2:].reshape(10, -1), k_c[2:].reshape(10, -1), v_c[2:].reshape(10, -1), kv, meta_c2)
+    assert 3 not in layer._mkv_blk_to_sink_map, "Evicted blk0 must not be half-reallocated at cached_r=2"
+    meta_cd = vab.ManifoldMetadata(
+        seq_lens=torch.tensor([12], device=dev, dtype=torch.int32),
+        slot_mapping=torch.tensor([3 * P + 11], device=dev, dtype=torch.int64),
+        block_table=bt_c, query_start_loc=torch.tensor([0, 1], device=dev, dtype=torch.int32),
+        num_actual_tokens=1, max_query_len=1, max_seq_len=12,
+        is_prefill=False, num_decodes=1, num_decode_tokens=1, use_anchor_page_16=True,
+    )
+    out_cd = impl.forward(layer, q_c[-1:].reshape(1, -1), k_c[-1:].reshape(1, -1), v_c[-1:].reshape(1, -1), kv, meta_cd).view(1, Hq, D)
+    ref_cd = _causal_ref_attn(q_c[-1:], k_c, v_c, scale)
+    assert (out_cd.float() - ref_cd.float()).norm() / ref_cd.float().norm() < 0.15
+
+    # 3. Active-request LRU protection under 2*sink_slots churn
+    s_long = impl._alloc_sink_slot(layer, 10, protected={10, 11})
+    s_apc = impl._alloc_sink_slot(layer, 11, protected={10, 11})
+    assert s_long >= 0 and s_apc >= 0
+    for churn_blk in range(12, 12 + 8):
+        if churn_blk >= layer._mkv_blk_to_sink.shape[0]:
+            impl._ensure_sink_map(layer, churn_blk + 1, dev)
+        impl._alloc_sink_slot(layer, churn_blk, protected={10, 11})
+    assert layer._mkv_blk_to_sink_map.get(10) == s_long
+    assert layer._mkv_blk_to_sink_map.get(11) == s_apc
+
+    # 4. CG UNIFORM_BATCH verify (q_len=5) at past_len=0 (reused blk0=2) and past_len=2
+    if dev.type == "cuda":
+        k_cg = torch.randn((7, Hk, D), device=dev, dtype=torch.bfloat16) * 0.5
+        v_cg = torch.randn((7, Hk, D), device=dev, dtype=torch.bfloat16) * 0.5
+        q_cg = torch.randn((7, Hq, D), device=dev, dtype=torch.bfloat16) * 0.25
+        # Allocate sink slot for blk0=4, poison it with +300
+        s4 = impl._alloc_sink_slot(layer, 4)
+        layer._mkv_sink_k[s4].fill_(300.0)
+        layer._mkv_sink_v[s4].fill_(-300.0)
+        bt4 = torch.tensor([[4]], device=dev, dtype=torch.int32)
+        sl_cg = torch.tensor([5], device=dev, dtype=torch.int32)
+        sm_cg = torch.arange(4 * P, 4 * P + 5, device=dev, dtype=torch.int64)
+        q_in_cg = q_cg[:5].reshape(5, -1).clone()
+        k_in_cg = k_cg[:5].reshape(5, -1).clone()
+        v_in_cg = v_cg[:5].reshape(5, -1).clone()
+        meta_cg = vab.ManifoldMetadata(
+            seq_lens=sl_cg, slot_mapping=sm_cg, block_table=bt4,
+            query_start_loc=torch.tensor([0, 5], device=dev, dtype=torch.int32),
+            num_actual_tokens=5, max_query_len=5, max_seq_len=16, is_prefill=True,
+            has_spec_decode=True, use_anchor_page_16=True, uniform_query_len=5,
+        )
+        fwd_ctx.attn_metadata = meta_cg
+        # Warmup once outside capture
+        impl.do_kv_cache_update(layer, k_in_cg, v_in_cg, kv, sm_cg)
+        _ = impl.forward(layer, q_in_cg, k_in_cg, v_in_cg, kv, meta_cg)
+        g = torch.cuda.CUDAGraph()
+        out_cg_buf = torch.empty((5, Hq * D), device=dev, dtype=torch.bfloat16)
+        with torch.cuda.graph(g):
+            impl.do_kv_cache_update(layer, k_in_cg, v_in_cg, kv, sm_cg)
+            impl.forward(layer, q_in_cg, k_in_cg, v_in_cg, kv, meta_cg, output=out_cg_buf)
+        # Replay 1: past_len=0, seq_len=5 on poisoned sink blk0=4
+        layer._mkv_sink_k[s4].fill_(300.0)
+        layer._mkv_sink_v[s4].fill_(-300.0)
+        sl_cg.fill_(5)
+        sm_cg.copy_(torch.arange(4 * P, 4 * P + 5, device=dev, dtype=torch.int64))
+        k_in_cg.copy_(k_cg[:5].reshape(5, -1))
+        v_in_cg.copy_(v_cg[:5].reshape(5, -1))
+        q_in_cg.copy_(q_cg[:5].reshape(5, -1))
+        g.replay()
+        torch.cuda.synchronize()
+        ref_r1 = _causal_ref_attn(q_cg[:5], k_cg[:5], v_cg[:5], scale)
+        assert (out_cg_buf.view(5, Hq, D).float() - ref_r1.float()).norm() / ref_r1.float().norm() < 0.15
+        assert layer._mkv_blk_to_sink_map.get(4) == s4  # Zero Python/GPU sink_map drift!
+        # Replay 2: past_len=2, seq_len=7 (overwrites positions 2..3 in sink_k[s4])
+        layer._mkv_sink_k[s4, 2:].zero_()
+        layer._mkv_sink_v[s4, 2:].zero_()
+        sl_cg.fill_(7)
+        sm_cg.copy_(torch.arange(4 * P + 2, 4 * P + 7, device=dev, dtype=torch.int64))
+        k_in_cg.copy_(k_cg[2:7].reshape(5, -1))
+        v_in_cg.copy_(v_cg[2:7].reshape(5, -1))
+        q_in_cg.copy_(q_cg[2:7].reshape(5, -1))
+        g.replay()
+        torch.cuda.synchronize()
+        ref_r2 = _causal_ref_attn(q_cg[2:7], k_cg[:7], v_cg[:7], scale)
+        assert (out_cg_buf.view(5, Hq, D).float() - ref_r2.float()).norm() / ref_r2.float().norm() < 0.15
+
+
+def _cos_sim(a: torch.Tensor, b: torch.Tensor) -> float:
+    return torch.nn.functional.cosine_similarity(
+        a.float().reshape(-1), b.float().reshape(-1), dim=0
+    ).item()
+
+
+@pytest.mark.parametrize("use_gpu", [False, True])
+def test_causal_dc_b64_high_bias_partial_prefill_decode_and_spec_verify(
+    monkeypatch, use_gpu: bool
+):
+    """Causal DC Carry-Forward (B=64, high +300 K bias like Qwen2.5 L0, use_local_tail=False):
+    1. Prefill 209 tokens (full blk0..blk2 + partial trailing blk3 tok 192..208) -> K_cos > 0.999,
+       deq_vs_exact cos > 0.99 (no cos=0.55 collapse!).
+    2. 100 decode steps (tok 209..308, crossing blk3->blk4 at 256) -> K_cos > 0.999, attn cos > 0.99.
+    3. Advance to tok 317 then q_len=5 spec-verify crossing 64-tok boundary (tok 318..322,
+       off_t=62,63,0,1,2) + rejection & retry at tok 320..324 -> zero GPU race, K_cos > 0.999,
+       deq_vs_exact cos > 0.99!"""
+    if use_gpu and not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    dev = torch.device("cuda" if use_gpu else "cpu")
+    torch.manual_seed(202711)
+    vab, fwd_ctx, cur_cfg_box = _load_stubbed_vab_for_ops(monkeypatch)
+    monkeypatch.delenv("VLLM_MANIFOLD_DUAL_BAND_DC", raising=False)
+    monkeypatch.delenv("VLLM_MANIFOLD_LOCAL_TAIL", raising=False)
+
+    from manifold_kv.vllm_ops import as_planar_subblocks, subblock_layout
+
+    Hq, Hk, D, B64 = 12, 2, 128, 64
+    scale = 1.0 / math.sqrt(D)
+    preset = get_manifold_preset("manifold_4b4b")
+    ss = slot_size(D, preset, block_size=B64)
+    num_blocks = 8
+    kv_vllm = torch.zeros((num_blocks, B64, Hk, ss), device=dev, dtype=torch.uint8).transpose(1, 2)
+    impl = vab.ManifoldAttentionImpl(Hq, D, scale, Hk, kv_cache_dtype="manifold_4b4b")
+    layer = torch.nn.Module()
+
+    # High-DC-bias keys (+300 K bias, -80 V bias) + unit-scale signal, mimicking Qwen2.5 L0
+    L_tot = 326
+    k_bias = torch.zeros((1, Hk, D), device=dev, dtype=torch.float32)
+    k_bias[:, :, :16] = 300.0
+    k_bias[:, :, 64:72] = -220.0
+    v_bias = torch.zeros((1, Hk, D), device=dev, dtype=torch.float32)
+    v_bias[:, :, :8] = -80.0
+    k_all = (torch.randn((L_tot, Hk, D), device=dev) * 2.0 + k_bias).to(torch.bfloat16)
+    v_all = (torch.randn((L_tot, Hk, D), device=dev) * 1.5 + v_bias).to(torch.bfloat16)
+    q_all = (torch.randn((L_tot, Hq, D), device=dev) * 0.25).to(torch.bfloat16)
+    # Non-trivial physical block mapping to catch any logical-vs-physical indexing bugs
+    bt_list = [2, 5, 1, 6, 3, 7]
+    bt = torch.tensor([bt_list], device=dev, dtype=torch.int32)
+
+    def _slot(pos: int) -> int:
+        return bt_list[pos // B64] * B64 + (pos % B64)
+
+    # 1. Prefill 209 tokens (tok 0..208: blk0..2 full + blk3 partial 17 toks)
+    L_pre = 209
+    sm_pre = torch.tensor([_slot(p) for p in range(L_pre)], device=dev, dtype=torch.int64)
+    meta_pre = vab.ManifoldMetadata(
+        seq_lens=torch.tensor([L_pre], device=dev, dtype=torch.int32),
+        slot_mapping=sm_pre,
+        block_table=bt,
+        query_start_loc=torch.tensor([0, L_pre], device=dev, dtype=torch.int32),
+        num_actual_tokens=L_pre,
+        max_query_len=L_pre,
+        max_seq_len=L_pre,
+        is_prefill=True,
+        query_start_loc_cpu=torch.tensor([0, L_pre], dtype=torch.int32),
+        seq_lens_cpu=torch.tensor([L_pre], dtype=torch.int32),
+        use_local_tail=False,
+    )
+    fwd_ctx.attn_metadata = meta_pre
+    impl.do_kv_cache_update(layer, k_all[:L_pre].reshape(L_pre, -1), v_all[:L_pre].reshape(L_pre, -1), kv_vllm, sm_pre)
+    _ = impl.forward(layer, q_all[:L_pre].reshape(L_pre, -1), k_all[:L_pre].reshape(L_pre, -1), v_all[:L_pre].reshape(L_pre, -1), kv_vllm, meta_pre)
+
+    # Verify partial blk3 K_cos > 0.999 and non-zero KMU_OFF
+    kv_t = kv_vllm.transpose(1, 2)
+    kv4d = as_planar_subblocks(kv_t, B64)
+    lay = subblock_layout(D, preset, sub_blk=B64)
+    kmu_b3 = kv4d[bt_list[3], 0, :, lay["k_mu"][0] : lay["k_mu"][1]].contiguous().view(torch.float16).clone()
+    assert kmu_b3.abs().max().item() > 50.0, "Partial trailing blk3 must have exact DC populated"
+    ks_p, vs_p = manifold_dequant_kv(
+        kv_t, bt, torch.tensor([L_pre], device=dev, dtype=torch.int32), D, layer._tq_PiT, preset, out_dtype=torch.float32
+    )
+    assert _cos_sim(ks_p[0][192:L_pre], k_all[192:L_pre]) > 0.999
+
+    # 2. 100 decode steps (tok 209..308, crossing blk3->blk4 at 256)
+    min_attn_cos = 1.0
+    for pos in range(L_pre, L_pre + 100):
+        sl_now = pos + 1
+        sm_d = torch.tensor([_slot(pos)], device=dev, dtype=torch.int64)
+        meta_d = vab.ManifoldMetadata(
+            seq_lens=torch.tensor([sl_now], device=dev, dtype=torch.int32),
+            slot_mapping=sm_d,
+            block_table=bt,
+            query_start_loc=torch.tensor([0, 1], device=dev, dtype=torch.int32),
+            num_actual_tokens=1,
+            max_query_len=1,
+            max_seq_len=sl_now,
+            is_prefill=False,
+            num_decodes=1,
+            num_decode_tokens=1,
+            use_local_tail=False,
+        )
+        fwd_ctx.attn_metadata = meta_d
+        impl.do_kv_cache_update(layer, k_all[pos : pos + 1].reshape(1, -1), v_all[pos : pos + 1].reshape(1, -1), kv_vllm, sm_d)
+        out_d = impl.forward(
+            layer,
+            q_all[pos : pos + 1].reshape(1, -1),
+            k_all[pos : pos + 1].reshape(1, -1),
+            v_all[pos : pos + 1].reshape(1, -1),
+            kv_vllm,
+            meta_d,
+        ).view(1, Hq, D)
+        if pos in (L_pre, 255, 256, 257, 280, L_pre + 99):
+            ref_d = _causal_ref_attn(q_all[pos : pos + 1], k_all[:sl_now], v_all[:sl_now], scale)
+            c = _cos_sim(out_d, ref_d)
+            min_attn_cos = min(min_attn_cos, c)
+    assert min_attn_cos > 0.99, f"Decode attention collapsed: min_cos={min_attn_cos:.4f}"
+    # blk3 KMU_OFF must NOT have been overwritten at off_t=63 (pos=255), and blk4 must inherit it bit-exact!
+    kmu_b3_after = kv4d[bt_list[3], 0, :, lay["k_mu"][0] : lay["k_mu"][1]].contiguous().view(torch.float16)
+    kmu_b4 = kv4d[bt_list[4], 0, :, lay["k_mu"][0] : lay["k_mu"][1]].contiguous().view(torch.float16)
+    assert torch.equal(kmu_b3_after, kmu_b3), "blk3 KMU_OFF was mutated during decode!"
+    assert torch.equal(kmu_b4, kmu_b3), "blk4 did not inherit blk3 KMU_OFF bit-exact!"
+
+    ks_309, vs_309 = manifold_dequant_kv(
+        kv_t, bt, torch.tensor([L_pre + 100], device=dev, dtype=torch.int32), D, layer._tq_PiT, preset, out_dtype=torch.float32
+    )
+    assert _cos_sim(ks_309[0][192:256], k_all[192:256]) > 0.999
+    assert _cos_sim(ks_309[0][256 : L_pre + 100], k_all[256 : L_pre + 100]) > 0.999
+
+    # Advance tok 309..317 via single-tok decode so next 5-tok verify crosses blk4(62,63) -> blk5(0,1,2)
+    for pos in range(L_pre + 100, 318):
+        sm_d = torch.tensor([_slot(pos)], device=dev, dtype=torch.int64)
+        meta_d = vab.ManifoldMetadata(
+            seq_lens=torch.tensor([pos + 1], device=dev, dtype=torch.int32),
+            slot_mapping=sm_d,
+            block_table=bt,
+            query_start_loc=torch.tensor([0, 1], device=dev, dtype=torch.int32),
+            num_actual_tokens=1,
+            max_query_len=1,
+            max_seq_len=pos + 1,
+            is_prefill=False,
+            num_decodes=1,
+            num_decode_tokens=1,
+            use_local_tail=False,
+        )
+        fwd_ctx.attn_metadata = meta_d
+        impl.do_kv_cache_update(layer, k_all[pos : pos + 1].reshape(1, -1), v_all[pos : pos + 1].reshape(1, -1), kv_vllm, sm_d)
+
+    # 3. q_len=5 spec-verify Draft 1 crossing 64-tok boundary (pos 318..322: off_t=62,63,0,1,2)
+    sm_v1 = torch.tensor([_slot(p) for p in range(318, 323)], device=dev, dtype=torch.int64)
+    meta_v1 = vab.ManifoldMetadata(
+        seq_lens=torch.tensor([323], device=dev, dtype=torch.int32),
+        slot_mapping=sm_v1,
+        block_table=bt,
+        query_start_loc=torch.tensor([0, 5], device=dev, dtype=torch.int32),
+        num_actual_tokens=5,
+        max_query_len=5,
+        max_seq_len=323,
+        is_prefill=True,
+        uniform_query_len=5,
+        has_spec_decode=True,
+        use_local_tail=False,
+    )
+    fwd_ctx.attn_metadata = meta_v1
+    impl.do_kv_cache_update(layer, k_all[318:323].reshape(5, -1), v_all[318:323].reshape(5, -1), kv_vllm, sm_v1)
+    out_v1 = impl.forward(layer, q_all[318:323].reshape(5, -1), k_all[318:323].reshape(5, -1), v_all[318:323].reshape(5, -1), kv_vllm, meta_v1).view(5, Hq, D)
+    ref_v1 = _causal_ref_attn(q_all[318:323], k_all[:323], v_all[:323], scale)
+    assert _cos_sim(out_v1, ref_v1) > 0.99
+    kmu_b5 = kv4d[bt_list[5], 0, :, lay["k_mu"][0] : lay["k_mu"][1]].contiguous().view(torch.float16)
+    assert torch.equal(kmu_b5, kmu_b4), "blk5 did not inherit blk4 KMU_OFF cleanly in q_len=5 verify"
+
+    # Simulate spec rejection: reject draft tokens 320..322, retry NEW tokens at 320..324 (off_t=0..4 on blk5)!
+    k_retry = (torch.randn((5, Hk, D), device=dev) * 2.0 + k_bias).to(torch.bfloat16)
+    v_retry = (torch.randn((5, Hk, D), device=dev) * 1.5 + v_bias).to(torch.bfloat16)
+    q_retry = (torch.randn((5, Hq, D), device=dev) * 0.25).to(torch.bfloat16)
+    k_gold = torch.cat([k_all[:320], k_retry], dim=0)
+    v_gold = torch.cat([v_all[:320], v_retry], dim=0)
+    sm_v2 = torch.tensor([_slot(p) for p in range(320, 325)], device=dev, dtype=torch.int64)
+    meta_v2 = vab.ManifoldMetadata(
+        seq_lens=torch.tensor([325], device=dev, dtype=torch.int32),
+        slot_mapping=sm_v2,
+        block_table=bt,
+        query_start_loc=torch.tensor([0, 5], device=dev, dtype=torch.int32),
+        num_actual_tokens=5,
+        max_query_len=5,
+        max_seq_len=325,
+        is_prefill=True,
+        uniform_query_len=5,
+        has_spec_decode=True,
+        use_local_tail=False,
+    )
+    fwd_ctx.attn_metadata = meta_v2
+    impl.do_kv_cache_update(layer, k_retry.reshape(5, -1), v_retry.reshape(5, -1), kv_vllm, sm_v2)
+    out_v2 = impl.forward(layer, q_retry.reshape(5, -1), k_retry.reshape(5, -1), v_retry.reshape(5, -1), kv_vllm, meta_v2).view(5, Hq, D)
+    ref_v2 = _causal_ref_attn(q_retry, k_gold, v_gold, scale)
+    assert _cos_sim(out_v2, ref_v2) > 0.99
+    ks_fin, vs_fin = manifold_dequant_kv(
+        kv_t, bt, torch.tensor([325], device=dev, dtype=torch.int32), D, layer._tq_PiT, preset, out_dtype=torch.float32
+    )
+    assert _cos_sim(ks_fin[0][320:325], k_retry) > 0.999
+    # Verify dequantized attention vs exact BF16 attention > 0.99 (no cos=0.55 collapse)
+    ref_deq = _causal_ref_attn(q_retry[-1:], ks_fin[0].to(torch.bfloat16), vs_fin[0].to(torch.bfloat16), scale)
+    assert _cos_sim(ref_deq, ref_v2[-1:]) > 0.99
+
+
+@pytest.mark.parametrize("mode", ["b64", "p16"])
+@pytest.mark.parametrize("use_gpu", [False, True])
+def test_causal_dc_short_prompt_finalize_and_carry_forward(
+    monkeypatch, mode: str, use_gpu: bool
+):
+    """Short prompt (<= 4 tokens) on B=64 and P=16 -> decode across blk0 -> blk1:
+    - blk0 DC remains 0 through off_t = P - 2, finalizes at off_t == P - 1 with zero
+      corruption to blk0 tokens (all encoded with g_t == 0).
+    - blk1 (and blk4 on P=16) inherits real DC (K_cos > 0.999).
+    - Also verifies q_len=5 verify crossing blk0 (P-2, P-1) -> blk1 (0, 1, 2) has zero race!"""
+    if use_gpu and not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    dev = torch.device("cuda" if use_gpu else "cpu")
+    torch.manual_seed(202712 + (0 if mode == "b64" else 100))
+    vab, fwd_ctx, _ = _load_stubbed_vab_for_ops(monkeypatch)
+    monkeypatch.delenv("VLLM_MANIFOLD_DUAL_BAND_DC", raising=False)
+
+    from manifold_kv.vllm_ops import (
+        anchor_page_slot_size,
+        as_planar_subblocks,
+        manifold_anchor_page_dequant,
+        subblock_layout,
+    )
+
+    Hq, Hk, D = 8, 2, 128
+    P = 64 if mode == "b64" else 16
+    is_p16 = mode == "p16"
+    scale = 1.0 / math.sqrt(D)
+    preset = get_manifold_preset("manifold_4b4b")
+    ss = anchor_page_slot_size(D, preset, page_size=P) if is_p16 else slot_size(D, preset, block_size=P)
+    num_blocks = 12
+
+    k_bias = torch.zeros((1, Hk, D), device=dev, dtype=torch.float32)
+    k_bias[:, :, :16] = 250.0
+    v_bias = torch.zeros((1, Hk, D), device=dev, dtype=torch.float32)
+    v_bias[:, :, :8] = -90.0
+
+    # --- Subcase A: single-token decode across blk0 -> blk1 (+ blk4 for P=16) ---
+    L_tot = P + 10 if not is_p16 else 4 * P + 6
+    k_all = (torch.randn((L_tot, Hk, D), device=dev) * 2.0 + k_bias).to(torch.bfloat16)
+    v_all = (torch.randn((L_tot, Hk, D), device=dev) * 1.5 + v_bias).to(torch.bfloat16)
+    q_all = (torch.randn((L_tot, Hq, D), device=dev) * 0.25).to(torch.bfloat16)
+
+    kv_vllm = torch.zeros((num_blocks, P, Hk, ss), device=dev, dtype=torch.uint8).transpose(1, 2)
+    impl = vab.ManifoldAttentionImpl(Hq, D, scale, Hk, kv_cache_dtype="manifold_4b4b")
+    layer = torch.nn.Module()
+    bt_list = [2, 5, 1, 6, 3, 7]
+    bt = torch.tensor([bt_list], device=dev, dtype=torch.int32)
+
+    def _slot(pos: int) -> int:
+        return bt_list[pos // P] * P + (pos % P)
+
+    # Short 3-token prompt (<= 4 tokens!)
+    L_short = 3
+    sm0 = torch.tensor([_slot(p) for p in range(L_short)], device=dev, dtype=torch.int64)
+    meta0 = vab.ManifoldMetadata(
+        seq_lens=torch.tensor([L_short], device=dev, dtype=torch.int32),
+        slot_mapping=sm0,
+        block_table=bt,
+        query_start_loc=torch.tensor([0, L_short], device=dev, dtype=torch.int32),
+        num_actual_tokens=L_short,
+        max_query_len=L_short,
+        max_seq_len=L_short,
+        is_prefill=True,
+        query_start_loc_cpu=torch.tensor([0, L_short], dtype=torch.int32),
+        seq_lens_cpu=torch.tensor([L_short], dtype=torch.int32),
+        use_anchor_page_16=is_p16,
+        use_local_tail=False,
+    )
+    fwd_ctx.attn_metadata = meta0
+    impl.do_kv_cache_update(layer, k_all[:L_short].reshape(L_short, -1), v_all[:L_short].reshape(L_short, -1), kv_vllm, sm0)
+    _ = impl.forward(layer, q_all[:L_short].reshape(L_short, -1), k_all[:L_short].reshape(L_short, -1), v_all[:L_short].reshape(L_short, -1), kv_vllm, meta0)
+
+    kv_t = kv_vllm.transpose(1, 2)
+    kv4d = as_planar_subblocks(kv_t, P)
+    lay = None if is_p16 else subblock_layout(D, preset, sub_blk=P)
+
+    def _get_blk_kmu(phys_b: int) -> torch.Tensor:
+        if is_p16:
+            return layer._mkv_anchor_dc_slab[phys_b, :, 0, :]
+        return kv4d[phys_b, 0, :, lay["k_mu"][0] : lay["k_mu"][1]].contiguous().view(torch.float16)
+
+    assert _get_blk_kmu(bt_list[0]).abs().max().item() == 0.0
+
+    # Decode step-by-step across blk0 -> blk1 (and blk4 on P=16)
+    for pos in range(L_short, L_tot):
+        sm_d = torch.tensor([_slot(pos)], device=dev, dtype=torch.int64)
+        meta_d = vab.ManifoldMetadata(
+            seq_lens=torch.tensor([pos + 1], device=dev, dtype=torch.int32),
+            slot_mapping=sm_d,
+            block_table=bt,
+            query_start_loc=torch.tensor([0, 1], device=dev, dtype=torch.int32),
+            num_actual_tokens=1,
+            max_query_len=1,
+            max_seq_len=pos + 1,
+            is_prefill=False,
+            num_decodes=1,
+            num_decode_tokens=1,
+            use_anchor_page_16=is_p16,
+            use_local_tail=False,
+        )
+        fwd_ctx.attn_metadata = meta_d
+        impl.do_kv_cache_update(layer, k_all[pos : pos + 1].reshape(1, -1), v_all[pos : pos + 1].reshape(1, -1), kv_vllm, sm_d)
+        if pos == P - 2:
+            assert _get_blk_kmu(bt_list[0]).abs().max().item() == 0.0
+        elif pos == P - 1:
+            assert _get_blk_kmu(bt_list[0]).abs().max().item() > 50.0, "blk0 failed to finalize at off_t == P - 1"
+
+    # Verify blk0 tokens NOT corrupted (g_t == 0) AND blk1 / blk4 inherited real DC!
+    if is_p16:
+        assert torch.equal(_get_blk_kmu(bt_list[4]), _get_blk_kmu(bt_list[0]))
+        ks0, vs0 = manifold_anchor_page_dequant(
+            kv_t, bt[0], L_tot, D, layer._tq_PiT, preset, layer._mkv_anchor_dc_slab, out_dtype=torch.float32
+        )
+    else:
+        assert torch.equal(_get_blk_kmu(bt_list[1]), _get_blk_kmu(bt_list[0]))
+        ks_dq, vs_dq = manifold_dequant_kv(
+            kv_t, bt, torch.tensor([L_tot], device=dev, dtype=torch.int32), D, layer._tq_PiT, preset, out_dtype=torch.float32
+        )
+        ks0, vs0 = ks_dq[0], vs_dq[0]
+    # blk0 tokens 0..P-1 stay accurate (no mu-add corruption!)
+    assert _cos_sim(ks0[4:P], k_all[4:P]) > 0.99
+    # blk1+ (and blk4+ on P=16) reconstruct with real DC carry-forward at K_cos > 0.999!
+    assert _cos_sim(ks0[P:L_tot], k_all[P:L_tot]) > 0.999
+
+    # --- Subcase B: q_len=5 verify crossing blk0 (off_t=P-2, P-1) -> blk1 (off_t=0, 1, 2) ---
+    kv_v2 = torch.zeros((num_blocks, P, Hk, ss), device=dev, dtype=torch.uint8).transpose(1, 2)
+    layer2 = torch.nn.Module()
+    fwd_ctx.attn_metadata = meta0
+    impl.do_kv_cache_update(layer2, k_all[:L_short].reshape(L_short, -1), v_all[:L_short].reshape(L_short, -1), kv_v2, sm0)
+    for pos in range(L_short, P - 2):
+        sm_d = torch.tensor([_slot(pos)], device=dev, dtype=torch.int64)
+        meta_d = vab.ManifoldMetadata(
+            seq_lens=torch.tensor([pos + 1], device=dev, dtype=torch.int32),
+            slot_mapping=sm_d,
+            block_table=bt,
+            query_start_loc=torch.tensor([0, 1], device=dev, dtype=torch.int32),
+            num_actual_tokens=1,
+            max_query_len=1,
+            max_seq_len=pos + 1,
+            is_prefill=False,
+            num_decodes=1,
+            num_decode_tokens=1,
+            use_anchor_page_16=is_p16,
+            use_local_tail=False,
+        )
+        fwd_ctx.attn_metadata = meta_d
+        impl.do_kv_cache_update(layer2, k_all[pos : pos + 1].reshape(1, -1), v_all[pos : pos + 1].reshape(1, -1), kv_v2, sm_d)
+    # Now q_len=5 verify writes [P-2, P-1, P, P+1, P+2] in ONE call!
+    sm_v = torch.tensor([_slot(p) for p in range(P - 2, P + 3)], device=dev, dtype=torch.int64)
+    meta_v = vab.ManifoldMetadata(
+        seq_lens=torch.tensor([P + 3], device=dev, dtype=torch.int32),
+        slot_mapping=sm_v,
+        block_table=bt,
+        query_start_loc=torch.tensor([0, 5], device=dev, dtype=torch.int32),
+        num_actual_tokens=5,
+        max_query_len=5,
+        max_seq_len=P + 3,
+        is_prefill=True,
+        uniform_query_len=5,
+        has_spec_decode=True,
+        use_anchor_page_16=is_p16,
+        use_local_tail=False,
+    )
+    fwd_ctx.attn_metadata = meta_v
+    impl.do_kv_cache_update(layer2, k_all[P - 2 : P + 3].reshape(5, -1), v_all[P - 2 : P + 3].reshape(5, -1), kv_v2, sm_v)
+    kv2_t = kv_v2.transpose(1, 2)
+    if is_p16:
+        assert layer2._mkv_anchor_dc_slab[bt_list[0], :, 0, :].abs().max().item() > 50.0
+        ks_v0, _ = manifold_anchor_page_dequant(
+            kv2_t, bt[0], P + 3, D, layer2._tq_PiT, preset, layer2._mkv_anchor_dc_slab, out_dtype=torch.float32
+        )
+    else:
+        kv2_4d = as_planar_subblocks(kv2_t, P)
+        k0_v = kv2_4d[bt_list[0], 0, :, lay["k_mu"][0] : lay["k_mu"][1]].contiguous().view(torch.float16)
+        k1_v = kv2_4d[bt_list[1], 0, :, lay["k_mu"][0] : lay["k_mu"][1]].contiguous().view(torch.float16)
+        assert k0_v.abs().max().item() > 50.0 and torch.equal(k1_v, k0_v)
+        ks_v, _ = manifold_dequant_kv(
+            kv2_t, bt, torch.tensor([P + 3], device=dev, dtype=torch.int32), D, layer2._tq_PiT, preset, out_dtype=torch.float32
+        )
+        ks_v0 = ks_v[0]
+    assert _cos_sim(ks_v0[P : P + 3], k_all[P : P + 3]) > 0.999
+
+
+def test_resolve_text_config_vlm_hybrid_and_flat_mrope():
+    """MTP BUG-1: multimodal VLM wrappers (config.text_config, get_text_config(),
+    get_language_model().config) are detected as hybrid and flat M-RoPE
+    rope_parameters are flagged non-standard."""
+    import types
+    import torch.nn as nn
+    from manifold_kv.vllm_ops import (
+        _detect_hybrid_attention_model,
+        _extract_rope_info,
+        _resolve_text_config,
+        attach_manifold_qk_norm_weights,
+    )
+
+    class _Norm(nn.Module):
+        def __init__(self, d):
+            super().__init__()
+            self.weight = nn.Parameter(torch.ones(d))
+
+    class _Attn(nn.Module):
+        def __init__(self, d):
+            super().__init__()
+            self.head_size = d
+
+    class _Layer(nn.Module):
+        def __init__(self, d):
+            super().__init__()
+            self.attn = _Attn(d)
+            self.q_norm = _Norm(d)
+            self.k_norm = _Norm(d)
+
+    # 1. Qwen3_5ForConditionalGeneration-like VLM (nested config.text_config)
+    vlm = nn.Module()
+    vlm.config = types.SimpleNamespace(
+        model_type="qwen3_5",
+        text_config=types.SimpleNamespace(
+            layer_types=["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+            partial_rotary_factor=0.25,
+            rope_parameters={
+                "rope_theta": 10_000_000.0,
+                "mrope_interleaved": True,
+                "mrope_section": [11, 11, 10],
+            },
+        ),
+    )
+    vlm.layer0 = _Layer(256)
+    assert _resolve_text_config(vlm) is vlm.config.text_config
+    assert _detect_hybrid_attention_model(vlm) is True
+    assert attach_manifold_qk_norm_weights(vlm) == 1
+    assert getattr(vlm.layer0.attn, "_mkv_is_hybrid", False) is True
+    assert vlm.layer0.attn._mkv_qk_norm[2] == 64
+    rd, base, _, is_std = _extract_rope_info(vlm.layer0, vlm, 256)
+    assert rd == 64 and base == 10_000_000.0 and is_std is False
+
+    # 2. get_text_config()-only VLM
+    vlm_gtc = nn.Module()
+    tc2 = types.SimpleNamespace(layer_types=["mamba", "full_attention"])
+    vlm_gtc.config = types.SimpleNamespace(get_text_config=lambda: tc2)
+    assert _resolve_text_config(vlm_gtc) is tc2
+    assert _detect_hybrid_attention_model(vlm_gtc) is True
+
+    # 3. get_language_model()-only VLM
+    vlm_glm = nn.Module()
+    lm = nn.Module()
+    lm.config = types.SimpleNamespace(hybrid_override_pattern="M*M*")
+    vlm_glm.get_language_model = lambda: lm
+    assert _resolve_text_config(vlm_glm) is lm.config
+    assert _detect_hybrid_attention_model(vlm_glm) is True
+
+    # 4. Pure dense LLM is NOT hybrid
+    dense = nn.Module()
+    dense.config = types.SimpleNamespace(layer_types=["full_attention"] * 4)
+    assert _detect_hybrid_attention_model(dense) is False
+
+
+def test_manifold_store_causal_fast_respects_eff_q_lt_sub_blk_in_cg(monkeypatch):
+    """MTP BUG-2: manifold_store must NOT take use_causal_fast when eff_q >= sub_blk
+    even if _is_graph_capturing() is True."""
+    import manifold_kv.vllm_ops as vops
+    from manifold_kv.vllm_ops import (
+        as_planar_subblocks,
+        build_rht_matrix,
+        get_manifold_preset,
+        manifold_dequant_kv,
+        manifold_store,
+        slot_size,
+        subblock_layout,
+    )
+
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    B_blk, Hk, D, preset = 64, 2, 64, get_manifold_preset("manifold_4b4b")
+    ss = slot_size(D, preset, block_size=B_blk)
+    kv = torch.zeros((4, B_blk, Hk, ss), device=dev, dtype=torch.uint8)
+    R = build_rht_matrix(D, device=dev)
+
+    g = torch.Generator(device="cpu").manual_seed(1234)
+    k = torch.randn((B_blk, Hk, D), generator=g, dtype=torch.float32).to(dev) + 25.0
+    v = torch.randn((B_blk, Hk, D), generator=g, dtype=torch.float32).to(dev) - 15.0
+    sm = torch.arange(B_blk, device=dev, dtype=torch.int64)
+    bt = torch.tensor([[0]], device=dev, dtype=torch.int32)
+    sl = torch.tensor([B_blk], device=dev, dtype=torch.int32)
+
+    monkeypatch.setattr(vops, "_is_graph_capturing", lambda d: True)
+    fin_calls = []
+    orig_fin = vops._manifold_subblock_finalize_dc_kernel
+    monkeypatch.setattr(
+        vops,
+        "_manifold_subblock_finalize_dc_kernel",
+        lambda *a, **kw: fin_calls.append((a, kw)),
+    )
+    # eff_q == sub_blk (64): must bypass use_causal_fast (no finalize kernel call,
+    # race-free zero-DC CG fallback) and still reconstruct KV accurately.
+    manifold_store(
+        k, v, kv, sm, R, preset,
+        block_table=bt, seq_lens=sl, q_len=B_blk, skip_sinks_blk0=True,
+    )
+    assert fin_calls == [], "eff_q == sub_blk wrongly entered use_causal_fast!"
+    kv4d = as_planar_subblocks(kv, B_blk)
+    lay = subblock_layout(D, preset, sub_blk=B_blk)
+    k_mu = kv4d[0, 0, :, lay["k_mu"][0] : lay["k_mu"][1]].contiguous().view(torch.float16)
+    assert k_mu.abs().max().item() == 0.0
+    k_dq, v_dq = manifold_dequant_kv(kv, bt, sl, D, R, preset, out_dtype=torch.float32)
+    assert _cos_sim(k_dq[0], k) > 0.99
+    assert _cos_sim(v_dq[0], v) > 0.99
+
+
+def test_finalize_completing_subs_skip4_only_on_s0():
+    """MTP BUG-4: _finalize_completing_subs applies skip4=1 ONLY to s_idx == 0,
+    preserving tokens 0..3 in DC mean for s_idx > 0 (both 2D M-RoPE positions
+    and block_table+seq_lens fallback)."""
+    from manifold_kv.vllm_ops import (
+        as_planar_subblocks,
+        build_rht_matrix,
+        get_manifold_preset,
+        manifold_store,
+        slot_size,
+        subblock_layout,
+    )
+
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    sub_blk, Hk, D, preset = 64, 2, 64, get_manifold_preset("manifold_4b4b")
+    R = build_rht_matrix(D, device=dev)
+    lay = subblock_layout(D, preset, sub_blk=sub_blk)
+
+    # Case 1: block_size=64, block 1 completes s_idx=1 with 2D M-RoPE positions (3, N).
+    # First 4 tokens carry huge +100 signal; tokens 4..63 are +1.
+    # Leave KMU/VMU == 0.0 before token 63 so _finalize_completing_subs actually runs:
+    # if skip4 were wrongly set to 1 on s_idx=1, k_mu would be ~1; with skip4=0,
+    # k_mu includes the 4 huge tokens -> mean ~ (4*100 + 60*1)/64 = 7.1875.
+    ss64 = slot_size(D, preset, block_size=64)
+    kv = torch.zeros((4, 64, Hk, ss64), device=dev, dtype=torch.uint8)
+    k_s1 = torch.ones((64, Hk, D), device=dev, dtype=torch.float32)
+    k_s1[:4] = 100.0
+    v_s1 = torch.ones((64, Hk, D), device=dev, dtype=torch.float32)
+    v_s1[:4] = 100.0
+    sm_head = torch.arange(64, 68, device=dev, dtype=torch.int64)
+    sm_mid = torch.arange(68, 127, device=dev, dtype=torch.int64)
+    sm_last = torch.tensor([127], device=dev, dtype=torch.int64)
+    pos_head_2d = torch.arange(64, 68, device=dev, dtype=torch.int64).unsqueeze(0).expand(3, -1).contiguous()
+    pos_mid_2d = torch.arange(68, 127, device=dev, dtype=torch.int64).unsqueeze(0).expand(3, -1).contiguous()
+    pos_last_2d = torch.tensor([127], device=dev, dtype=torch.int64).unsqueeze(0).expand(3, -1).contiguous()
+    sink4 = torch.ones((4,), device=dev, dtype=torch.bool)
+    manifold_store(
+        k_s1[:4], v_s1[:4], kv, sm_head, R, preset,
+        positions=pos_head_2d, sink_token_mask=sink4, skip_sinks_blk0=True,
+    )
+    manifold_store(
+        k_s1[4:63], v_s1[4:63], kv, sm_mid, R, preset,
+        positions=pos_mid_2d, skip_sinks_blk0=True,
+    )
+    kv4d = as_planar_subblocks(kv, 64)
+    assert kv4d[1, 0, :, lay["k_mu"][0] : lay["k_mu"][1]].abs().max().item() == 0
+    # Complete sub-block 1 with token 63 -> invokes _finalize_completing_subs
+    manifold_store(
+        k_s1[63:64], v_s1[63:64], kv, sm_last, R, preset,
+        positions=pos_last_2d, skip_sinks_blk0=True,
+    )
+    k_mu_rot = kv4d[1, 0, :, lay["k_mu"][0] : lay["k_mu"][1]].contiguous().view(torch.float16).float()
+    k_mu_orig = torch.matmul(k_mu_rot, R.T)
+    assert k_mu_orig.mean().item() > 5.0, (
+        f"s_idx=1 wrongly skipped tokens 0..3: k_mu_orig mean={k_mu_orig.mean().item():.3f}"
+    )
+
+    # Case 2: s_idx=0 completing with 2D M-RoPE positions MUST skip tokens 0..3 -> mean ~ 1.0
+    kv0 = torch.zeros((4, 64, Hk, ss64), device=dev, dtype=torch.uint8)
+    sm0_head = torch.arange(0, 4, device=dev, dtype=torch.int64)
+    sm0_mid = torch.arange(4, 63, device=dev, dtype=torch.int64)
+    sm0_last = torch.tensor([63], device=dev, dtype=torch.int64)
+    pos0_head = torch.arange(0, 4, device=dev, dtype=torch.int64).unsqueeze(0).expand(3, -1).contiguous()
+    pos0_mid = torch.arange(4, 63, device=dev, dtype=torch.int64).unsqueeze(0).expand(3, -1).contiguous()
+    pos0_last = torch.tensor([63], device=dev, dtype=torch.int64).unsqueeze(0).expand(3, -1).contiguous()
+    manifold_store(
+        k_s1[:4], v_s1[:4], kv0, sm0_head, R, preset,
+        positions=pos0_head, sink_token_mask=sink4, skip_sinks_blk0=True,
+    )
+    manifold_store(
+        k_s1[4:63], v_s1[4:63], kv0, sm0_mid, R, preset,
+        positions=pos0_mid, skip_sinks_blk0=True,
+    )
+    kv0_4d = as_planar_subblocks(kv0, 64)
+    assert kv0_4d[0, 0, :, lay["k_mu"][0] : lay["k_mu"][1]].abs().max().item() == 0
+    manifold_store(
+        k_s1[63:64], v_s1[63:64], kv0, sm0_last, R, preset,
+        positions=pos0_last, skip_sinks_blk0=True,
+    )
+    k0_mu_rot = kv0_4d[0, 0, :, lay["k_mu"][0] : lay["k_mu"][1]].contiguous().view(torch.float16).float()
+    k0_mu_orig = torch.matmul(k0_mu_rot, R.T)
+    assert abs(k0_mu_orig.mean().item() - 1.0) < 0.25, (
+        f"s_idx=0 failed to skip sink tokens 0..3: k0_mu_orig mean={k0_mu_orig.mean().item():.3f}"
+    )

@@ -1246,24 +1246,72 @@ def _effective_qk_norm_weight(norm_mod: object, D: int) -> torch.Tensor | None:
     return wf + 1.0 if unit_hint else wf
 
 
-def _detect_hybrid_attention_model(model: torch.nn.Module) -> bool:
+def _resolve_text_config(model: torch.nn.Module) -> object | None:
+    """Return the language/text config for both pure-LLM and multimodal VLM wrappers.
+
+    Multimodal wrappers such as `Qwen3_5ForConditionalGeneration` keep `layer_types`,
+    `partial_rotary_factor`, `rope_parameters`, `head_dim`, etc. inside
+    `model.config.text_config` (or `get_text_config()`), not on the top-level config.
+    """
     cfg = getattr(model, "config", None)
-    if cfg is None:
-        return False
-    layer_types = getattr(cfg, "layer_types", None)
-    if isinstance(layer_types, (list, tuple)) and layer_types:
-        uniq = {str(t).lower() for t in layer_types}
-        if any(t in _ATTN_LAYER_TYPES for t in uniq) and any(
-            t not in _ATTN_LAYER_TYPES for t in uniq
-        ):
+    if cfg is not None:
+        tc = getattr(cfg, "text_config", None)
+        if tc is not None:
+            return tc
+        get_tc = getattr(cfg, "get_text_config", None)
+        if callable(get_tc):
+            try:
+                tc = get_tc()
+                if tc is not None:
+                    return tc
+            except Exception:
+                pass
+        return cfg
+    get_lm = getattr(model, "get_language_model", None)
+    if callable(get_lm):
+        try:
+            lm = get_lm()
+            if lm is not None:
+                lm_cfg = getattr(lm, "config", None)
+                if lm_cfg is not None:
+                    return lm_cfg
+        except Exception:
+            pass
+    inner = getattr(model, "model", None)
+    if inner is not None:
+        return getattr(inner, "config", None)
+    return None
+
+
+def _detect_hybrid_attention_model(model: torch.nn.Module) -> bool:
+    raw_cfg = getattr(model, "config", None)
+    text_cfg = _resolve_text_config(model)
+    for cfg in (text_cfg, raw_cfg):
+        if cfg is None:
+            continue
+        layer_types = getattr(cfg, "layer_types", None)
+        if isinstance(layer_types, (list, tuple)) and layer_types:
+            uniq = {str(t).lower() for t in layer_types}
+            if any(t in _ATTN_LAYER_TYPES for t in uniq) and any(
+                t not in _ATTN_LAYER_TYPES for t in uniq
+            ):
+                return True
+        if getattr(cfg, "hybrid_override_pattern", None):
             return True
-    return bool(getattr(cfg, "hybrid_override_pattern", None))
+    return False
 
 
 def attach_manifold_qk_norm_weights(model: torch.nn.Module) -> int:
     is_hybrid = _detect_hybrid_attention_model(model)
-    cfg = getattr(model, "config", None)
+    cfg = _resolve_text_config(model)
     p_rot = getattr(cfg, "partial_rotary_factor", None) if cfg is not None else None
+    lm_mod = None
+    get_lm = getattr(model, "get_language_model", None)
+    if callable(get_lm):
+        try:
+            lm_mod = get_lm()
+        except Exception:
+            lm_mod = None
     attached = 0
     for mod in model.modules():
         attn = getattr(mod, "attn", None)
@@ -1289,6 +1337,12 @@ def attach_manifold_qk_norm_weights(model: torch.nn.Module) -> int:
             inner = getattr(model, "model", None)
             if inner is not None:
                 rot_emb = getattr(inner, "rotary_emb", None)
+        if rot_emb is None and lm_mod is not None:
+            rot_emb = getattr(lm_mod, "rotary_emb", None)
+            if rot_emb is None:
+                lm_inner = getattr(lm_mod, "model", None)
+                if lm_inner is not None:
+                    rot_emb = getattr(lm_inner, "rotary_emb", None)
         if rot_emb is not None:
             rot_dim = getattr(rot_emb, "rotary_dim", D)
             is_neox = bool(getattr(rot_emb, "is_neox_style", True))
@@ -1307,11 +1361,26 @@ def attach_manifold_qk_norm_weights(model: torch.nn.Module) -> int:
     return attached
 
 
-def _extract_rope_params(
+def _extract_rope_info(
     mod: torch.nn.Module, model: torch.nn.Module, head_dim: int
-) -> tuple[int, float, bool]:
-    """Extract `(rotary_dim, rope_base, is_neox_style)` from an attention module or model config."""
-    cfg = getattr(model, "config", None)
+) -> tuple[int, float, bool, bool]:
+    """Extract `(rotary_dim, rope_base, is_neox_style, is_standard_rope)` from an attention module.
+
+    Handles NoPE layers (`rotary_dim == 0` / `is_nope` / `use_rope=False`), nested
+    `rope_parameters` dicts, and detects scaled/M-RoPE (`inv_freq` mismatch, `rope_scaling`,
+    `mscale`/`scaling_factor` != 1, or YaRN/Llama3/M-RoPE classes) so Case-A Dual-Band
+    never assumes unscaled standard RoPE frequencies.
+    """
+    cfg = _resolve_text_config(model)
+    # Check module-level NoPE indicators BEFORE falling back to model.rotary_emb
+    mod_rd = getattr(mod, "rotary_dim", None)
+    if (
+        getattr(mod, "is_nope", False)
+        or getattr(mod, "use_rope", True) is False
+        or (isinstance(mod_rd, int) and mod_rd == 0)
+    ):
+        return 0, 10000.0, True, False
+
     rot_emb = getattr(mod, "rotary_emb", None)
     if rot_emb is None:
         rot_emb = getattr(model, "rotary_emb", None)
@@ -1319,31 +1388,115 @@ def _extract_rope_params(
         inner = getattr(model, "model", None)
         if inner is not None:
             rot_emb = getattr(inner, "rotary_emb", None)
+    if rot_emb is None:
+        get_lm = getattr(model, "get_language_model", None)
+        if callable(get_lm):
+            try:
+                lm = get_lm()
+                if lm is not None:
+                    rot_emb = getattr(lm, "rotary_emb", None)
+                    if rot_emb is None:
+                        lm_inner = getattr(lm, "model", None)
+                        if lm_inner is not None:
+                            rot_emb = getattr(lm_inner, "rotary_emb", None)
+            except Exception:
+                pass
+
+    is_standard = True
     if rot_emb is not None:
-        rot_dim = int(getattr(rot_emb, "rotary_dim", head_dim) or head_dim)
+        raw_rd = getattr(rot_emb, "rotary_dim", None)
+        if isinstance(raw_rd, int):
+            rot_dim = int(raw_rd)
+        elif isinstance(mod_rd, int):
+            rot_dim = int(mod_rd)
+        else:
+            rot_dim = int(head_dim)
+        if rot_dim <= 0:
+            return 0, 10000.0, True, False
         is_neox = bool(getattr(rot_emb, "is_neox_style", True))
         base = getattr(rot_emb, "base", None)
         if base is None:
             base = getattr(rot_emb, "rope_theta", None)
+        cls_name = type(rot_emb).__name__.lower()
+        for tag in ("mrope", "yarn", "llama3", "dynamic", "linear", "longrope", "su", "ntk", "scaled"):
+            if tag in cls_name:
+                is_standard = False
+                break
+        if float(getattr(rot_emb, "mscale", 1.0) or 1.0) != 1.0:
+            is_standard = False
+        if float(getattr(rot_emb, "scaling_factor", 1.0) or 1.0) != 1.0:
+            is_standard = False
+        if getattr(rot_emb, "mrope_section", None) is not None:
+            is_standard = False
     else:
         p_rot = getattr(cfg, "partial_rotary_factor", None) if cfg is not None else None
-        rot_dim_attr = getattr(mod, "rotary_dim", None)
-        if isinstance(rot_dim_attr, int) and rot_dim_attr > 0:
-            rot_dim = rot_dim_attr
+        if isinstance(mod_rd, int) and mod_rd > 0:
+            rot_dim = mod_rd
         elif isinstance(p_rot, (int, float)) and 0.0 < float(p_rot) < 1.0:
             rot_dim = int(round(head_dim * float(p_rot)))
         else:
-            rot_dim = head_dim
+            rot_dim = int(head_dim)
         is_neox = bool(getattr(mod, "is_neox_style", True))
         base = None
-    if base is None and cfg is not None:
-        base = getattr(cfg, "rope_theta", None)
+
+    if cfg is not None:
+        rs = getattr(cfg, "rope_scaling", None)
+        if isinstance(rs, dict):
+            rtype = str(rs.get("rope_type", rs.get("type", "default")) or "default").lower()
+            if rtype not in ("default", "none", ""):
+                is_standard = False
+            if rs.get("mrope_section") is not None:
+                is_standard = False
         if base is None:
-            rp = getattr(cfg, "rope_parameters", None)
-            if isinstance(rp, dict):
+            base = getattr(cfg, "rope_theta", None)
+        rp = getattr(cfg, "rope_parameters", None)
+        if isinstance(rp, dict):
+            rp_rt = str(rp.get("rope_type", rp.get("type", "default")) or "default").lower()
+            if rp_rt not in ("default", "none", ""):
+                is_standard = False
+            if rp.get("mrope_section") is not None or rp.get("mrope_interleaved"):
+                is_standard = False
+            if base is None:
                 base = rp.get("rope_theta")
+            is_swa = getattr(mod, "sliding_window", None) is not None or (
+                getattr(getattr(mod, "attn", None), "sliding_window", None) is not None
+            )
+            sub_key = "sliding_attention" if is_swa else "full_attention"
+            sub_rp = rp.get(sub_key)
+            if not isinstance(sub_rp, dict):
+                sub_rp = next((v for v in rp.values() if isinstance(v, dict)), None)
+            if isinstance(sub_rp, dict):
+                if base is None:
+                    base = sub_rp.get("rope_theta")
+                sub_rt = str(sub_rp.get("rope_type", sub_rp.get("type", "default")) or "default").lower()
+                if sub_rt not in ("default", "none", ""):
+                    is_standard = False
+                if sub_rp.get("mrope_section") is not None or sub_rp.get("mrope_interleaved"):
+                    is_standard = False
+
     rope_base = float(base) if base is not None else 10000.0
-    return int(rot_dim), rope_base, bool(is_neox)
+    if rot_emb is not None and is_standard and rot_dim > 0:
+        inv_freq = getattr(rot_emb, "inv_freq", None)
+        if isinstance(inv_freq, torch.Tensor) and inv_freq.ndim == 1 and inv_freq.numel() > 0:
+            if inv_freq.numel() != rot_dim // 2:
+                is_standard = False
+            else:
+                from manifold_kv.codec import rope_inv_freq
+
+                expected = rope_inv_freq(rot_dim, base=rope_base, device=inv_freq.device)
+                actual = inv_freq.detach().to(torch.float64)
+                rel_err = ((actual - expected).abs() / expected.abs().clamp_min(1e-12)).max().item()
+                if rel_err > 1e-3:
+                    is_standard = False
+    return int(rot_dim), rope_base, bool(is_neox), bool(is_standard)
+
+
+def _extract_rope_params(
+    mod: torch.nn.Module, model: torch.nn.Module, head_dim: int
+) -> tuple[int, float, bool]:
+    """Extract `(rotary_dim, rope_base, is_neox_style)` from an attention module or model config."""
+    rot_dim, rope_base, is_neox, _ = _extract_rope_info(mod, model, head_dim)
+    return rot_dim, rope_base, is_neox
 
 
 def attach_manifold_dual_band_carriers(
@@ -1351,16 +1504,19 @@ def attach_manifold_dual_band_carriers(
     *,
     block_size: int = 64,
     max_fast_pairs: int = 16,
+    attach_carrier: bool | None = None,
 ) -> int:
-    """Attach Case-A Dual-Band DC `c_fast` carriers from `k_proj.bias` / `qkv_proj.bias`
-    (or `model.k_proj_biases` from Frank) and RoPE metadata to every attention layer.
+    """Attach RoPE/absorbed-R_v metadata to every attention layer, and (only when
+    `attach_carrier` is enabled, defaulting to `is_dual_band_dc_enabled()`) attach
+    Case-A Dual-Band DC `c_fast` carriers from `k_proj.bias` / `qkv_proj.bias`.
 
-    Unbiased layers still receive `_mkv_rope_params` so `ManifoldAttentionImpl` can
-    lazily extract a Case-B Block-0 carrier with the exact model `rope_theta` and `rotary_dim`.
+    Skips Case-A attachment when `k_norm` is present, RoPE is non-standard/scaled/NoPE,
+    or the bias head count disagrees with the layer's local KV head count (TP sharding).
     """
     from manifold_kv.codec import estimate_fast_carrier_from_bias
 
-    cfg = getattr(model, "config", None)
+    do_attach = is_dual_band_dc_enabled() if attach_carrier is None else bool(attach_carrier)
+    cfg = _resolve_text_config(model)
     frank_biases = getattr(model, "k_proj_biases", None)
     attached = 0
     layer_idx = 0
@@ -1383,10 +1539,13 @@ def attach_manifold_dual_band_carriers(
                     D = int(hs) // int(nh)
         if not isinstance(D, int) or D <= 0:
             continue
-        Hk = (
+        Hk_local = (
             getattr(target, "num_kv_heads", None)
-            or getattr(mod, "num_key_value_heads", None)
             or getattr(mod, "num_kv_heads", None)
+            or getattr(mod, "num_key_value_heads", None)
+        )
+        Hk = (
+            Hk_local
             or (getattr(cfg, "num_key_value_heads", None) if cfg is not None else None)
             or (getattr(cfg, "num_attention_heads", None) if cfg is not None else None)
         )
@@ -1396,7 +1555,7 @@ def attach_manifold_dual_band_carriers(
             or (getattr(cfg, "num_attention_heads", None) if cfg is not None else None)
             or Hk
         )
-        rot_dim, rope_base, is_neox = _extract_rope_params(mod, model, D)
+        rot_dim, rope_base, is_neox, is_standard_rope = _extract_rope_info(mod, model, D)
         target._mkv_rope_params = (rot_dim, rope_base, is_neox)
 
         # Propagate Frank absorbed R_v metadata if present on model or module
@@ -1404,6 +1563,21 @@ def attach_manifold_dual_band_carriers(
             mod, "_mkv_absorbed_rv", False
         ):
             target._mkv_absorbed_rv = True
+
+        if not do_attach:
+            layer_idx += 1
+            continue
+        if rot_dim <= 0 or not is_standard_rope:
+            layer_idx += 1
+            continue
+        # Post-projection k_norm invalidates raw k_proj.bias as a pre-RoPE carrier
+        if (
+            getattr(mod, "k_norm", None) is not None
+            or getattr(mod, "qk_norm", None) is not None
+            or getattr(target, "_mkv_qk_norm", None) is not None
+        ):
+            layer_idx += 1
+            continue
 
         k_bias: torch.Tensor | None = None
         k_proj = getattr(mod, "k_proj", None)
@@ -1429,10 +1603,14 @@ def attach_manifold_dual_band_carriers(
         if k_bias is None and getattr(mod, "k_proj_bias", None) is not None:
             k_bias = mod.k_proj_bias
 
-        if k_bias is not None and k_bias.numel() % D == 0:
+        if k_bias is not None and k_bias.numel() > 0 and k_bias.numel() % D == 0:
             n_kh = k_bias.numel() // D
+            if Hk_local is not None and n_kh != int(Hk_local):
+                layer_idx += 1
+                continue
+            kb_dev = k_bias.detach().reshape(n_kh, D)
             carrier = estimate_fast_carrier_from_bias(
-                k_bias.detach().reshape(n_kh, D),
+                kb_dev,
                 rotary_dim=rot_dim,
                 block_size=block_size,
                 base=rope_base,
@@ -3175,6 +3353,7 @@ if HAVE_TRITON:
         num_kv_blks,
         num_adc_blks,
         max_bt_cols,
+        num_reqs,
         stride_kn,
         stride_kh,
         stride_vn,
@@ -3196,16 +3375,27 @@ if HAVE_TRITON:
         Q_LEN: tl.constexpr = 1,
         ANCHOR_MACRO_MASK: tl.constexpr = 3,
         USE_PHYS_ANCS: tl.constexpr = False,
+        ANCHOR_MODE: tl.constexpr = 0,
     ):
-        """Single-launch pure-GPU P=16 Anchor-Page decode / verify store kernel.
+        """Pure-GPU P=16 Anchor-Page store kernel (zero host syncs, CUDA/XPU-graph safe).
 
-        Zero intermediate HBM allocations, zero host syncs, 100% CUDA-graph safe.
+        ANCHOR_MODE:
+          0 = prefill / explicit `phys_ancs` (`phys_anc < 0` forces gate=0)
+          1 = decode `q_len == 1` (causal DC carry-forward on anchor `blk_idx >= M`,
+              zeroes `anchor_dc_slab[phys_blk]` on `blk_idx == 0, off_t == 0`;
+              followers read `anchor_dc_slab[phys_anc]`)
+          2 = verify Phase 1 (`ANCHOR_ONLY`: race-free `off_t <= q_idx` causal DC
+              carry-forward on anchor pages, zero cross-CTA read/write race)
+          3 = verify Phase 3 (`FOLLOWER_ONLY`: stores only follower pages reading finalized DC)
+          4 = prefill chunk Phase 1 (`phys_anc < 0` only, gate=0)
+          5 = prefill chunk Phase 3 (`phys_anc >= 0` only, reading finalized DC)
         """
         K_PACK: tl.constexpr = (HEAD_DIM * K_BITS) // 8
         V_PACK: tl.constexpr = (HEAD_DIM * V_BITS) // 8
         V_OFF: tl.constexpr = BLOCK_SIZE * K_PACK
         KSC_OFF: tl.constexpr = V_OFF + BLOCK_SIZE * V_PACK
         VSC_OFF: tl.constexpr = KSC_OFF + BLOCK_SIZE * 2
+        MACRO_PERIOD: tl.constexpr = ANCHOR_MACRO_MASK + 1
         pid_n, pid_h = tl.program_id(0), tl.program_id(1)
         slot = tl.load(slot_mapping_ptr + pid_n).to(tl.int64)
         if (slot < 0) or (slot >= num_kv_blks * BLOCK_SIZE):
@@ -3214,17 +3404,136 @@ if HAVE_TRITON:
         off_t = slot - phys_blk * BLOCK_SIZE
         if USE_PHYS_ANCS:
             phys_anc = tl.load(phys_ancs_ptr + pid_n).to(tl.int64)
+            if ANCHOR_MODE == 4:
+                if phys_anc >= 0:
+                    return
+            elif ANCHOR_MODE == 5:
+                if phys_anc < 0:
+                    return
         else:
             req_idx = pid_n // Q_LEN
+            if req_idx >= num_reqs:
+                return
             q_idx = pid_n - req_idx * Q_LEN
             seq_len = tl.load(seq_lens_ptr + req_idx).to(tl.int64)
+            if seq_len <= 0:
+                return
             pos = tl.maximum(0, seq_len - Q_LEN + q_idx)
-            anc_lp = tl.minimum(
-                (pos // BLOCK_SIZE) & (~ANCHOR_MACRO_MASK), max_bt_cols - 1
-            )
-            phys_anc = tl.load(
-                block_table_ptr + req_idx * stride_btb + anc_lp
-            ).to(tl.int64)
+            blk_idx = pos // BLOCK_SIZE
+            is_anchor = (blk_idx & ANCHOR_MACRO_MASK) == 0
+            if ANCHOR_MODE == 2:
+                if not is_anchor:
+                    return
+                in_new_anc = off_t <= q_idx
+                need_prev = in_new_anc & (blk_idx >= MACRO_PERIOD)
+                prev_anc_lp = tl.maximum(blk_idx - MACRO_PERIOD, 0)
+                prev_lp_ok = need_prev & (prev_anc_lp < max_bt_cols)
+                prev_lp_safe = tl.where(prev_lp_ok, prev_anc_lp, 0)
+                prev_phys_anc = tl.load(
+                    block_table_ptr + req_idx * stride_btb + prev_lp_safe,
+                    mask=prev_lp_ok,
+                    other=-1,
+                ).to(tl.int64)
+                prev_anc_valid = (
+                    prev_lp_ok & (prev_phys_anc >= 0) & (prev_phys_anc < num_adc_blks)
+                )
+                if (off_t == 0) and (phys_blk < num_adc_blks):
+                    is_self_anc = prev_anc_valid & (prev_phys_anc == phys_blk)
+                    if not is_self_anc:
+                        offs_dz = tl.arange(0, HEAD_DIM)
+                        prev_safe = tl.where(prev_anc_valid, prev_phys_anc, 0)
+                        prev_base = (
+                            anchor_dc_ptr
+                            + prev_safe * stride_adb
+                            + pid_h * stride_adh
+                        )
+                        pm = (offs_dz < HEAD_DIM) & prev_anc_valid
+                        km_cp = tl.load(
+                            prev_base + offs_dz, mask=pm, other=0.0
+                        ).to(tl.float16)
+                        vm_cp = tl.load(
+                            prev_base + stride_ads + offs_dz, mask=pm, other=0.0
+                        ).to(tl.float16)
+                        adc_z = (
+                            anchor_dc_ptr
+                            + phys_blk * stride_adb
+                            + pid_h * stride_adh
+                        )
+                        tl.store(adc_z + offs_dz, km_cp)
+                        tl.store(adc_z + stride_ads + offs_dz, vm_cp)
+                phys_anc = tl.where(
+                    in_new_anc, tl.where(prev_anc_valid, prev_phys_anc, -1), phys_blk
+                )
+            elif ANCHOR_MODE == 3:
+                if is_anchor:
+                    return
+                anc_lp = tl.minimum(
+                    blk_idx & (~ANCHOR_MACRO_MASK), tl.maximum(max_bt_cols - 1, 0)
+                )
+                phys_anc = tl.load(
+                    block_table_ptr + req_idx * stride_btb + anc_lp,
+                    mask=(max_bt_cols > 0),
+                    other=-1,
+                ).to(tl.int64)
+            elif ANCHOR_MODE == 1:
+                in_new_anc = off_t <= q_idx
+                need_prev = is_anchor & in_new_anc & (blk_idx >= MACRO_PERIOD)
+                prev_anc_lp = tl.maximum(blk_idx - MACRO_PERIOD, 0)
+                prev_lp_ok = need_prev & (prev_anc_lp < max_bt_cols)
+                prev_lp_safe = tl.where(prev_lp_ok, prev_anc_lp, 0)
+                prev_phys_anc = tl.load(
+                    block_table_ptr + req_idx * stride_btb + prev_lp_safe,
+                    mask=prev_lp_ok,
+                    other=-1,
+                ).to(tl.int64)
+                prev_anc_valid = (
+                    prev_lp_ok & (prev_phys_anc >= 0) & (prev_phys_anc < num_adc_blks)
+                )
+                if is_anchor and (off_t == 0) and (phys_blk < num_adc_blks):
+                    is_self_anc = prev_anc_valid & (prev_phys_anc == phys_blk)
+                    if not is_self_anc:
+                        offs_dz = tl.arange(0, HEAD_DIM)
+                        prev_safe = tl.where(prev_anc_valid, prev_phys_anc, 0)
+                        prev_base = (
+                            anchor_dc_ptr
+                            + prev_safe * stride_adb
+                            + pid_h * stride_adh
+                        )
+                        pm = (offs_dz < HEAD_DIM) & prev_anc_valid
+                        km_cp = tl.load(
+                            prev_base + offs_dz, mask=pm, other=0.0
+                        ).to(tl.float16)
+                        vm_cp = tl.load(
+                            prev_base + stride_ads + offs_dz, mask=pm, other=0.0
+                        ).to(tl.float16)
+                        adc_z = (
+                            anchor_dc_ptr
+                            + phys_blk * stride_adb
+                            + pid_h * stride_adh
+                        )
+                        tl.store(adc_z + offs_dz, km_cp)
+                        tl.store(adc_z + stride_ads + offs_dz, vm_cp)
+                anc_lp = tl.minimum(
+                    blk_idx & (~ANCHOR_MACRO_MASK), tl.maximum(max_bt_cols - 1, 0)
+                )
+                fol_phys_anc = tl.load(
+                    block_table_ptr + req_idx * stride_btb + anc_lp,
+                    mask=(~is_anchor) & (max_bt_cols > 0),
+                    other=-1,
+                ).to(tl.int64)
+                anc_self_or_prev = tl.where(
+                    in_new_anc, tl.where(prev_anc_valid, prev_phys_anc, -1), phys_blk
+                )
+                phys_anc = tl.where(is_anchor, anc_self_or_prev, fol_phys_anc)
+            else:
+                anc_lp = tl.minimum(
+                    blk_idx & (~ANCHOR_MACRO_MASK), tl.maximum(max_bt_cols - 1, 0)
+                )
+                phys_anc = tl.load(
+                    block_table_ptr + req_idx * stride_btb + anc_lp,
+                    mask=(max_bt_cols > 0),
+                    other=-1,
+                ).to(tl.int64)
         anc_ok = (phys_anc >= 0) & (phys_anc < num_adc_blks)
         phys_anc_safe = tl.where(anc_ok, phys_anc, 0)
         adc_base = anchor_dc_ptr + phys_anc_safe * stride_adb + pid_h * stride_adh
@@ -3263,6 +3572,206 @@ if HAVE_TRITON:
         )
 
     @triton.jit
+    def _manifold_anchor_finalize_dc_kernel(
+        kv_sub_ptr,
+        slot_mapping_ptr,
+        seq_lens_ptr,
+        phys_list_ptr,
+        skip4_list_ptr,
+        anchor_dc_ptr,
+        cb_k_unpack_ptr,
+        cb_v_unpack_ptr,
+        num_kv_blks,
+        num_adc_blks,
+        num_reqs,
+        stride_cb,
+        stride_ch,
+        stride_adb,
+        stride_adh,
+        stride_ads,
+        BLOCK_SIZE: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        K_BITS: tl.constexpr,
+        V_BITS: tl.constexpr,
+        IS_S4D_K: tl.constexpr = False,
+        IS_S4D_V: tl.constexpr = False,
+        Q_LEN: tl.constexpr = 1,
+        ANCHOR_MACRO_MASK: tl.constexpr = 3,
+        SKIP_SINKS_BLK0: tl.constexpr = True,
+        USE_PHYS_LIST: tl.constexpr = False,
+    ):
+        """Populate `anchor_dc_slab[phys_blk]` when an all-zero-DC anchor page
+        reaches its final token (`off_t == BLOCK_SIZE - 1`).
+
+        CRITICAL GUARD: checks `max_abs(anchor_dc_slab[phys_blk]) == 0.0` before
+        writing. Only populates when currently all-zero (meaning all tokens `0..15`
+        were encoded with `gate == 0`), so it NEVER overwrites an already-populated
+        anchor DC (e.g. from partial-prefill exact DC or causal carry-forward).
+        """
+        K_PACK: tl.constexpr = (HEAD_DIM * K_BITS) // 8
+        V_PACK: tl.constexpr = (HEAD_DIM * V_BITS) // 8
+        V_OFF: tl.constexpr = BLOCK_SIZE * K_PACK
+        KSC_OFF: tl.constexpr = V_OFF + BLOCK_SIZE * V_PACK
+        VSC_OFF: tl.constexpr = KSC_OFF + BLOCK_SIZE * 2
+        pid_n, pid_h = tl.program_id(0), tl.program_id(1)
+        if USE_PHYS_LIST:
+            phys_blk = tl.load(phys_list_ptr + pid_n).to(tl.int64)
+            if (phys_blk < 0) or (phys_blk >= num_kv_blks) or (phys_blk >= num_adc_blks):
+                return
+            blk_idx = phys_blk * 0  # unused in USE_PHYS_LIST
+        else:
+            slot = tl.load(slot_mapping_ptr + pid_n).to(tl.int64)
+            if (slot < 0) or (slot >= num_kv_blks * BLOCK_SIZE):
+                return
+            phys_blk = slot // BLOCK_SIZE
+            off_t = slot - phys_blk * BLOCK_SIZE
+            if (off_t != (BLOCK_SIZE - 1)) or (phys_blk >= num_adc_blks):
+                return
+            req_idx = pid_n // Q_LEN
+            if req_idx >= num_reqs:
+                return
+            q_idx = pid_n - req_idx * Q_LEN
+            seq_len = tl.load(seq_lens_ptr + req_idx).to(tl.int64)
+            if seq_len <= 0:
+                return
+            pos = tl.maximum(0, seq_len - Q_LEN + q_idx)
+            blk_idx = pos // BLOCK_SIZE
+            if (blk_idx & ANCHOR_MACRO_MASK) != 0:
+                return
+
+        offs_d = tl.arange(0, HEAD_DIM)
+        adc_base = anchor_dc_ptr + phys_blk * stride_adb + pid_h * stride_adh
+        cur_kmu = tl.load(adc_base + offs_d).to(tl.float32)
+        cur_vmu = tl.load(adc_base + stride_ads + offs_d).to(tl.float32)
+        max_cur = tl.maximum(
+            tl.max(tl.abs(cur_kmu), axis=0), tl.max(tl.abs(cur_vmu), axis=0)
+        )
+        if max_cur != 0.0:
+            return
+
+        sub_base = kv_sub_ptr + phys_blk * stride_cb + pid_h * stride_ch
+        offs_t = tl.arange(0, BLOCK_SIZE)
+        if SKIP_SINKS_BLK0 and (BLOCK_SIZE > 4):
+            if USE_PHYS_LIST:
+                skip4 = tl.load(skip4_list_ptr + pid_n).to(tl.int32) != 0
+            else:
+                skip4 = blk_idx == 0
+            valid = tl.where(skip4, offs_t >= 4, offs_t >= 0)
+            denom = tl.where(skip4, float(BLOCK_SIZE - 4), float(BLOCK_SIZE))
+        else:
+            valid = offs_t >= 0
+            denom = float(BLOCK_SIZE)
+
+        k_sc, _ = _decode_sc_gate_i16(
+            tl.load(
+                (sub_base + KSC_OFF).to(tl.pointer_type(tl.int16)) + offs_t,
+                mask=valid,
+                other=0,
+            )
+        )
+        k_q = _unpack_codes_2d(
+            sub_base,
+            0,
+            0,
+            offs_t,
+            valid,
+            cb_k_unpack_ptr,
+            HEAD_DIM,
+            K_BITS,
+            IS_S4D=IS_S4D_K,
+        ).to(tl.float32)
+        k_vals = tl.where(valid[:, None], k_q * k_sc[:, None], 0.0)
+        k_mu = tl.sum(k_vals, axis=0) / denom
+        k_mu_f16 = tl.where(
+            k_mu == k_mu, tl.minimum(tl.maximum(k_mu, -65504.0), 65504.0), 0.0
+        ).to(tl.float16)
+
+        v_sc, _ = _decode_sc_gate_i16(
+            tl.load(
+                (sub_base + VSC_OFF).to(tl.pointer_type(tl.int16)) + offs_t,
+                mask=valid,
+                other=0,
+            )
+        )
+        v_q = _unpack_codes_2d(
+            sub_base,
+            V_OFF,
+            0,
+            offs_t,
+            valid,
+            cb_v_unpack_ptr,
+            HEAD_DIM,
+            V_BITS,
+            IS_S4D=IS_S4D_V,
+        ).to(tl.float32)
+        v_vals = tl.where(valid[:, None], v_q * v_sc[:, None], 0.0)
+        v_mu = tl.sum(v_vals, axis=0) / denom
+        v_mu_f16 = tl.where(
+            v_mu == v_mu, tl.minimum(tl.maximum(v_mu, -65504.0), 65504.0), 0.0
+        ).to(tl.float16)
+
+        tl.store(adc_base + offs_d, k_mu_f16)
+        tl.store(adc_base + stride_ads + offs_d, v_mu_f16)
+
+    @triton.jit
+    def _manifold_update_existing_sinks_kernel(
+        k_rot_ptr,
+        v_rot_ptr,
+        slot_mapping_ptr,
+        block_table_ptr,
+        seq_lens_ptr,
+        blk_to_sink_ptr,
+        sink_k_ptr,
+        sink_v_ptr,
+        num_reqs,
+        b2s_len,
+        n_sink_slots,
+        stride_kn,
+        stride_kh,
+        stride_vn,
+        stride_vh,
+        stride_btb,
+        stride_sks,
+        stride_skt,
+        stride_skh,
+        Q_LEN: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+    ):
+        """Drift-free pure-GPU update of existing exact BF16 sink slots for `pos < 4`.
+
+        Never mutates `blk_to_sink` (preventing Python/GPU sink_map drift during CG replay).
+        Exits immediately after 1 load whenever `pos >= 4`.
+        """
+        pid_n, pid_h = tl.program_id(0), tl.program_id(1)
+        slot = tl.load(slot_mapping_ptr + pid_n).to(tl.int64)
+        if slot < 0:
+            return
+        req_idx = pid_n // Q_LEN
+        if req_idx >= num_reqs:
+            return
+        q_idx = pid_n - req_idx * Q_LEN
+        seq_len = tl.load(seq_lens_ptr + req_idx).to(tl.int64)
+        if seq_len <= 0:
+            return
+        pos = seq_len - Q_LEN + q_idx
+        if (pos < 0) or (pos >= 4):
+            return
+        blk0 = tl.load(block_table_ptr + req_idx * stride_btb).to(tl.int64)
+        if (blk0 < 0) or (blk0 >= b2s_len):
+            return
+        s_slot = tl.load(blk_to_sink_ptr + blk0).to(tl.int64)
+        if (s_slot < 0) or (s_slot >= n_sink_slots):
+            return
+        offs_d = tl.arange(0, HEAD_DIM)
+        kv = tl.load(k_rot_ptr + pid_n * stride_kn + pid_h * stride_kh + offs_d).to(tl.float32)
+        vv = tl.load(v_rot_ptr + pid_n * stride_vn + pid_h * stride_vh + offs_d).to(tl.float32)
+        kv = tl.where((kv == kv) & (tl.abs(kv) < 1e38), kv, 0.0)
+        vv = tl.where((vv == vv) & (tl.abs(vv) < 1e38), vv, 0.0)
+        sk_off = s_slot * stride_sks + pos * stride_skt + pid_h * stride_skh
+        tl.store(sink_k_ptr + sk_off + offs_d, kv.to(sink_k_ptr.dtype.element_ty))
+        tl.store(sink_v_ptr + sk_off + offs_d, vv.to(sink_v_ptr.dtype.element_ty))
+
+    @triton.jit
     def _manifold_store_planar_kernel(
         k_rot_ptr,
         v_rot_ptr,
@@ -3270,10 +3779,15 @@ if HAVE_TRITON:
         v_gate_ptr,
         kv_sub_ptr,
         slot_mapping_ptr,
+        block_table_ptr,
+        seq_lens_ptr,
         cb_k_ptr,
         thr_k_ptr,
         cb_v_ptr,
         thr_v_ptr,
+        num_kv_blks,
+        max_bt_cols,
+        num_reqs,
         stride_kn,
         stride_kh,
         stride_vn,
@@ -3283,6 +3797,7 @@ if HAVE_TRITON:
         stride_cb,
         stride_cs,
         stride_ch,
+        stride_btb,
         BLOCK_SIZE: tl.constexpr,
         SUB_BLK: tl.constexpr,
         HEAD_DIM: tl.constexpr,
@@ -3292,6 +3807,9 @@ if HAVE_TRITON:
         HAS_GATES: tl.constexpr,
         IS_S4D_K: tl.constexpr = False,
         IS_S4D_V: tl.constexpr = False,
+        USE_CAUSAL_DC: tl.constexpr = False,
+        Q_LEN: tl.constexpr = 1,
+        PHASE_MODE: tl.constexpr = 0,
     ):
         K_PACK: tl.constexpr = (HEAD_DIM * K_BITS) // 8
         V_PACK: tl.constexpr = (HEAD_DIM * V_BITS) // 8
@@ -3300,9 +3818,10 @@ if HAVE_TRITON:
         VSC_OFF: tl.constexpr = KSC_OFF + SUB_BLK * 2
         KMU_OFF: tl.constexpr = VSC_OFF + SUB_BLK * 2
         VMU_OFF: tl.constexpr = KMU_OFF + HEAD_DIM * 2
+        N_SUB: tl.constexpr = BLOCK_SIZE // SUB_BLK
         pid_n, pid_h = tl.program_id(0), tl.program_id(1)
         slot = tl.load(slot_mapping_ptr + pid_n).to(tl.int64)
-        if slot < 0:
+        if (slot < 0) or (slot >= num_kv_blks * BLOCK_SIZE):
             return
         phys_blk = slot // BLOCK_SIZE
         rem = slot - phys_blk * BLOCK_SIZE
@@ -3314,21 +3833,127 @@ if HAVE_TRITON:
             + sub_in_blk * stride_cs
             + pid_h * stride_ch
         )
-        if (not HAS_GATES) and (off_t == 0):
+        if USE_CAUSAL_DC and (not HAS_GATES):
+            req_idx = pid_n // Q_LEN
+            if req_idx >= num_reqs:
+                return
+            q_idx = pid_n - req_idx * Q_LEN
+            seq_len = tl.load(seq_lens_ptr + req_idx).to(tl.int64)
+            if seq_len <= 0:
+                return
+            pos = tl.maximum(0, seq_len - Q_LEN + q_idx)
+            s_idx = pos // SUB_BLK
+            if PHASE_MODE == 1:
+                if s_idx != 0:
+                    return
+            elif PHASE_MODE == 2:
+                if s_idx == 0:
+                    return
+            in_new_sub = off_t <= q_idx
+            prev_s = tl.maximum(s_idx - 1, 0)
+            prev_blk_idx = prev_s // N_SUB
+            prev_sub_in_blk = prev_s - prev_blk_idx * N_SUB
+            need_prev = in_new_sub & (s_idx > 0)
+            prev_blk_valid = (
+                need_prev & (prev_blk_idx >= 0) & (prev_blk_idx < max_bt_cols)
+            )
+            prev_blk_safe = tl.where(prev_blk_valid, prev_blk_idx, 0)
+            prev_phys = tl.load(
+                block_table_ptr + req_idx * stride_btb + prev_blk_safe,
+                mask=prev_blk_valid,
+                other=-1,
+            ).to(tl.int64)
+            prev_ok = prev_blk_valid & (prev_phys >= 0) & (prev_phys < num_kv_blks)
+            mu_ok = (~in_new_sub) | prev_ok
+            src_pb = tl.where(
+                in_new_sub, tl.where(prev_ok, prev_phys, phys_blk), phys_blk
+            )
+            src_sb = tl.where(
+                in_new_sub, tl.where(prev_ok, prev_sub_in_blk, sub_in_blk), sub_in_blk
+            )
+            mu_sub_base = (
+                kv_sub_ptr
+                + src_pb * stride_cb
+                + src_sb * stride_cs
+                + pid_h * stride_ch
+            )
+            if off_t == 0:
+                is_self = (
+                    prev_ok
+                    & (prev_phys == phys_blk)
+                    & (prev_sub_in_blk == sub_in_blk)
+                )
+                if not is_self:
+                    offs_d = tl.arange(0, HEAD_DIM)
+                    pm = (offs_d < HEAD_DIM) & prev_ok
+                    kmu_cp = tl.load(
+                        (mu_sub_base + KMU_OFF).to(tl.pointer_type(tl.float16))
+                        + offs_d,
+                        mask=pm,
+                        other=0.0,
+                    ).to(tl.float16)
+                    vmu_cp = tl.load(
+                        (mu_sub_base + VMU_OFF).to(tl.pointer_type(tl.float16))
+                        + offs_d,
+                        mask=pm,
+                        other=0.0,
+                    ).to(tl.float16)
+                    tl.store(
+                        (sub_base + KMU_OFF).to(tl.pointer_type(tl.float16)) + offs_d,
+                        kmu_cp,
+                    )
+                    tl.store(
+                        (sub_base + VMU_OFF).to(tl.pointer_type(tl.float16)) + offs_d,
+                        vmu_cp,
+                    )
+            _quant_pack_1d_anchor(
+                k_rot_ptr,
+                pid_n * stride_kn + pid_h * stride_kh,
+                (mu_sub_base + KMU_OFF).to(tl.pointer_type(tl.float16)),
+                mu_ok,
+                sub_base,
+                off_t,
+                cb_k_ptr,
+                thr_k_ptr,
+                0,
+                KSC_OFF,
+                HEAD_DIM,
+                K_BITS,
+                True,
+                IS_S4D=IS_S4D_K,
+            )
+            _quant_pack_1d_anchor(
+                v_rot_ptr,
+                pid_n * stride_vn + pid_h * stride_vh,
+                (mu_sub_base + VMU_OFF).to(tl.pointer_type(tl.float16)),
+                mu_ok,
+                sub_base,
+                off_t,
+                cb_v_ptr,
+                thr_v_ptr,
+                V_OFF,
+                VSC_OFF,
+                HEAD_DIM,
+                V_BITS,
+                V_USE_PROJ_EXACT,
+                IS_S4D=IS_S4D_V,
+            )
+            return
+
+        if HAS_GATES:
+            gk_raw = tl.load(k_gate_ptr + pid_n * stride_gn + pid_h * stride_gh)
+            gk = gk_raw & 1
+            is_full_sub = (gk_raw >> 1) & 1
+            gv = tl.load(v_gate_ptr + pid_n * stride_gn + pid_h * stride_gh) & 1
+        else:
+            gk = 0
+            is_full_sub = 0
+            gv = 0
+        if (is_full_sub == 0) and (off_t == 0):
             offs_d = tl.arange(0, HEAD_DIM)
             z = tl.zeros((HEAD_DIM,), dtype=tl.float16)
             tl.store((sub_base + KMU_OFF).to(tl.pointer_type(tl.float16)) + offs_d, z)
             tl.store((sub_base + VMU_OFF).to(tl.pointer_type(tl.float16)) + offs_d, z)
-        gk = (
-            tl.load(k_gate_ptr + pid_n * stride_gn + pid_h * stride_gh)
-            if HAS_GATES
-            else 0
-        )
-        gv = (
-            tl.load(v_gate_ptr + pid_n * stride_gn + pid_h * stride_gh)
-            if HAS_GATES
-            else 0
-        )
         _quant_pack_1d(
             k_rot_ptr,
             pid_n * stride_kn + pid_h * stride_kh,
@@ -3359,6 +3984,168 @@ if HAVE_TRITON:
             V_USE_PROJ_EXACT,
             IS_S4D=IS_S4D_V,
         )
+
+    @triton.jit
+    def _manifold_subblock_finalize_dc_kernel(
+        kv_sub_ptr,
+        slot_mapping_ptr,
+        seq_lens_ptr,
+        sub_list_ptr,
+        skip4_list_ptr,
+        cb_k_unpack_ptr,
+        cb_v_unpack_ptr,
+        num_kv_blks,
+        num_reqs,
+        stride_cb,
+        stride_cs,
+        stride_ch,
+        BLOCK_SIZE: tl.constexpr,
+        SUB_BLK: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        K_BITS: tl.constexpr,
+        V_BITS: tl.constexpr,
+        IS_S4D_K: tl.constexpr = False,
+        IS_S4D_V: tl.constexpr = False,
+        Q_LEN: tl.constexpr = 1,
+        SKIP_SINKS_BLK0: tl.constexpr = True,
+        USE_SUB_LIST: tl.constexpr = False,
+    ):
+        """CG-safe finalizer for short-prompt (`<=4` tok) all-zero-DC `s_idx == 0`
+        sub-blocks when reaching `off_t == SUB_BLK - 1`.
+
+        CRITICAL GUARD: checks `max_abs(KMU_OFF, VMU_OFF) == 0.0` before writing, so
+        it NEVER mutates an already-populated `KMU_OFF/VMU_OFF`.
+        """
+        K_PACK: tl.constexpr = (HEAD_DIM * K_BITS) // 8
+        V_PACK: tl.constexpr = (HEAD_DIM * V_BITS) // 8
+        V_OFF: tl.constexpr = SUB_BLK * K_PACK
+        KSC_OFF: tl.constexpr = V_OFF + SUB_BLK * V_PACK
+        VSC_OFF: tl.constexpr = KSC_OFF + SUB_BLK * 2
+        KMU_OFF: tl.constexpr = VSC_OFF + SUB_BLK * 2
+        VMU_OFF: tl.constexpr = KMU_OFF + HEAD_DIM * 2
+        N_SUB: tl.constexpr = BLOCK_SIZE // SUB_BLK
+        pid_n, pid_h = tl.program_id(0), tl.program_id(1)
+        if USE_SUB_LIST:
+            sub_id = tl.load(sub_list_ptr + pid_n).to(tl.int64)
+            if sub_id < 0:
+                return
+            phys_blk = sub_id // N_SUB
+            sub_in_blk = sub_id - phys_blk * N_SUB
+            if phys_blk >= num_kv_blks:
+                return
+            s_idx = phys_blk * 0  # unused in USE_SUB_LIST
+        else:
+            slot = tl.load(slot_mapping_ptr + pid_n).to(tl.int64)
+            if (slot < 0) or (slot >= num_kv_blks * BLOCK_SIZE):
+                return
+            phys_blk = slot // BLOCK_SIZE
+            rem = slot - phys_blk * BLOCK_SIZE
+            sub_in_blk = rem // SUB_BLK
+            off_t = rem - sub_in_blk * SUB_BLK
+            if off_t != (SUB_BLK - 1):
+                return
+            req_idx = pid_n // Q_LEN
+            if req_idx >= num_reqs:
+                return
+            q_idx = pid_n - req_idx * Q_LEN
+            seq_len = tl.load(seq_lens_ptr + req_idx).to(tl.int64)
+            if seq_len <= 0:
+                return
+            pos = tl.maximum(0, seq_len - Q_LEN + q_idx)
+            s_idx = pos // SUB_BLK
+            if s_idx != 0:
+                return
+
+        sub_base = (
+            kv_sub_ptr
+            + phys_blk * stride_cb
+            + sub_in_blk * stride_cs
+            + pid_h * stride_ch
+        )
+        offs_d = tl.arange(0, HEAD_DIM)
+        cur_kmu = tl.load(
+            (sub_base + KMU_OFF).to(tl.pointer_type(tl.float16)) + offs_d
+        ).to(tl.float32)
+        cur_vmu = tl.load(
+            (sub_base + VMU_OFF).to(tl.pointer_type(tl.float16)) + offs_d
+        ).to(tl.float32)
+        max_cur = tl.maximum(
+            tl.max(tl.abs(cur_kmu), axis=0), tl.max(tl.abs(cur_vmu), axis=0)
+        )
+        if max_cur != 0.0:
+            return
+
+        if SKIP_SINKS_BLK0 and (SUB_BLK > 4):
+            if USE_SUB_LIST:
+                skip4 = tl.load(skip4_list_ptr + pid_n).to(tl.int32) != 0
+            else:
+                skip4 = s_idx == 0
+            min_t = tl.where(skip4, 4, 0)
+            denom = tl.where(skip4, float(SUB_BLK - 4), float(SUB_BLK))
+        else:
+            min_t = 0
+            denom = float(SUB_BLK)
+
+        TILE_T: tl.constexpr = (
+            8
+            if (HEAD_DIM >= 256 and SUB_BLK >= 8)
+            else (16 if SUB_BLK >= 16 else SUB_BLK)
+        )
+        k_sum = tl.zeros((HEAD_DIM,), dtype=tl.float32)
+        v_sum = tl.zeros((HEAD_DIM,), dtype=tl.float32)
+        for tb in tl.static_range(0, SUB_BLK, TILE_T):
+            offs_t = tl.arange(0, TILE_T)
+            sub_t = tb + offs_t
+            valid = sub_t >= min_t
+            k_sc, _ = _decode_sc_gate_i16(
+                tl.load(
+                    (sub_base + KSC_OFF).to(tl.pointer_type(tl.int16)) + sub_t,
+                    mask=valid,
+                    other=0,
+                )
+            )
+            k_q = _unpack_codes_2d(
+                sub_base,
+                0,
+                tb,
+                offs_t,
+                valid,
+                cb_k_unpack_ptr,
+                HEAD_DIM,
+                K_BITS,
+                IS_S4D=IS_S4D_K,
+            ).to(tl.float32)
+            k_sum += tl.sum(tl.where(valid[:, None], k_q * k_sc[:, None], 0.0), axis=0)
+            v_sc, _ = _decode_sc_gate_i16(
+                tl.load(
+                    (sub_base + VSC_OFF).to(tl.pointer_type(tl.int16)) + sub_t,
+                    mask=valid,
+                    other=0,
+                )
+            )
+            v_q = _unpack_codes_2d(
+                sub_base,
+                V_OFF,
+                tb,
+                offs_t,
+                valid,
+                cb_v_unpack_ptr,
+                HEAD_DIM,
+                V_BITS,
+                IS_S4D=IS_S4D_V,
+            ).to(tl.float32)
+            v_sum += tl.sum(tl.where(valid[:, None], v_q * v_sc[:, None], 0.0), axis=0)
+
+        k_mu = k_sum / denom
+        v_mu = v_sum / denom
+        k_mu_f16 = tl.where(
+            k_mu == k_mu, tl.minimum(tl.maximum(k_mu, -65504.0), 65504.0), 0.0
+        ).to(tl.float16)
+        v_mu_f16 = tl.where(
+            v_mu == v_mu, tl.minimum(tl.maximum(v_mu, -65504.0), 65504.0), 0.0
+        ).to(tl.float16)
+        tl.store((sub_base + KMU_OFF).to(tl.pointer_type(tl.float16)) + offs_d, k_mu_f16)
+        tl.store((sub_base + VMU_OFF).to(tl.pointer_type(tl.float16)) + offs_d, v_mu_f16)
 
     @triton.jit
     def _unpack_side_to_bf16(
@@ -3438,6 +4225,7 @@ if HAVE_TRITON:
         end_pos,
         first_sub,
         num_kv_blks,
+        num_adc_blks,
         stride_cb,
         stride_cs,
         stride_ch,
@@ -3479,7 +4267,7 @@ if HAVE_TRITON:
         if HAS_ANCHOR_DC:
             anc_blk_idx = blk_idx & (~ANCHOR_MACRO_MASK)
             phys_anc = tl.load(block_table_ptr + anc_blk_idx).to(tl.int64)
-            mu_valid = (phys_anc >= 0) & (phys_anc < num_kv_blks)
+            mu_valid = (phys_anc >= 0) & (phys_anc < num_adc_blks)
             phys_anc_safe = tl.where(mu_valid, phys_anc, 0)
             k_mu_ptr = (
                 anchor_dc_ptr + phys_anc_safe * stride_adb + pid_h * stride_adh
@@ -3583,7 +4371,9 @@ if HAVE_TRITON:
         w_new = tl.where(fin, tl.exp(lj - m_new), 0.0)
         denom = w_old + w_new
         inv_d = 1.0 / tl.maximum(denom, 1e-12)
-        o_merged = (oa * w_old[:, None] + oj * w_new[:, None]) * inv_d[:, None]
+        o_old = tl.where(w_old[:, None] > 0.0, oa * w_old[:, None], 0.0)
+        o_new = tl.where(w_new[:, None] > 0.0, oj * w_new[:, None], 0.0)
+        o_merged = (o_old + o_new) * inv_d[:, None]
         l_merged = tl.where(fin, m_new + tl.log(tl.maximum(denom, 1e-38)), m_new)
         tl.store(oa_ptrs, o_merged, mask=q_mask[:, None])
         tl.store(la_ptrs, l_merged, mask=q_mask)
@@ -3621,8 +4411,9 @@ if HAVE_TRITON:
         TOKS_PER_BLK: tl.constexpr,
         STRIDE_TBT: tl.constexpr,
         HK_CONST: tl.constexpr,
+        TAIL_RING_PAGES: tl.constexpr = 2,
     ):
-        """Stage-1 graph-safe batched `(B, q_len)` verify write to 2-page commit tail ring.
+        """Stage-1 graph-safe batched `(B, q_len)` verify write to commit tail ring.
 
         Writes candidate tokens `[past_len .. seq_len)` into tail ring slots
         `[(past_len % P) .. (past_len % P) + q_len)` WITHOUT flushing any uncommitted page.
@@ -3637,7 +4428,7 @@ if HAVE_TRITON:
         pos = past_len + q_i
         tail_start = (past_len // TAIL_SUB_BLK_C) * TAIL_SUB_BLK_C
         slot_in_ring = pos - tail_start
-        if slot_in_ring < 0 or slot_in_ring >= (2 * TAIL_SUB_BLK_C):
+        if slot_in_ring < 0 or slot_in_ring >= (TAIL_RING_PAGES * TAIL_SUB_BLK_C):
             return
         offs_d = tl.arange(0, HEAD_DIM)
         kv = tl.load(
@@ -4503,9 +5294,8 @@ if HAVE_TRITON:
 
     @triton.jit
     def _ld16(base, op, mul: tl.constexpr, k: tl.constexpr, mask):
-        return tl.load(base + op[None, :] * mul + k, mask=mask, other=0.0).to(
-            tl.float16
-        )
+        v = tl.load(base + op[None, :] * mul + k, mask=mask, other=0.0).to(tl.float32)
+        return tl.minimum(tl.maximum(v, -65504.0), 65504.0).to(tl.float16)
 
     @triton.jit
     def _ld32(base, op, mul: tl.constexpr, k: tl.constexpr):
@@ -4571,6 +5361,7 @@ if HAVE_TRITON:
         b2s_len,
         n_tail_blks,
         num_kv_blks,
+        num_adc_blks,
         stride_qb,
         stride_qq,
         stride_qh,
@@ -5112,8 +5903,8 @@ if HAVE_TRITON:
             # Unified full-width FP16 path: asymmetric K/V (4b2b, 4b_s4d2b, 3b2b, 4b3b, 5b4b)
             # + 3-bit + Causal Anchor-Page P=16 DC mode + FP64-reanchored Dual-Band DC
             offs_d = tl.arange(0, HEAD_DIM)
-            q_f16 = tl.load(q_base + offs_d[None, :], mask=mv2, other=0.0).to(tl.float16)
-            q_f32 = q_f16.to(tl.float32)
+            q_f32 = tl.load(q_base + offs_d[None, :], mask=mv2, other=0.0).to(tl.float32)
+            q_f16 = tl.minimum(tl.maximum(q_f32, -65504.0), 65504.0).to(tl.float16)
             acc = tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32)
             if HAS_DUAL_BAND:
                 offs_db = tl.arange(0, 16)
@@ -5238,7 +6029,7 @@ if HAVE_TRITON:
                     phys_anc = tl.load(
                         block_table_ptr + pid_b * stride_btb + anc_blk_idx
                     ).to(tl.int64)
-                    anc_ok = (phys_anc >= 0) & (phys_anc < num_kv_blks)
+                    anc_ok = (phys_anc >= 0) & (phys_anc < num_adc_blks)
                     phys_anc_safe = tl.where(anc_ok, phys_anc, 0)
                     k_mu = tl.load(
                         anchor_dc_ptr
@@ -5375,6 +6166,7 @@ if HAVE_TRITON:
         b2s_len,
         n_tail_blks,
         num_kv_blks,
+        num_adc_blks,
         stride_qb,
         stride_qq,
         stride_qh,
@@ -5654,7 +6446,7 @@ if HAVE_TRITON:
                 phys_anc = tl.load(
                     block_table_ptr + pid_b * stride_btb + anc_blk_idx
                 ).to(tl.int64)
-                anc_ok = (phys_anc >= 0) & (phys_anc < num_kv_blks)
+                anc_ok = (phys_anc >= 0) & (phys_anc < num_adc_blks)
                 phys_anc_safe = tl.where(anc_ok, phys_anc, 0)
                 k_mu = tl.load(
                     anchor_dc_ptr
@@ -5843,6 +6635,7 @@ if HAVE_TRITON:
         b2s_len,
         n_tail_blks,
         num_kv_blks,
+        num_adc_blks,
         stride_qq,
         stride_qh,
         stride_kq,
@@ -6013,7 +6806,7 @@ if HAVE_TRITON:
             if HAS_ANCHOR_DC:
                 anc_blk_idx = blk_idx & (~ANCHOR_MACRO_MASK)
                 phys_anc = tl.load(block_table_ptr + anc_blk_idx).to(tl.int64)
-                anc_ok = (phys_anc >= 0) & (phys_anc < num_kv_blks)
+                anc_ok = (phys_anc >= 0) & (phys_anc < num_adc_blks)
                 phys_anc_safe = tl.where(anc_ok, phys_anc, 0)
                 k_mu = tl.load(
                     anchor_dc_ptr
@@ -6271,6 +7064,93 @@ def _quantize_rotated_tensor_cpu(
     return packed, sc_u16.view(torch.uint8).reshape(*x_rot.shape[:2], 2)
 
 
+def _subblock_finalize_dc_cpu(
+    kv_sub4d: torch.Tensor,
+    phys_blk: int,
+    sub_in_blk: int,
+    head_dim: int,
+    sub_blk: int,
+    preset: ManifoldPreset,
+    layout: dict[str, tuple[int, int]],
+    *,
+    skip4: bool = False,
+) -> None:
+    """CPU/fallback helper: compute `(k_mu, v_mu)` from a completed all-zero-DC sub-block.
+
+    NEVER overwrites heads whose `k_mu`/`v_mu` is already non-zero.
+    """
+    if (
+        phys_blk < 0
+        or phys_blk >= kv_sub4d.shape[0]
+        or sub_in_blk < 0
+        or sub_in_blk >= kv_sub4d.shape[1]
+    ):
+        return
+    kmu0, kmu1 = layout["k_mu"]
+    vmu0, vmu1 = layout["v_mu"]
+    raw = kv_sub4d[phys_blk, sub_in_blk]  # [Hk, sub_bytes]
+    cur_kmu = raw[:, kmu0:kmu1].contiguous().view(torch.float16)
+    cur_vmu = raw[:, vmu0:vmu1].contiguous().view(torch.float16)
+    zero_heads = (cur_kmu == 0.0).all(dim=-1) & (cur_vmu == 0.0).all(dim=-1)
+    if not bool(zero_heads.any()):
+        return
+    Hk = kv_sub4d.shape[2]
+    kp, vp = (head_dim * preset.k_bits) // 8, (head_dim * preset.v_bits) // 8
+    k_raw = raw[:, layout["k_codes"][0] : layout["k_codes"][1]].reshape(Hk, sub_blk, kp)
+    v_raw = raw[:, layout["v_codes"][0] : layout["v_codes"][1]].reshape(Hk, sub_blk, vp)
+    if preset.is_s4d_k:
+        k_q = s4d_decode_4d(k_raw)
+    else:
+        cb_k = get_lloyd_max_codebook(preset.k_bits, kv_sub4d.device)[0]
+        k_q = cb_k[unpack_bits(k_raw, preset.k_bits, head_dim)]
+    if preset.is_s4d_v:
+        v_q = s4d_decode_4d(v_raw)
+    else:
+        cb_v = get_lloyd_max_codebook(preset.v_bits, kv_sub4d.device)[0]
+        v_q = cb_v[unpack_bits(v_raw, preset.v_bits, head_dim)]
+    k_sc, _ = unpack_scale_gate_u16(
+        raw[:, layout["k_sc"][0] : layout["k_sc"][1]]
+        .contiguous()
+        .view(torch.uint16)
+        .reshape(Hk, sub_blk)
+    )
+    v_sc, _ = unpack_scale_gate_u16(
+        raw[:, layout["v_sc"][0] : layout["v_sc"][1]]
+        .contiguous()
+        .view(torch.uint16)
+        .reshape(Hk, sub_blk)
+    )
+    k_vals = k_q * k_sc.unsqueeze(-1)
+    v_vals = v_q * v_sc.unsqueeze(-1)
+    if skip4 and sub_blk > NUM_EXACT_SINKS:
+        k_mu = k_vals[:, NUM_EXACT_SINKS:, :].mean(dim=1)
+        v_mu = v_vals[:, NUM_EXACT_SINKS:, :].mean(dim=1)
+    else:
+        k_mu = k_vals.mean(dim=1)
+        v_mu = v_vals.mean(dim=1)
+    k_mu_f16 = (
+        torch.nan_to_num(k_mu, nan=0.0, posinf=65504.0, neginf=-65504.0)
+        .clamp(-65504.0, 65504.0)
+        .to(torch.float16)
+    ).contiguous()
+    v_mu_f16 = (
+        torch.nan_to_num(v_mu, nan=0.0, posinf=65504.0, neginf=-65504.0)
+        .clamp(-65504.0, 65504.0)
+        .to(torch.float16)
+    ).contiguous()
+    if bool(zero_heads.all()):
+        raw[:, kmu0:kmu1] = k_mu_f16.view(torch.uint8)
+        raw[:, vmu0:vmu1] = v_mu_f16.view(torch.uint8)
+    else:
+        zh = zero_heads.unsqueeze(-1)
+        raw[:, kmu0:kmu1] = (
+            torch.where(zh, k_mu_f16, cur_kmu).contiguous().view(torch.uint8)
+        )
+        raw[:, vmu0:vmu1] = (
+            torch.where(zh, v_mu_f16, cur_vmu).contiguous().view(torch.uint8)
+        )
+
+
 def _compute_full_subblock_dc(
     k_rot: torch.Tensor,
     v_rot: torch.Tensor,
@@ -6280,80 +7160,224 @@ def _compute_full_subblock_dc(
     sub_blk: int,
     layout: dict[str, tuple[int, int]],
     sink_token_mask: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor] | None:
+    *,
+    copy_sub_src: torch.Tensor | None = None,
+    copy_sub_dst: torch.Tensor | None = None,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    """Compute exact DC for full sub-blocks, Rule-A partial `off_t==0` sub-blocks
+    (`>= 4` non-sink tokens), `copy_sub_src -> copy_sub_dst` carry-forward sub-blocks,
+    and `off_t > 0` continuation sub-blocks reading existing immutable `KMU/VMU`.
+
+    Returns `(k_gate, v_gate, completing_subs)` where `completing_subs` (int64 1D or None)
+    are continuation (`off_t > 0`) sub-blocks reaching `off_t == sub_blk - 1`.
+    """
     N, Hk, D = k_rot.shape
     device = k_rot.device
     n_sub = block_size // sub_blk
-    valid = slot_mapping >= 0
+    num_kv_blks = int(kv_sub4d.shape[0])
+    valid = (slot_mapping >= 0) & (slot_mapping < num_kv_blks * block_size)
     if not bool(valid.any()):
-        return None
-    sub_ids = torch.where(
-        valid, slot_mapping // sub_blk, torch.full_like(slot_mapping, -1)
+        return None, None, None
+    valid_idx = valid.nonzero(as_tuple=False).squeeze(-1)
+    sm_v = slot_mapping[valid_idx]
+    sub_v = sm_v // sub_blk
+    off_v = sm_v - sub_v * sub_blk
+    uniq_subs, inv, counts = torch.unique(
+        sub_v, return_inverse=True, return_counts=True
     )
-    _, inv, counts = torch.unique(
-        sub_ids[valid], return_inverse=True, return_counts=True
-    )
-    full_mask = counts == sub_blk
-    if not bool(full_mask.any()):
-        return None
-    M = int(full_mask.sum().item())
-    full_tok_idx = valid.nonzero(as_tuple=False).squeeze(-1)[full_mask[inv]]
-    full_sub_of_tok = sub_ids[full_tok_idx]
-    order = torch.argsort(full_sub_of_tok, stable=True)
-    sorted_idx = full_tok_idx[order].view(M, sub_blk)
-    sorted_subs = full_sub_of_tok[order].view(M, sub_blk)[:, 0]
+    U = int(uniq_subs.numel())
+    has_off0_cnt = torch.zeros(U, device=device, dtype=torch.int32)
+    has_off0_cnt.index_add_(0, inv, (off_v == 0).to(torch.int32))
+    has_off0_u = has_off0_cnt > 0
 
-    k_grp, v_grp = k_rot[sorted_idx].float(), v_rot[sorted_idx].float()
+    has_end_cnt = torch.zeros(U, device=device, dtype=torch.int32)
+    has_end_cnt.index_add_(0, inv, (off_v == (sub_blk - 1)).to(torch.int32))
+    has_end_u = has_end_cnt > 0
+
     if sink_token_mask is not None:
-        m = (~sink_token_mask[sorted_idx]).unsqueeze(-1).unsqueeze(-1)
+        non_sink_v = ~sink_token_mask[valid_idx].to(torch.bool)
     else:
-        k_norm = k_grp.square().sum(dim=-1).sqrt()
-        m = (
-            k_norm <= 3.0 * k_norm.median(dim=1, keepdim=True).values.clamp_min(1e-6)
-        ).unsqueeze(-1)
-    cnt = m.float().sum(dim=1).clamp_min(1.0)
-    k_mu_fp16 = (
-        torch.nan_to_num(
-            torch.where(m, k_grp, 0.0).sum(dim=1) / cnt,
-            nan=0.0,
-            posinf=65504.0,
-            neginf=-65504.0,
-        )
-        .clamp(-65504.0, 65504.0)
-        .to(torch.float16)
-    ).contiguous()
-    v_mu_fp16 = (
-        torch.nan_to_num(
-            torch.where(m, v_grp, 0.0).sum(dim=1) / cnt,
-            nan=0.0,
-            posinf=65504.0,
-            neginf=-65504.0,
-        )
-        .clamp(-65504.0, 65504.0)
-        .to(torch.float16)
-    ).contiguous()
-    sb, ss_ = sorted_subs // n_sub, sorted_subs % n_sub
+        non_sink_v = torch.ones_like(valid_idx, dtype=torch.bool)
+    ns_cnt = torch.zeros(U, device=device, dtype=torch.int32)
+    ns_cnt.index_add_(0, inv, non_sink_v.to(torch.int32))
+
+    full_u = counts == sub_blk
+    partial_exact_u = (counts < sub_blk) & has_off0_u & (ns_cnt >= 4)
+    cont_u = (counts < sub_blk) & (~has_off0_u)
+    comp_mask = cont_u & has_end_u
+    completing_subs = (
+        uniq_subs[comp_mask].contiguous() if bool(comp_mask.any()) else None
+    )
+
     kmu0, kmu1 = layout["k_mu"]
     vmu0, vmu1 = layout["v_mu"]
-    kv_sub4d[sb, ss_, :, kmu0:kmu1] = k_mu_fp16.view(torch.uint8)
-    kv_sub4d[sb, ss_, :, vmu0:vmu1] = v_mu_fp16.view(torch.uint8)
+    k_gate: torch.Tensor | None = None
+    v_gate: torch.Tensor | None = None
 
-    kd = k_grp - k_mu_fp16.float().unsqueeze(1)
-    vd = v_grp - v_mu_fp16.float().unsqueeze(1)
-    gk = kd.square().sum(dim=-1) < k_grp.square().sum(dim=-1)
-    gv = vd.square().sum(dim=-1) < v_grp.square().sum(dim=-1)
-    k_gate = torch.zeros((N, Hk), device=device, dtype=torch.uint8)
-    v_gate = torch.zeros((N, Hk), device=device, dtype=torch.uint8)
-    flat_idx = sorted_idx.reshape(-1)
-    k_rot[flat_idx] = (
-        torch.where(gk.unsqueeze(-1), kd, k_grp).reshape(-1, Hk, D).to(k_rot.dtype)
+    def _ensure_gates() -> tuple[torch.Tensor, torch.Tensor]:
+        nonlocal k_gate, v_gate
+        if k_gate is None:
+            k_gate = torch.zeros((N, Hk), device=device, dtype=torch.uint8)
+            v_gate = torch.zeros((N, Hk), device=device, dtype=torch.uint8)
+        assert v_gate is not None
+        return k_gate, v_gate
+
+    # Step A: Full sub-blocks (count == sub_blk)
+    if bool(full_u.any()):
+        M = int(full_u.sum().item())
+        full_v_pos = full_u[inv].nonzero(as_tuple=False).squeeze(-1)
+        full_tok_idx = valid_idx[full_v_pos]
+        full_sub_of_tok = sub_v[full_v_pos]
+        order = torch.argsort(full_sub_of_tok, stable=True)
+        sorted_idx = full_tok_idx[order].view(M, sub_blk)
+        sorted_subs = full_sub_of_tok[order].view(M, sub_blk)[:, 0]
+
+        k_grp, v_grp = k_rot[sorted_idx].float(), v_rot[sorted_idx].float()
+        if sink_token_mask is not None:
+            m = (~sink_token_mask[sorted_idx]).unsqueeze(-1).unsqueeze(-1)
+        else:
+            k_norm = k_grp.square().sum(dim=-1).sqrt()
+            m = (
+                k_norm <= 3.0 * k_norm.median(dim=1, keepdim=True).values.clamp_min(1e-6)
+            ).unsqueeze(-1)
+        cnt = m.float().sum(dim=1).clamp_min(1.0)
+        k_mu_fp16 = (
+            torch.nan_to_num(
+                torch.where(m, k_grp, 0.0).sum(dim=1) / cnt,
+                nan=0.0,
+                posinf=65504.0,
+                neginf=-65504.0,
+            )
+            .clamp(-65504.0, 65504.0)
+            .to(torch.float16)
+        ).contiguous()
+        v_mu_fp16 = (
+            torch.nan_to_num(
+                torch.where(m, v_grp, 0.0).sum(dim=1) / cnt,
+                nan=0.0,
+                posinf=65504.0,
+                neginf=-65504.0,
+            )
+            .clamp(-65504.0, 65504.0)
+            .to(torch.float16)
+        ).contiguous()
+        sb, ss_ = sorted_subs // n_sub, sorted_subs % n_sub
+        kv_sub4d[sb, ss_, :, kmu0:kmu1] = k_mu_fp16.view(torch.uint8)
+        kv_sub4d[sb, ss_, :, vmu0:vmu1] = v_mu_fp16.view(torch.uint8)
+
+        kd = k_grp - k_mu_fp16.float().unsqueeze(1)
+        vd = v_grp - v_mu_fp16.float().unsqueeze(1)
+        gk = kd.square().sum(dim=-1) < k_grp.square().sum(dim=-1)
+        gv = vd.square().sum(dim=-1) < v_grp.square().sum(dim=-1)
+        kg, vg = _ensure_gates()
+        flat_idx = sorted_idx.reshape(-1)
+        k_rot[flat_idx] = (
+            torch.where(gk.unsqueeze(-1), kd, k_grp).reshape(-1, Hk, D).to(k_rot.dtype)
+        )
+        v_rot[flat_idx] = (
+            torch.where(gv.unsqueeze(-1), vd, v_grp).reshape(-1, Hk, D).to(v_rot.dtype)
+        )
+        kg[flat_idx] = (gk.reshape(-1, Hk).to(torch.uint8) & 1) | 2
+        vg[flat_idx] = gv.reshape(-1, Hk).to(torch.uint8) & 1
+
+    # Step B: Partial prefill sub-blocks starting at off_t == 0 with >= 4 non-sink tokens
+    if bool(partial_exact_u.any()):
+        pe_subs_idx = partial_exact_u.nonzero(as_tuple=False).squeeze(-1)
+        P_e = int(pe_subs_idx.numel())
+        u_to_pe = torch.full((U,), -1, device=device, dtype=torch.int64)
+        u_to_pe[pe_subs_idx] = torch.arange(P_e, device=device, dtype=torch.int64)
+        pe_v_pos = partial_exact_u[inv].nonzero(as_tuple=False).squeeze(-1)
+        pe_tok_idx = valid_idx[pe_v_pos]
+        pe_grp = u_to_pe[inv[pe_v_pos]]
+        pe_ns = non_sink_v[pe_v_pos]
+
+        kf_pe = k_rot[pe_tok_idx].float()
+        vf_pe = v_rot[pe_tok_idx].float()
+        ns_pos = pe_ns.nonzero(as_tuple=False).squeeze(-1)
+        k_sum = torch.zeros((P_e, Hk, D), device=device, dtype=torch.float32)
+        v_sum = torch.zeros((P_e, Hk, D), device=device, dtype=torch.float32)
+        k_sum.index_add_(0, pe_grp[ns_pos], kf_pe[ns_pos])
+        v_sum.index_add_(0, pe_grp[ns_pos], vf_pe[ns_pos])
+        denom = ns_cnt[pe_subs_idx].to(torch.float32).clamp_min(1.0).view(P_e, 1, 1)
+        k_mu_pe = (
+            torch.nan_to_num(k_sum / denom, nan=0.0, posinf=65504.0, neginf=-65504.0)
+            .clamp(-65504.0, 65504.0)
+            .to(torch.float16)
+        ).contiguous()
+        v_mu_pe = (
+            torch.nan_to_num(v_sum / denom, nan=0.0, posinf=65504.0, neginf=-65504.0)
+            .clamp(-65504.0, 65504.0)
+            .to(torch.float16)
+        ).contiguous()
+        pe_sub_ids = uniq_subs[pe_subs_idx]
+        sb_pe, ss_pe = pe_sub_ids // n_sub, pe_sub_ids % n_sub
+        kv_sub4d[sb_pe, ss_pe, :, kmu0:kmu1] = k_mu_pe.view(torch.uint8)
+        kv_sub4d[sb_pe, ss_pe, :, vmu0:vmu1] = v_mu_pe.view(torch.uint8)
+
+        kd_pe = kf_pe - k_mu_pe[pe_grp].float()
+        vd_pe = vf_pe - v_mu_pe[pe_grp].float()
+        gk_pe = kd_pe.square().sum(dim=-1) < kf_pe.square().sum(dim=-1)
+        gv_pe = vd_pe.square().sum(dim=-1) < vf_pe.square().sum(dim=-1)
+        kg, vg = _ensure_gates()
+        k_rot[pe_tok_idx] = torch.where(gk_pe.unsqueeze(-1), kd_pe, kf_pe).to(k_rot.dtype)
+        v_rot[pe_tok_idx] = torch.where(gv_pe.unsqueeze(-1), vd_pe, vf_pe).to(v_rot.dtype)
+        kg[pe_tok_idx] = (gk_pe.to(torch.uint8) & 1) | 2
+        vg[pe_tok_idx] = gv_pe.to(torch.uint8) & 1
+
+    # Step C: Causal carry-forward copy (`copy_sub_src -> copy_sub_dst`) for `< 4`-tok
+    # partial sub-blocks with `s_idx > 0` (runs AFTER full & partial-exact sub-blocks!)
+    copied_dst_u = torch.zeros(U, device=device, dtype=torch.bool)
+    if (
+        copy_sub_src is not None
+        and copy_sub_dst is not None
+        and copy_sub_src.numel() > 0
+        and copy_sub_dst.numel() > 0
+    ):
+        src_s = copy_sub_src.to(device=device, dtype=torch.int64)
+        dst_s = copy_sub_dst.to(device=device, dtype=torch.int64)
+        n_cp = min(int(src_s.shape[0]), int(dst_s.shape[0]))
+        src_s, dst_s = src_s[:n_cp], dst_s[:n_cp]
+        max_sub_id = num_kv_blks * n_sub
+        v_cp = (src_s >= 0) & (src_s < max_sub_id) & (dst_s >= 0) & (dst_s < max_sub_id)
+        if bool(v_cp.any()):
+            src_s, dst_s = src_s[v_cp], dst_s[v_cp]
+            spb, ssb = src_s // n_sub, src_s % n_sub
+            dpb, dsb = dst_s // n_sub, dst_s % n_sub
+            kv_sub4d[dpb, dsb, :, kmu0:kmu1] = kv_sub4d[spb, ssb, :, kmu0:kmu1]
+            kv_sub4d[dpb, dsb, :, vmu0:vmu1] = kv_sub4d[spb, ssb, :, vmu0:vmu1]
+            copied_dst_u = (uniq_subs.unsqueeze(1) == dst_s.unsqueeze(0)).any(dim=1)
+
+    # Step D: Continuation sub-blocks (`off_t > 0`, `has_off0 == False`) AND copied `< 4`-tok
+    # carry-forward sub-blocks read their existing immutable `KMU/VMU` and encode with `g_t`.
+    read_existing_u = cont_u | (
+        (counts < sub_blk) & has_off0_u & (~partial_exact_u) & copied_dst_u
     )
-    v_rot[flat_idx] = (
-        torch.where(gv.unsqueeze(-1), vd, v_grp).reshape(-1, Hk, D).to(v_rot.dtype)
-    )
-    k_gate[flat_idx] = gk.reshape(-1, Hk).to(torch.uint8)
-    v_gate[flat_idx] = gv.reshape(-1, Hk).to(torch.uint8)
-    return k_gate, v_gate
+    if bool(read_existing_u.any()):
+        re_subs_idx = read_existing_u.nonzero(as_tuple=False).squeeze(-1)
+        R_e = int(re_subs_idx.numel())
+        u_to_re = torch.full((U,), -1, device=device, dtype=torch.int64)
+        u_to_re[re_subs_idx] = torch.arange(R_e, device=device, dtype=torch.int64)
+        re_v_pos = read_existing_u[inv].nonzero(as_tuple=False).squeeze(-1)
+        re_tok_idx = valid_idx[re_v_pos]
+        re_grp = u_to_re[inv[re_v_pos]]
+
+        re_sub_ids = uniq_subs[re_subs_idx]
+        sb_re, ss_re = re_sub_ids // n_sub, re_sub_ids % n_sub
+        k_mu_re = kv_sub4d[sb_re, ss_re, :, kmu0:kmu1].contiguous().view(torch.float16).float()
+        v_mu_re = kv_sub4d[sb_re, ss_re, :, vmu0:vmu1].contiguous().view(torch.float16).float()
+        kf_re = k_rot[re_tok_idx].float()
+        vf_re = v_rot[re_tok_idx].float()
+        kd_re = kf_re - k_mu_re[re_grp]
+        vd_re = vf_re - v_mu_re[re_grp]
+        gk_re = kd_re.square().sum(dim=-1) < kf_re.square().sum(dim=-1)
+        gv_re = vd_re.square().sum(dim=-1) < vf_re.square().sum(dim=-1)
+        kg, vg = _ensure_gates()
+        k_rot[re_tok_idx] = torch.where(gk_re.unsqueeze(-1), kd_re, kf_re).to(k_rot.dtype)
+        v_rot[re_tok_idx] = torch.where(gv_re.unsqueeze(-1), vd_re, vf_re).to(v_rot.dtype)
+        kg[re_tok_idx] = (gk_re.to(torch.uint8) & 1) | 2
+        vg[re_tok_idx] = gv_re.to(torch.uint8) & 1
+
+    return k_gate, v_gate, completing_subs
 
 
 def _launch_planar_store(
@@ -6370,11 +7394,38 @@ def _launch_planar_store(
     preset: ManifoldPreset,
     k_gate: torch.Tensor | None = None,
     v_gate: torch.Tensor | None = None,
+    *,
+    block_table: torch.Tensor | None = None,
+    seq_lens: torch.Tensor | None = None,
+    q_len: int = 1,
+    phase_mode: int = 0,
 ) -> None:
     N, Hk, D = k_rot.shape
     has_gates = k_gate is not None and v_gate is not None
+    use_causal = (not has_gates) and (block_table is not None) and (seq_lens is not None)
     dg = k_gate if k_gate is not None else kv_sub4d
     dvg = v_gate if v_gate is not None else kv_sub4d
+    if use_causal:
+        assert block_table is not None and seq_lens is not None
+        bt_p = (
+            block_table
+            if block_table.dtype == torch.int32 and block_table.is_contiguous()
+            else block_table.to(torch.int32).contiguous()
+        )
+        sl_p = (
+            seq_lens
+            if seq_lens.dtype == torch.int32 and seq_lens.is_contiguous()
+            else seq_lens.to(torch.int32).contiguous()
+        )
+        bt_stride0 = bt_p.stride(0)
+        max_bt_cols = int(bt_p.shape[1])
+        num_reqs = int(sl_p.shape[0])
+    else:
+        bt_p = sm
+        sl_p = sm
+        bt_stride0 = 1
+        max_bt_cols = 0
+        num_reqs = 0
     _manifold_store_planar_kernel[(N, Hk)](
         k_rot,
         v_rot,
@@ -6382,10 +7433,15 @@ def _launch_planar_store(
         dvg,
         kv_sub4d,
         sm,
+        bt_p,
+        sl_p,
         cb_k,
         thr_k,
         cb_v,
         thr_v,
+        int(kv_sub4d.shape[0]),
+        max_bt_cols,
+        num_reqs,
         k_rot.stride(0),
         k_rot.stride(1),
         v_rot.stride(0),
@@ -6395,6 +7451,7 @@ def _launch_planar_store(
         kv_sub4d.stride(0),
         kv_sub4d.stride(1),
         kv_sub4d.stride(2),
+        bt_stride0,
         BLOCK_SIZE=block_size,
         SUB_BLK=sub_blk,
         HEAD_DIM=D,
@@ -6404,6 +7461,9 @@ def _launch_planar_store(
         HAS_GATES=has_gates,
         IS_S4D_K=preset.is_s4d_k,
         IS_S4D_V=preset.is_s4d_v,
+        USE_CAUSAL_DC=use_causal,
+        Q_LEN=max(1, int(q_len)),
+        PHASE_MODE=int(phase_mode),
     )
 
 
@@ -6678,6 +7738,12 @@ def manifold_store(
     dual_band_carrier: object | None = None,
     positions: torch.Tensor | None = None,
     absorbed_rv: bool = False,
+    block_table: torch.Tensor | None = None,
+    seq_lens: torch.Tensor | None = None,
+    q_len: int = 1,
+    skip_sinks_blk0: bool = True,
+    copy_sub_src: torch.Tensor | None = None,
+    copy_sub_dst: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     N, Hk, D = key.shape
     if N == 0:
@@ -6693,6 +7759,7 @@ def manifold_store(
     kv_sub4d = as_planar_subblocks(kv_cache, sub_blk)
     layout = subblock_layout(D, preset, sub_blk=sub_blk)
     on_gpu = key.is_cuda or getattr(key, "is_xpu", False)
+    eff_q = max(1, int(q_len))
     work_dtype = (
         key.dtype if key.dtype in (torch.bfloat16, torch.float16) else torch.float32
     )
@@ -6711,6 +7778,465 @@ def manifold_store(
         else slot_mapping.to(torch.int64).contiguous()
     )
     can_triton = HAVE_TRITON and on_gpu and (D & (D - 1)) == 0
+    in_cg_cap = _is_graph_capturing(key.device)
+    # Rule B pure-GPU zero-host-sync fast path for uniform decode (`q_len == 1`) &
+    # uniform spec-verify (`2 <= q_len < sub_blk`). Never bypass `eff_q < sub_blk`
+    # during CG capture: `eff_q >= sub_blk` spans multiple sub-block boundaries in
+    # parallel and would race on `KMU_OFF`/`VMU_OFF`.
+    use_causal_fast = (
+        block_table is not None
+        and seq_lens is not None
+        and eff_q < sub_blk
+    )
+
+    if use_causal_fast:
+        assert block_table is not None and seq_lens is not None
+        if can_triton:
+            cb_k, thr_k = _get_encode_cb_thr(preset.k_bits, preset.is_s4d_k, key.device)
+            cb_v, thr_v = _get_encode_cb_thr(preset.v_bits, preset.is_s4d_v, key.device)
+            cb_k_u = _get_unpack_cb_f32_side(preset.k_bits, preset.is_s4d_k, key.device)
+            cb_v_u = _get_unpack_cb_f32_side(preset.v_bits, preset.is_s4d_v, key.device)
+            bt_p = (
+                block_table
+                if block_table.dtype == torch.int32 and block_table.is_contiguous()
+                else block_table.to(torch.int32).contiguous()
+            )
+            sl_p = (
+                seq_lens
+                if seq_lens.dtype == torch.int32 and seq_lens.is_contiguous()
+                else seq_lens.to(torch.int32).contiguous()
+            )
+            n_warps = 2 if D <= 128 else 4
+            if eff_q == 1:
+                _launch_planar_store(
+                    k_rot,
+                    v_rot,
+                    kv_sub4d,
+                    sm,
+                    cb_k,
+                    thr_k,
+                    cb_v,
+                    thr_v,
+                    block_size,
+                    sub_blk,
+                    preset,
+                    block_table=bt_p,
+                    seq_lens=sl_p,
+                    q_len=1,
+                    phase_mode=0,
+                )
+                _manifold_subblock_finalize_dc_kernel[(N, Hk)](
+                    kv_sub4d,
+                    sm,
+                    sl_p,
+                    sl_p,
+                    sl_p,
+                    cb_k_u,
+                    cb_v_u,
+                    int(kv_sub4d.shape[0]),
+                    int(sl_p.shape[0]),
+                    kv_sub4d.stride(0),
+                    kv_sub4d.stride(1),
+                    kv_sub4d.stride(2),
+                    BLOCK_SIZE=block_size,
+                    SUB_BLK=sub_blk,
+                    HEAD_DIM=D,
+                    K_BITS=preset.k_bits,
+                    V_BITS=preset.v_bits,
+                    IS_S4D_K=preset.is_s4d_k,
+                    IS_S4D_V=preset.is_s4d_v,
+                    Q_LEN=1,
+                    SKIP_SINKS_BLK0=bool(skip_sinks_blk0),
+                    USE_SUB_LIST=False,
+                    num_warps=n_warps,
+                )
+            else:
+                # 3-phase race-free verify: S0_ONLY -> finalize_dc -> NON_S0_ONLY
+                _launch_planar_store(
+                    k_rot,
+                    v_rot,
+                    kv_sub4d,
+                    sm,
+                    cb_k,
+                    thr_k,
+                    cb_v,
+                    thr_v,
+                    block_size,
+                    sub_blk,
+                    preset,
+                    block_table=bt_p,
+                    seq_lens=sl_p,
+                    q_len=eff_q,
+                    phase_mode=1,
+                )
+                _manifold_subblock_finalize_dc_kernel[(N, Hk)](
+                    kv_sub4d,
+                    sm,
+                    sl_p,
+                    sl_p,
+                    sl_p,
+                    cb_k_u,
+                    cb_v_u,
+                    int(kv_sub4d.shape[0]),
+                    int(sl_p.shape[0]),
+                    kv_sub4d.stride(0),
+                    kv_sub4d.stride(1),
+                    kv_sub4d.stride(2),
+                    BLOCK_SIZE=block_size,
+                    SUB_BLK=sub_blk,
+                    HEAD_DIM=D,
+                    K_BITS=preset.k_bits,
+                    V_BITS=preset.v_bits,
+                    IS_S4D_K=preset.is_s4d_k,
+                    IS_S4D_V=preset.is_s4d_v,
+                    Q_LEN=eff_q,
+                    SKIP_SINKS_BLK0=bool(skip_sinks_blk0),
+                    USE_SUB_LIST=False,
+                    num_warps=n_warps,
+                )
+                _launch_planar_store(
+                    k_rot,
+                    v_rot,
+                    kv_sub4d,
+                    sm,
+                    cb_k,
+                    thr_k,
+                    cb_v,
+                    thr_v,
+                    block_size,
+                    sub_blk,
+                    preset,
+                    block_table=bt_p,
+                    seq_lens=sl_p,
+                    q_len=eff_q,
+                    phase_mode=2,
+                )
+            return (k_rot, v_rot) if return_rotated else None
+
+        # CPU / non-Triton fallback mirroring exact Rule B causal DC carry-forward + finalize
+        n_sub = block_size // sub_blk
+        num_kv_blks = int(kv_sub4d.shape[0])
+        B_fb = int(seq_lens.shape[0])
+        max_bt_cols = int(block_table.shape[1])
+        kp, vp = (D * preset.k_bits) // 8, (D * preset.v_bits) // 8
+        k0, v0 = layout["k_codes"][0], layout["v_codes"][0]
+        ksc0, vsc0 = layout["k_sc"][0], layout["v_sc"][0]
+        kmu0, kmu1 = layout["k_mu"]
+        vmu0, vmu1 = layout["v_mu"]
+
+        def _cpu_causal_phase(phase_mode: int) -> list[tuple[int, int]]:
+            fin_list: list[tuple[int, int]] = []
+            tok_meta: list[
+                tuple[int, int, int, int, torch.Tensor | None, torch.Tensor | None]
+            ] = []
+            copy_ops: list[tuple[int, int, int, int]] = []
+            zero_ops: list[tuple[int, int]] = []
+            for gi in range(N):
+                s_i = int(sm[gi].item())
+                if s_i < 0 or s_i >= num_kv_blks * block_size:
+                    continue
+                req_i = gi // eff_q
+                if req_i >= B_fb:
+                    continue
+                sl_i = int(seq_lens[req_i].item())
+                if sl_i <= 0:
+                    continue
+                q_i = gi - req_i * eff_q
+                pos_i = max(0, sl_i - eff_q + q_i)
+                s_idx = pos_i // sub_blk
+                if phase_mode == 1 and s_idx != 0:
+                    continue
+                if phase_mode == 2 and s_idx == 0:
+                    continue
+                pb, rem = divmod(s_i, block_size)
+                sb, ot = divmod(rem, sub_blk)
+                k_mu_t: torch.Tensor | None = None
+                v_mu_t: torch.Tensor | None = None
+                if ot <= q_i:
+                    if s_idx > 0:
+                        prev_s = s_idx - 1
+                        prev_blk_idx, prev_sb = divmod(prev_s, n_sub)
+                        prev_pb = (
+                            int(block_table[req_i, prev_blk_idx].item())
+                            if 0 <= prev_blk_idx < max_bt_cols
+                            else -1
+                        )
+                        if 0 <= prev_pb < num_kv_blks:
+                            k_mu_t = (
+                                kv_sub4d[prev_pb, prev_sb, :, kmu0:kmu1]
+                                .contiguous()
+                                .view(torch.float16)
+                                .float()
+                            )
+                            v_mu_t = (
+                                kv_sub4d[prev_pb, prev_sb, :, vmu0:vmu1]
+                                .contiguous()
+                                .view(torch.float16)
+                                .float()
+                            )
+                            if ot == 0 and not (prev_pb == pb and prev_sb == sb):
+                                copy_ops.append((prev_pb, prev_sb, pb, sb))
+                        elif ot == 0:
+                            zero_ops.append((pb, sb))
+                    elif ot == 0:
+                        zero_ops.append((pb, sb))
+                else:
+                    k_mu_t = (
+                        kv_sub4d[pb, sb, :, kmu0:kmu1]
+                        .contiguous()
+                        .view(torch.float16)
+                        .float()
+                    )
+                    v_mu_t = (
+                        kv_sub4d[pb, sb, :, vmu0:vmu1]
+                        .contiguous()
+                        .view(torch.float16)
+                        .float()
+                    )
+                tok_meta.append((gi, pb, sb, ot, k_mu_t, v_mu_t))
+                if s_idx == 0 and ot == sub_blk - 1:
+                    fin_list.append((pb, sb))
+
+            for pb_z, sb_z in zero_ops:
+                kv_sub4d[pb_z, sb_z, :, kmu0:kmu1] = 0
+                kv_sub4d[pb_z, sb_z, :, vmu0:vmu1] = 0
+            for spb, ssb, dpb, dsb in copy_ops:
+                kv_sub4d[dpb, dsb, :, kmu0:kmu1] = kv_sub4d[spb, ssb, :, kmu0:kmu1]
+                kv_sub4d[dpb, dsb, :, vmu0:vmu1] = kv_sub4d[spb, ssb, :, vmu0:vmu1]
+
+            if tok_meta:
+                sel_idx = torch.tensor(
+                    [t[0] for t in tok_meta], device=key.device, dtype=torch.int64
+                )
+                kf = k_rot.index_select(0, sel_idx).float()
+                vf = v_rot.index_select(0, sel_idx).float()
+                k_res = kf.clone()
+                v_res = vf.clone()
+                gk = torch.zeros((len(tok_meta), Hk), device=key.device, dtype=torch.uint8)
+                gv = torch.zeros((len(tok_meta), Hk), device=key.device, dtype=torch.uint8)
+                for row_i, (_, _, _, _, km_t, vm_t) in enumerate(tok_meta):
+                    if km_t is not None and vm_t is not None:
+                        kd = kf[row_i] - km_t
+                        vd = vf[row_i] - vm_t
+                        gkr = kd.square().sum(dim=-1) < kf[row_i].square().sum(dim=-1)
+                        gvr = vd.square().sum(dim=-1) < vf[row_i].square().sum(dim=-1)
+                        k_res[row_i] = torch.where(gkr.unsqueeze(-1), kd, kf[row_i])
+                        v_res[row_i] = torch.where(gvr.unsqueeze(-1), vd, vf[row_i])
+                        gk[row_i] = gkr.to(torch.uint8)
+                        gv[row_i] = gvr.to(torch.uint8)
+                k_codes, k_sc_b = _quantize_rotated_tensor_cpu(
+                    k_res, preset.k_bits, preset, gate=gk, is_value=False
+                )
+                v_codes, v_sc_b = _quantize_rotated_tensor_cpu(
+                    v_res, preset.v_bits, preset, gate=gv, is_value=True
+                )
+                for row_i, (_, pb, sb, ot, _, _) in enumerate(tok_meta):
+                    kv_sub4d[pb, sb, :, k0 + ot * kp : k0 + (ot + 1) * kp] = k_codes[row_i]
+                    kv_sub4d[pb, sb, :, v0 + ot * vp : v0 + (ot + 1) * vp] = v_codes[row_i]
+                    kv_sub4d[pb, sb, :, ksc0 + ot * 2 : ksc0 + (ot + 1) * 2] = k_sc_b[row_i]
+                    kv_sub4d[pb, sb, :, vsc0 + ot * 2 : vsc0 + (ot + 1) * 2] = v_sc_b[row_i]
+            return fin_list
+
+        if eff_q == 1:
+            fin_s0 = _cpu_causal_phase(0)
+            for pb_f, sb_f in fin_s0:
+                _subblock_finalize_dc_cpu(
+                    kv_sub4d,
+                    pb_f,
+                    sb_f,
+                    D,
+                    sub_blk,
+                    preset,
+                    layout,
+                    skip4=bool(skip_sinks_blk0),
+                )
+        else:
+            fin_s0 = _cpu_causal_phase(1)
+            for pb_f, sb_f in fin_s0:
+                _subblock_finalize_dc_cpu(
+                    kv_sub4d,
+                    pb_f,
+                    sb_f,
+                    D,
+                    sub_blk,
+                    preset,
+                    layout,
+                    skip4=bool(skip_sinks_blk0),
+                )
+            _cpu_causal_phase(2)
+        return (k_rot, v_rot) if return_rotated else None
+
+    def _derive_copy_subs_from_bt(
+        sel_orig_idx: torch.Tensor | None,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        if copy_sub_src is not None and copy_sub_dst is not None:
+            return copy_sub_src, copy_sub_dst
+        if block_table is None or seq_lens is None:
+            return None, None
+        n_sub_d = block_size // sub_blk
+        B_d = int(seq_lens.shape[0])
+        max_bt_d = int(block_table.shape[1])
+        idx_iter = (
+            sel_orig_idx.tolist() if sel_orig_idx is not None else list(range(N))
+        )
+        src_l: list[int] = []
+        dst_l: list[int] = []
+        seen_dst: set[int] = set()
+        for orig_i in idx_iter:
+            s_val = int(sm[orig_i].item())
+            if s_val < 0 or (s_val % sub_blk) != 0:
+                continue
+            req_i = orig_i // eff_q
+            if req_i >= B_d:
+                continue
+            sl_i = int(seq_lens[req_i].item())
+            if sl_i <= 0:
+                continue
+            q_i = orig_i - req_i * eff_q
+            pos_i = max(0, sl_i - eff_q + q_i)
+            s_idx = pos_i // sub_blk
+            if s_idx <= 0:
+                continue
+            prev_s = s_idx - 1
+            prev_blk_idx, prev_sb = divmod(prev_s, n_sub_d)
+            if prev_blk_idx >= max_bt_d:
+                continue
+            prev_pb = int(block_table[req_i, prev_blk_idx].item())
+            if prev_pb < 0 or prev_pb >= kv_sub4d.shape[0]:
+                continue
+            cur_sub_id = s_val // sub_blk
+            if cur_sub_id in seen_dst:
+                continue
+            seen_dst.add(cur_sub_id)
+            src_l.append(prev_pb * n_sub_d + prev_sb)
+            dst_l.append(cur_sub_id)
+        if not src_l:
+            return None, None
+        return (
+            torch.tensor(src_l, device=key.device, dtype=torch.int64),
+            torch.tensor(dst_l, device=key.device, dtype=torch.int64),
+        )
+
+    def _finalize_completing_subs(
+        comp_subs: torch.Tensor | None,
+        sel_orig_idx: torch.Tensor | None = None,
+    ) -> None:
+        if comp_subs is None or comp_subs.numel() == 0:
+            return
+        n_sub_f = block_size // sub_blk
+        if not skip_sinks_blk0:
+            skip4_mask = torch.zeros(
+                comp_subs.shape, device=key.device, dtype=torch.bool
+            )
+        else:
+            sb_comp = comp_subs % n_sub_f
+            is_s0 = sb_comp == 0
+            if positions is not None:
+                pos_1d = positions[0] if positions.ndim == 2 else positions
+                if sel_orig_idx is not None:
+                    sm_c = sm[sel_orig_idx]
+                    pos_c = pos_1d[sel_orig_idx]
+                else:
+                    sm_c = sm
+                    pos_c = pos_1d
+                s0_end = (
+                    (sm_c >= 0)
+                    & ((sm_c % sub_blk) == (sub_blk - 1))
+                    & (pos_c >= 0)
+                    & (pos_c < sub_blk)
+                )
+                if bool(s0_end.any()):
+                    s0_subs = sm_c[s0_end] // sub_blk
+                    is_s0 = is_s0 & (
+                        comp_subs.unsqueeze(1) == s0_subs.unsqueeze(0)
+                    ).any(dim=1)
+                else:
+                    is_s0 = torch.zeros_like(is_s0)
+            elif block_table is not None:
+                if seq_lens is not None:
+                    orig_idx = (
+                        sel_orig_idx
+                        if sel_orig_idx is not None
+                        else torch.arange(N, device=key.device, dtype=torch.int64)
+                    )
+                    sm_c = sm[orig_idx]
+                    req_c = orig_idx // eff_q
+                    B_c = int(seq_lens.shape[0])
+                    valid_req = req_c < B_c
+                    req_safe = req_c.clamp(0, max(0, B_c - 1))
+                    sl_c = seq_lens[req_safe].to(torch.int64)
+                    q_c = orig_idx - req_c * eff_q
+                    pos_c = (sl_c - eff_q + q_c).clamp_min(0)
+                    s0_end = (
+                        valid_req
+                        & (sl_c > 0)
+                        & (sm_c >= 0)
+                        & ((sm_c % sub_blk) == (sub_blk - 1))
+                        & (pos_c < sub_blk)
+                    )
+                    if bool(s0_end.any()):
+                        s0_subs = sm_c[s0_end] // sub_blk
+                        is_s0 = is_s0 & (
+                            comp_subs.unsqueeze(1) == s0_subs.unsqueeze(0)
+                        ).any(dim=1)
+                    else:
+                        is_s0 = torch.zeros_like(is_s0)
+                elif block_table.shape[1] > 0:
+                    blk0s = block_table[:, 0].to(
+                        device=key.device, dtype=torch.int64
+                    )
+                    valid_b0 = blk0s >= 0
+                    if bool(valid_b0.any()):
+                        pb_comp = comp_subs // n_sub_f
+                        is_s0 = is_s0 & (
+                            pb_comp.unsqueeze(1) == blk0s[valid_b0].unsqueeze(0)
+                        ).any(dim=1)
+                    else:
+                        is_s0 = torch.zeros_like(is_s0)
+            skip4_mask = is_s0
+        skip4_u8 = skip4_mask.to(torch.uint8)
+        if can_triton:
+            cb_k_u = _get_unpack_cb_f32_side(preset.k_bits, preset.is_s4d_k, key.device)
+            cb_v_u = _get_unpack_cb_f32_side(preset.v_bits, preset.is_s4d_v, key.device)
+            _manifold_subblock_finalize_dc_kernel[(int(comp_subs.shape[0]), Hk)](
+                kv_sub4d,
+                sm,
+                sm,
+                comp_subs,
+                skip4_u8,
+                cb_k_u,
+                cb_v_u,
+                int(kv_sub4d.shape[0]),
+                0,
+                kv_sub4d.stride(0),
+                kv_sub4d.stride(1),
+                kv_sub4d.stride(2),
+                BLOCK_SIZE=block_size,
+                SUB_BLK=sub_blk,
+                HEAD_DIM=D,
+                K_BITS=preset.k_bits,
+                V_BITS=preset.v_bits,
+                IS_S4D_K=preset.is_s4d_k,
+                IS_S4D_V=preset.is_s4d_v,
+                Q_LEN=1,
+                SKIP_SINKS_BLK0=bool(skip_sinks_blk0),
+                USE_SUB_LIST=True,
+                num_warps=2 if D <= 128 else 4,
+            )
+        else:
+            for sid, sk4 in zip(comp_subs.tolist(), skip4_mask.tolist()):
+                pb_f, sb_f = divmod(int(sid), n_sub_f)
+                _subblock_finalize_dc_cpu(
+                    kv_sub4d,
+                    pb_f,
+                    sb_f,
+                    D,
+                    sub_blk,
+                    preset,
+                    layout,
+                    skip4=bool(sk4),
+                )
+
     if can_triton:
         cb_k, thr_k = _get_encode_cb_thr(preset.k_bits, preset.is_s4d_k, key.device)
         cb_v, thr_v = _get_encode_cb_thr(preset.v_bits, preset.is_s4d_v, key.device)
@@ -6718,7 +8244,7 @@ def manifold_store(
         if (
             sub_blk <= N
             and (sub_blk & (sub_blk - 1)) == 0
-            and not _is_graph_capturing(key.device)
+            and not in_cg_cap
         ):
             tok_starts: torch.Tensor | None = None
             sub_ids: torch.Tensor | None = None
@@ -6783,25 +8309,23 @@ def manifold_store(
                     k_rem = k_rot[rem_idx].contiguous()
                     v_rem = v_rot[rem_idx].contiguous()
                     sm_rem = sm[rem_idx].contiguous()
-                    kg_rem: torch.Tensor | None = None
-                    vg_rem: torch.Tensor | None = None
-                    if rem_has_full:
-                        gates_rem = _compute_full_subblock_dc(
-                            k_rem,
-                            v_rem,
-                            kv_sub4d,
-                            sm_rem,
-                            block_size,
-                            sub_blk,
-                            layout,
-                            sink_token_mask=(
-                                sink_token_mask[rem_idx]
-                                if sink_token_mask is not None
-                                else None
-                            ),
-                        )
-                        if gates_rem is not None:
-                            kg_rem, vg_rem = gates_rem
+                    cp_src_rem, cp_dst_rem = _derive_copy_subs_from_bt(rem_idx)
+                    kg_rem, vg_rem, comp_rem = _compute_full_subblock_dc(
+                        k_rem,
+                        v_rem,
+                        kv_sub4d,
+                        sm_rem,
+                        block_size,
+                        sub_blk,
+                        layout,
+                        sink_token_mask=(
+                            sink_token_mask[rem_idx]
+                            if sink_token_mask is not None
+                            else None
+                        ),
+                        copy_sub_src=cp_src_rem,
+                        copy_sub_dst=cp_dst_rem,
+                    )
                     _launch_planar_store(
                         k_rem,
                         v_rem,
@@ -6817,10 +8341,12 @@ def manifold_store(
                         kg_rem,
                         vg_rem,
                     )
+                    _finalize_completing_subs(comp_rem, rem_idx)
                 return (k_rot, v_rot) if return_rotated else None
 
     k_gate: torch.Tensor | None = None
     v_gate: torch.Tensor | None = None
+    comp_subs: torch.Tensor | None = None
     # Never allow _compute_full_subblock_dc to mutate caller-owned key/value tensors
     # in-place (critical when absorbed_rv=True because v_rot aliases value!).
     k_work = (
@@ -6833,8 +8359,9 @@ def manifold_store(
         if (return_rotated or absorbed_rv or v_rot.data_ptr() == value.data_ptr())
         else v_rot
     )
-    if sub_blk <= N and not _is_graph_capturing(key.device):
-        gates = _compute_full_subblock_dc(
+    if not in_cg_cap:
+        cp_src, cp_dst = _derive_copy_subs_from_bt(None)
+        k_gate, v_gate, comp_subs = _compute_full_subblock_dc(
             k_work,
             v_work,
             kv_sub4d,
@@ -6843,9 +8370,9 @@ def manifold_store(
             sub_blk,
             layout,
             sink_token_mask=sink_token_mask,
+            copy_sub_src=cp_src,
+            copy_sub_dst=cp_dst,
         )
-        if gates is not None:
-            k_gate, v_gate = gates
 
     if can_triton:
         _launch_planar_store(
@@ -6863,27 +8390,38 @@ def manifold_store(
             k_gate,
             v_gate,
         )
+        _finalize_completing_subs(comp_subs)
         return (k_rot, v_rot) if return_rotated else None
 
+    k_gate_bits = (k_gate & 1) if k_gate is not None else None
+    v_gate_bits = (v_gate & 1) if v_gate is not None else None
     k_codes, k_sc_b = _quantize_rotated_tensor_cpu(
-        k_work.float(), preset.k_bits, preset, gate=k_gate, is_value=False
+        k_work.float(), preset.k_bits, preset, gate=k_gate_bits, is_value=False
     )
     v_codes, v_sc_b = _quantize_rotated_tensor_cpu(
-        v_work.float(), preset.v_bits, preset, gate=v_gate, is_value=True
+        v_work.float(), preset.v_bits, preset, gate=v_gate_bits, is_value=True
     )
     kp, vp = (D * preset.k_bits) // 8, (D * preset.v_bits) // 8
     k0, v0 = layout["k_codes"][0], layout["v_codes"][0]
     ksc0, vsc0 = layout["k_sc"][0], layout["v_sc"][0]
-    valid_idx = (sm >= 0).nonzero(as_tuple=False).squeeze(-1)
+    kmu0, kmu1 = layout["k_mu"]
+    vmu0, vmu1 = layout["v_mu"]
+    valid_idx = ((sm >= 0) & (sm < kv_sub4d.shape[0] * block_size)).nonzero(
+        as_tuple=False
+    ).squeeze(-1)
     for i in range(valid_idx.numel()):
         vi = int(valid_idx[i].item())
         s_i = int(sm[vi].item())
         pb, rem = divmod(s_i, block_size)
         sb, ot = divmod(rem, sub_blk)
+        if ot == 0 and (k_gate is None or (int(k_gate[vi, 0].item()) & 2) == 0):
+            kv_sub4d[pb, sb, :, kmu0:kmu1] = 0
+            kv_sub4d[pb, sb, :, vmu0:vmu1] = 0
         kv_sub4d[pb, sb, :, k0 + ot * kp : k0 + (ot + 1) * kp] = k_codes[vi]
         kv_sub4d[pb, sb, :, v0 + ot * vp : v0 + (ot + 1) * vp] = v_codes[vi]
         kv_sub4d[pb, sb, :, ksc0 + ot * 2 : ksc0 + (ot + 1) * 2] = k_sc_b[vi]
         kv_sub4d[pb, sb, :, vsc0 + ot * 2 : vsc0 + (ot + 1) * 2] = v_sc_b[vi]
+    _finalize_completing_subs(comp_subs)
     return (k_rot, v_rot) if return_rotated else None
 
 
@@ -7140,9 +8678,12 @@ def manifold_unpack_paged_to_bf16(
     start_pos: int = 0,
     anchor_dc_slab: torch.Tensor | None = None,
     anchor_macro_period: int = ANCHOR_MACRO_PERIOD,
+    *,
+    macro_period: int | None = None,
 ) -> None:
     if kv_len <= 0:
         return
+    eff_macro = int(macro_period) if macro_period is not None else int(anchor_macro_period)
     start_pos = max(0, int(start_pos))
     end_pos = start_pos + int(kv_len)
     num_kv_blks, block_size, Hk, _ = kv_cache.shape
@@ -7165,6 +8706,7 @@ def manifold_unpack_paged_to_bf16(
         if (has_anchor_dc and anchor_dc_slab is not None)
         else k_out
     )
+    num_adc_blks = int(adc_p.shape[0]) if has_anchor_dc else 0
     first_sub = start_pos // sub_blk
     last_sub = (end_pos + sub_blk - 1) // sub_blk
     _manifold_unpack_paged_planar_kernel[(last_sub - first_sub, Hk)](
@@ -7179,6 +8721,7 @@ def manifold_unpack_paged_to_bf16(
         end_pos,
         first_sub,
         num_kv_blks,
+        num_adc_blks,
         kv_sub4d.stride(0),
         kv_sub4d.stride(1),
         kv_sub4d.stride(2),
@@ -7195,7 +8738,7 @@ def manifold_unpack_paged_to_bf16(
         IS_S4D_K=preset.is_s4d_k,
         IS_S4D_V=preset.is_s4d_v,
         HAS_ANCHOR_DC=has_anchor_dc,
-        ANCHOR_MACRO_MASK=max(0, int(anchor_macro_period) - 1),
+        ANCHOR_MACRO_MASK=max(0, eff_macro - 1),
         num_warps=4,
     )
     if start_pos < NUM_EXACT_SINKS and sink_k is not None and sink_v is not None and kv_len > 0:
@@ -7391,15 +8934,16 @@ def manifold_tail_write_verify(
     sink_v: torch.Tensor | None = None,
     tail_kv_buf: torch.Tensor | None = None,
     tail_sub_blk: int = TAIL_SUB_BLK,
+    tail_ring_pages: int = 2,
     *,
     dual_band_carrier: object | None = None,
     pos_offset: int = 0,
     absorbed_rv: bool = False,
 ) -> None:
-    """Stage-1 graph-safe speculative verify write into the 2-page commit tail ring.
+    """Stage-1 graph-safe speculative verify write into the commit tail ring.
 
     Writes `[B, q_len, Hk, D]` rotated candidates without flushing any uncommitted page.
-    Supports O(1) rollback by overwriting rejected tail slots on the next step.
+    Guards `slot_in_ring < tail_ring_pages * tail_sub_blk` to prevent OOB writes on 1-page rings.
     """
     if tail_blk_table is None or key.numel() == 0:
         return
@@ -7408,12 +8952,13 @@ def manifold_tail_write_verify(
         value = value.unsqueeze(1)
     B, q_len, Hk, D = key.shape
     block_size, ss = kv_cache.shape[1], kv_cache.shape[3]
+    eff_ring_pages = max(1, int(tail_ring_pages))
     if tail_kv_buf is not None:
-        toks_per_blk = 2 * tail_sub_blk
+        toks_per_blk = eff_ring_pages * tail_sub_blk
         k_tail = 1
     else:
         k_tail, toks_per_blk = compute_bp_tail_layout(
-            block_size, ss, D, tail_sub_blk=tail_sub_blk, tail_ring_pages=2
+            block_size, ss, D, tail_sub_blk=tail_sub_blk, tail_ring_pages=eff_ring_pages
         )
     if k_tail <= 0 or toks_per_blk <= 0:
         return
@@ -7502,6 +9047,7 @@ def manifold_tail_write_verify(
             TOKS_PER_BLK=toks_per_blk,
             STRIDE_TBT=tbt.stride(0),
             HK_CONST=Hk,
+            TAIL_RING_PAGES=eff_ring_pages,
         )
         return
 
@@ -7513,7 +9059,7 @@ def manifold_tail_write_verify(
             continue
         tail_start = (past_b // tail_sub_blk) * tail_sub_blk
         slot0 = past_b - tail_start
-        if slot0 + q_len <= 2 * tail_sub_blk:
+        if slot0 + q_len <= eff_ring_pages * tail_sub_blk:
             bp_tail_write_slice(
                 kv_cache,
                 tail_blk_table[b],
@@ -7889,7 +9435,8 @@ def _launch_splitk(
         and preset.k_bits in (2, 3, 4)
         and preset.v_bits in (2, 3, 4)
     )
-    want_fp8_mma = can_fp8_hw and (force_fp8 or m_act >= 32)
+    auto_fp8_bits_ok = preset.k_bits <= 3 and preset.v_bits <= 3
+    want_fp8_mma = can_fp8_hw and (force_fp8 or (auto_fp8_bits_ok and m_act >= 32))
     tile_t = (
         min(sub_blk, 32 if want_fp8_mma else 16)
         if D >= 512
@@ -7974,6 +9521,7 @@ def _launch_splitk(
         if (has_anchor_dc and anchor_dc_slab is not None)
         else q_rot
     )
+    num_adc_blks = int(adc_p.shape[0]) if has_anchor_dc else 0
     has_dual_band = dual_band_ab is not None
     if has_dual_band and dual_band_ab is not None:
         db_a_p, db_b_p, db_w_p = dual_band_ab
@@ -8014,6 +9562,7 @@ def _launch_splitk(
         b2s_len,
         n_tail_blks,
         kv_cache.shape[0],
+        num_adc_blks,
         q_rot.stride(0),
         q_rot.stride(1),
         q_rot.stride(2),
@@ -8071,12 +9620,9 @@ def _launch_splitk(
 
     if ns == 1 and sinks is None:
         out_rot = mid_o.squeeze(3)
-        if out_dtype in (torch.float16, torch.bfloat16):
-            out_rot = out_rot.to(out_dtype)
     else:
-        combine_dt = out_dtype if out_dtype in (torch.float16, torch.bfloat16) else torch.float32
         out_rot = torch.empty(
-            (B, q_len, Hq, D), device=q_rot.device, dtype=combine_dt
+            (B, q_len, Hq, D), device=q_rot.device, dtype=torch.float32
         )
         mo_f = mid_o.view(B * q_len, Hq, ns, D)
         ml_f = mid_lse.view(B * q_len, Hq, ns)
@@ -8105,10 +9651,9 @@ def _launch_splitk(
         )
     if absorbed_rv:
         return out_rot if out_rot.dtype == out_dtype else out_rot.to(out_dtype)
-    rot_dt = out_dtype if out_dtype in (torch.float16, torch.bfloat16) else torch.float32
-    R_vT = _cast_r_t(R_v, q_rot.device, rot_dt)
+    R_vT = _cast_r_t(R_v, q_rot.device, torch.float32)
     res_out = torch.matmul(
-        out_rot if out_rot.dtype == rot_dt else out_rot.to(rot_dt), R_vT
+        out_rot if out_rot.dtype == torch.float32 else out_rot.float(), R_vT
     )
     return res_out if res_out.dtype == out_dtype else res_out.to(out_dtype)
 
@@ -8135,6 +9680,7 @@ def manifold_paged_batched_verify_attention(
     anchor_dc_slab: torch.Tensor | None = None,
     anchor_macro_period: int = ANCHOR_MACRO_PERIOD,
     *,
+    macro_period: int | None = None,
     dual_band_carrier: object | None = None,
     pos_offset: int = 0,
     absorbed_rv: bool = False,
@@ -8142,8 +9688,9 @@ def manifold_paged_batched_verify_attention(
     """Single batched `(B, q_len)` MTP / speculative verify attention under `UNIFORM_BATCH`.
 
     Replaces the per-request Python loop for `q_len <= 16` with ONE CUDA-graph-safe
-    `_launch_splitk` launch (hitting `m_act >= 32` FP8-MMA naturally).
+    `_launch_splitk` launch.
     """
+    eff_macro = int(macro_period) if macro_period is not None else int(anchor_macro_period)
     if query.ndim == 3:
         query = query.unsqueeze(0)
     B, q_len, Hq, D = query.shape
@@ -8166,13 +9713,8 @@ def manifold_paged_batched_verify_attention(
         and (D & (D - 1)) == 0
         and block_size % 16 == 0
     ):
-        q_work_dt = (
-            query.dtype
-            if query.dtype in (torch.float16, torch.bfloat16)
-            else torch.float32
-        )
         R_q = _cast_r(
-            R_q_mat if R_q_mat is not None else R_mat, query.device, q_work_dt
+            R_q_mat if R_q_mat is not None else R_mat, query.device, torch.float32
         )
         eff_max_seq = (
             max_seq_len
@@ -8189,9 +9731,7 @@ def manifold_paged_batched_verify_attention(
             else None
         )
         return _launch_splitk(
-            torch.matmul(
-                query if query.dtype == q_work_dt else query.to(q_work_dt), R_q
-            ),
+            torch.matmul(query.float(), R_q),
             kv_cache,
             block_table,
             seq_lens,
@@ -8211,7 +9751,7 @@ def manifold_paged_batched_verify_attention(
             tail_sub_blk=tail_sub_blk,
             tail_ring_pages=tail_ring_pages,
             anchor_dc_slab=anchor_dc_slab,
-            anchor_macro_period=anchor_macro_period,
+            anchor_macro_period=eff_macro,
             dual_band_ab=db_ab,
             pos_offset=pos_offset,
             absorbed_rv=absorbed_rv,
@@ -8242,7 +9782,7 @@ def manifold_paged_batched_verify_attention(
             tail_sub_blk=tail_sub_blk,
             tail_ring_pages=tail_ring_pages,
             anchor_dc_slab=anchor_dc_slab,
-            anchor_macro_period=anchor_macro_period,
+            anchor_macro_period=eff_macro,
             dual_band_carrier=dual_band_carrier,
             pos_offset=pos_offset,
             absorbed_rv=absorbed_rv,
@@ -8495,10 +10035,12 @@ def manifold_paged_verify_attention(
     anchor_dc_slab: torch.Tensor | None = None,
     anchor_macro_period: int = ANCHOR_MACRO_PERIOD,
     *,
+    macro_period: int | None = None,
     dual_band_carrier: object | None = None,
     pos_offset: int = 0,
     absorbed_rv: bool = False,
 ) -> torch.Tensor:
+    eff_macro = int(macro_period) if macro_period is not None else int(anchor_macro_period)
     q_len, Hq, D = query.shape
     _, block_size, Hk, ss = kv_cache.shape
     sw = (
@@ -8517,13 +10059,8 @@ def manifold_paged_verify_attention(
         and (D & (D - 1)) == 0
         and block_size % 16 == 0
     ):
-        q_work_dt = (
-            query.dtype
-            if query.dtype in (torch.float16, torch.bfloat16)
-            else torch.float32
-        )
         R_q = _cast_r(
-            R_q_mat if R_q_mat is not None else R_mat, query.device, q_work_dt
+            R_q_mat if R_q_mat is not None else R_mat, query.device, torch.float32
         )
         sl = (
             seq_len_tensor
@@ -8536,9 +10073,7 @@ def manifold_paged_verify_attention(
             else None
         )
         return _launch_splitk(
-            torch.matmul(
-                query if query.dtype == q_work_dt else query.to(q_work_dt), R_q
-            ).unsqueeze(0),
+            torch.matmul(query.float(), R_q).unsqueeze(0),
             kv_cache,
             block_table_row.unsqueeze(0),
             sl,
@@ -8558,7 +10093,7 @@ def manifold_paged_verify_attention(
             tail_sub_blk=tail_sub_blk,
             tail_ring_pages=tail_ring_pages,
             anchor_dc_slab=anchor_dc_slab,
-            anchor_macro_period=anchor_macro_period,
+            anchor_macro_period=eff_macro,
             dual_band_ab=db_ab,
             pos_offset=pos_offset,
             absorbed_rv=absorbed_rv,
@@ -8600,7 +10135,7 @@ def manifold_paged_verify_attention(
         tail_sub_blk=tail_sub_blk,
         tail_ring_pages=tail_ring_pages,
         anchor_dc_slab=anchor_dc_slab,
-        anchor_macro_period=anchor_macro_period,
+        anchor_macro_period=eff_macro,
         dual_band_carrier=dual_band_carrier,
         pos_offset=pos_offset,
         absorbed_rv=absorbed_rv,
@@ -8630,10 +10165,12 @@ def manifold_paged_decode_attention(
     anchor_dc_slab: torch.Tensor | None = None,
     anchor_macro_period: int = ANCHOR_MACRO_PERIOD,
     *,
+    macro_period: int | None = None,
     dual_band_carrier: object | None = None,
     pos_offset: int = 0,
     absorbed_rv: bool = False,
 ) -> torch.Tensor:
+    eff_macro = int(macro_period) if macro_period is not None else int(anchor_macro_period)
     B, Hq, D = query.shape
     if B == 0:
         res = torch.zeros_like(query)
@@ -8659,13 +10196,8 @@ def manifold_paged_decode_attention(
         and (block_size % 16 == 0)
         and D >= 64
     ):
-        q_work_dt = (
-            query.dtype
-            if query.dtype in (torch.float16, torch.bfloat16)
-            else torch.float32
-        )
         R_q = _cast_r(
-            R_q_mat if R_q_mat is not None else R_mat, query.device, q_work_dt
+            R_q_mat if R_q_mat is not None else R_mat, query.device, torch.float32
         )
         db_ab = (
             _prepare_dual_band_q_ab(query.unsqueeze(1), dual_band_carrier, scale)
@@ -8673,9 +10205,7 @@ def manifold_paged_decode_attention(
             else None
         )
         res = _launch_splitk(
-            torch.matmul(
-                query if query.dtype == q_work_dt else query.to(q_work_dt), R_q
-            ).unsqueeze(1),
+            torch.matmul(query.float(), R_q).unsqueeze(1),
             kv_cache,
             block_table,
             seq_lens,
@@ -8695,7 +10225,7 @@ def manifold_paged_decode_attention(
             tail_sub_blk=tail_sub_blk,
             tail_ring_pages=1,
             anchor_dc_slab=anchor_dc_slab,
-            anchor_macro_period=anchor_macro_period,
+            anchor_macro_period=eff_macro,
             dual_band_ab=db_ab,
             pos_offset=pos_offset,
             absorbed_rv=absorbed_rv,
@@ -8737,7 +10267,7 @@ def manifold_paged_decode_attention(
                 tail_sub_blk=tail_sub_blk,
                 tail_ring_pages=1,
                 anchor_dc_slab=anchor_dc_slab,
-                anchor_macro_period=anchor_macro_period,
+                anchor_macro_period=eff_macro,
                 dual_band_carrier=dual_band_carrier,
                 pos_offset=pos_offset,
                 absorbed_rv=absorbed_rv,
@@ -8771,6 +10301,7 @@ def manifold_paged_compressed_prefill_attention(
     tail_sub_blk: int = TAIL_SUB_BLK,
     anchor_dc_slab: torch.Tensor | None = None,
     anchor_macro_period: int = ANCHOR_MACRO_PERIOD,
+    macro_period: int | None = None,
     prefill_rot: tuple[torch.Tensor, torch.Tensor] | None = None,
     dual_band_carrier: object | None = None,
     pos_offset: int = 0,
@@ -8781,6 +10312,7 @@ def manifold_paged_compressed_prefill_attention(
     Attends `[q_len, Hq, D]` directly over compressed paged history `[0..cached_len)`
     plus current chunk `[cached_len..kv_len)` with clean PyTorch fallback if unsupported.
     """
+    eff_macro = int(macro_period) if macro_period is not None else int(anchor_macro_period)
     q_len, Hq, D = query.shape
     if q_len <= 0 or kv_len <= 0:
         return torch.zeros_like(query)
@@ -8802,8 +10334,20 @@ def manifold_paged_compressed_prefill_attention(
     R_vT = _cast_r_t(R_mat, query.device, torch.float32)
 
     if prefill_rot is not None:
-        k_cur_rot = prefill_rot[0].to(device=query.device, dtype=torch.float16).contiguous()
-        v_cur_rot = prefill_rot[1].to(device=query.device, dtype=torch.float16).contiguous()
+        k_cur_rot = (
+            prefill_rot[0]
+            .to(device=query.device, dtype=torch.float32)
+            .clamp(-65504.0, 65504.0)
+            .to(torch.float16)
+            .contiguous()
+        )
+        v_cur_rot = (
+            prefill_rot[1]
+            .to(device=query.device, dtype=torch.float32)
+            .clamp(-65504.0, 65504.0)
+            .to(torch.float16)
+            .contiguous()
+        )
     else:
         key_cur_eff = key_cur
         if db_active:
@@ -8817,8 +10361,8 @@ def manifold_paged_compressed_prefill_attention(
         k_r, v_r = _rotate_kv_pair(
             key_cur_eff, value_cur, R_k_eff, R_mat, torch.float32, absorbed_rv=absorbed_rv
         )
-        k_cur_rot = k_r.to(torch.float16).contiguous()
-        v_cur_rot = v_r.to(torch.float16).contiguous()
+        k_cur_rot = k_r.clamp(-65504.0, 65504.0).to(torch.float16).contiguous()
+        v_cur_rot = v_r.clamp(-65504.0, 65504.0).to(torch.float16).contiguous()
 
     if (
         HAVE_TRITON
@@ -8836,7 +10380,12 @@ def manifold_paged_compressed_prefill_attention(
             if block_table_row.dtype == torch.int32 and block_table_row.is_contiguous()
             else block_table_row.to(torch.int32).contiguous()
         )
-        q_rot = torch.matmul(query.float(), R_q).to(torch.float16).contiguous()
+        q_rot = (
+            torch.matmul(query.float(), R_q)
+            .clamp(-65504.0, 65504.0)
+            .to(torch.float16)
+            .contiguous()
+        )
         out_rot = torch.empty((q_len, Hq, D), device=query.device, dtype=torch.float32)
         cb_k = _get_decode_cb_fp16(preset.k_bits, preset.is_s4d_k, query.device)
         cb_v = _get_decode_cb_fp16(preset.v_bits, preset.is_s4d_v, query.device)
@@ -8886,6 +10435,7 @@ def manifold_paged_compressed_prefill_attention(
             if (has_anchor_dc and anchor_dc_slab is not None)
             else q_rot
         )
+        num_adc_blks = int(adc_p.shape[0]) if has_anchor_dc else 0
         db_ab_p = (
             _prepare_dual_band_q_ab(query, dual_band_carrier, scale)
             if db_active
@@ -8932,6 +10482,7 @@ def manifold_paged_compressed_prefill_attention(
             b2s_len,
             n_tail_blks,
             kv_cache.shape[0],
+            num_adc_blks,
             q_rot.stride(0),
             q_rot.stride(1),
             k_cur_rot.stride(0),
@@ -8974,7 +10525,7 @@ def manifold_paged_compressed_prefill_attention(
             IS_S4D_V=preset.is_s4d_v,
             TAIL_SUB_BLK_C=tail_sub_blk,
             HAS_ANCHOR_DC=has_anchor_dc,
-            ANCHOR_MACRO_MASK=max(0, int(anchor_macro_period) - 1),
+            ANCHOR_MACRO_MASK=max(0, eff_macro - 1),
             HAS_DUAL_BAND=has_dual_band_p,
             num_warps=4,
         )
@@ -9009,11 +10560,216 @@ def manifold_paged_compressed_prefill_attention(
         tail_sub_blk=tail_sub_blk,
         tail_ring_pages=1,
         anchor_dc_slab=anchor_dc_slab,
-        anchor_macro_period=anchor_macro_period,
+        anchor_macro_period=eff_macro,
         dual_band_carrier=dual_band_carrier,
         pos_offset=pos_offset,
         absorbed_rv=absorbed_rv,
     )
+
+
+def manifold_update_existing_sinks(
+    k_rot: torch.Tensor,
+    v_rot: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    block_table: torch.Tensor,
+    seq_lens: torch.Tensor,
+    blk_to_sink: torch.Tensor | None,
+    sink_k: torch.Tensor | None,
+    sink_v: torch.Tensor | None,
+    *,
+    q_len: int = 1,
+    block_size: int = 64,
+) -> None:
+    """Drift-free GPU/CPU update of existing exact BF16 sink slots for `pos < 4`.
+
+    When `slot >= 0`, `seq_len > 0`, `pos = seq_len - q_len + q_idx < NUM_EXACT_SINKS`,
+    and `s_slot = blk_to_sink[block_table[req_idx, 0]] >= 0`, overwrites
+    `sink_k[s_slot, pos]` and `sink_v[s_slot, pos]` with sanitized `(k_rot, v_rot)`.
+    Never mutates `blk_to_sink`, keeping Python `sink_map` coherent across CG replays.
+    """
+    if (
+        blk_to_sink is None
+        or sink_k is None
+        or sink_v is None
+        or k_rot.numel() == 0
+        or block_table.numel() == 0
+        or block_table.shape[1] == 0
+        or seq_lens.numel() == 0
+    ):
+        return
+    if k_rot.ndim == 4:
+        B_k, ql_k, Hk, D = k_rot.shape
+        k_flat = k_rot.reshape(B_k * ql_k, Hk, D).contiguous()
+        v_flat = v_rot.reshape(B_k * ql_k, Hk, D).contiguous()
+        eff_q = int(ql_k)
+    else:
+        k_flat = k_rot if k_rot.is_contiguous() else k_rot.contiguous()
+        v_flat = v_rot if v_rot.is_contiguous() else v_rot.contiguous()
+        Hk, D = k_flat.shape[1], k_flat.shape[2]
+        eff_q = max(1, int(q_len))
+    N_tok = int(min(k_flat.shape[0], slot_mapping.shape[0]))
+    if N_tok <= 0:
+        return
+    num_reqs = int(min(seq_lens.shape[0], block_table.shape[0]))
+    if num_reqs <= 0:
+        return
+    sm = (
+        slot_mapping[:N_tok]
+        if slot_mapping.dtype == torch.int64 and slot_mapping.is_contiguous()
+        else slot_mapping[:N_tok].to(torch.int64).contiguous()
+    )
+    bt = (
+        block_table[:num_reqs]
+        if block_table.dtype == torch.int32 and block_table.is_contiguous()
+        else block_table[:num_reqs].to(torch.int32).contiguous()
+    )
+    sl = (
+        seq_lens[:num_reqs]
+        if seq_lens.dtype == torch.int32 and seq_lens.is_contiguous()
+        else seq_lens[:num_reqs].to(torch.int32).contiguous()
+    )
+    b2s = (
+        blk_to_sink
+        if blk_to_sink.dtype == torch.int32 and blk_to_sink.is_contiguous()
+        else blk_to_sink.to(torch.int32).contiguous()
+    )
+    on_gpu = k_flat.is_cuda or getattr(k_flat, "is_xpu", False)
+    if HAVE_TRITON and on_gpu and (D & (D - 1)) == 0:
+        _manifold_update_existing_sinks_kernel[(N_tok, Hk)](
+            k_flat,
+            v_flat,
+            sm,
+            bt,
+            sl,
+            b2s,
+            sink_k,
+            sink_v,
+            num_reqs,
+            int(b2s.numel()),
+            int(sink_k.shape[0]),
+            k_flat.stride(0),
+            k_flat.stride(1),
+            v_flat.stride(0),
+            v_flat.stride(1),
+            bt.stride(0),
+            sink_k.stride(0),
+            sink_k.stride(1),
+            sink_k.stride(2),
+            Q_LEN=eff_q,
+            HEAD_DIM=D,
+            num_warps=2 if D <= 128 else 4,
+        )
+        return
+
+    # Pure PyTorch CPU / fallback path
+    b2s_len = int(b2s.numel())
+    n_slots = int(sink_k.shape[0])
+    for n_i in range(N_tok):
+        if int(sm[n_i].item()) < 0:
+            continue
+        req_idx = n_i // eff_q
+        if req_idx >= num_reqs:
+            break
+        q_idx = n_i - req_idx * eff_q
+        sl_r = int(sl[req_idx].item())
+        if sl_r <= 0:
+            continue
+        pos = sl_r - eff_q + q_idx
+        if pos < 0 or pos >= NUM_EXACT_SINKS:
+            continue
+        blk0 = int(bt[req_idx, 0].item())
+        if blk0 < 0 or blk0 >= b2s_len:
+            continue
+        s_slot = int(b2s[blk0].item())
+        if s_slot < 0 or s_slot >= n_slots:
+            continue
+        kv = torch.nan_to_num(k_flat[n_i].float(), nan=0.0, posinf=0.0, neginf=0.0).to(
+            sink_k.dtype
+        )
+        vv = torch.nan_to_num(v_flat[n_i].float(), nan=0.0, posinf=0.0, neginf=0.0).to(
+            sink_v.dtype
+        )
+        sink_k[s_slot, pos].copy_(kv)
+        sink_v[s_slot, pos].copy_(vv)
+
+
+def _anchor_finalize_dc_cpu(
+    kv_sub4d: torch.Tensor,
+    phys_blk: int,
+    head_dim: int,
+    page_size: int,
+    preset: ManifoldPreset,
+    anchor_dc_slab: torch.Tensor,
+    *,
+    skip4: bool = False,
+) -> None:
+    """CPU/fallback helper: compute `(k_mu, v_mu)` from a completed all-zero-DC anchor page.
+
+    NEVER overwrites heads whose `anchor_dc_slab[phys_blk]` is already non-zero.
+    """
+    if phys_blk < 0 or phys_blk >= kv_sub4d.shape[0] or phys_blk >= anchor_dc_slab.shape[0]:
+        return
+    cur_adc = anchor_dc_slab[phys_blk]  # [Hk, 2, D]
+    zero_heads = (cur_adc == 0.0).all(dim=(1, 2))  # [Hk]
+    if not bool(zero_heads.any()):
+        return
+    Hk = kv_sub4d.shape[2]
+    layout = anchor_page_layout(head_dim, preset, page_size=page_size)
+    kp, vp = (head_dim * preset.k_bits) // 8, (head_dim * preset.v_bits) // 8
+    raw = kv_sub4d[phys_blk, 0]  # [Hk, sub_bytes]
+    k_raw = raw[:, layout["k_codes"][0] : layout["k_codes"][1]].reshape(Hk, page_size, kp)
+    v_raw = raw[:, layout["v_codes"][0] : layout["v_codes"][1]].reshape(Hk, page_size, vp)
+    if preset.is_s4d_k:
+        k_q = s4d_decode_4d(k_raw)
+    else:
+        cb_k = get_lloyd_max_codebook(preset.k_bits, kv_sub4d.device)[0]
+        k_q = cb_k[unpack_bits(k_raw, preset.k_bits, head_dim)]
+    if preset.is_s4d_v:
+        v_q = s4d_decode_4d(v_raw)
+    else:
+        cb_v = get_lloyd_max_codebook(preset.v_bits, kv_sub4d.device)[0]
+        v_q = cb_v[unpack_bits(v_raw, preset.v_bits, head_dim)]
+    k_sc, _ = unpack_scale_gate_u16(
+        raw[:, layout["k_sc"][0] : layout["k_sc"][1]]
+        .contiguous()
+        .view(torch.uint16)
+        .reshape(Hk, page_size)
+    )
+    v_sc, _ = unpack_scale_gate_u16(
+        raw[:, layout["v_sc"][0] : layout["v_sc"][1]]
+        .contiguous()
+        .view(torch.uint16)
+        .reshape(Hk, page_size)
+    )
+    k_vals = k_q * k_sc.unsqueeze(-1)  # [Hk, P, D]
+    v_vals = v_q * v_sc.unsqueeze(-1)
+    if skip4 and page_size > NUM_EXACT_SINKS:
+        k_mu = k_vals[:, NUM_EXACT_SINKS:, :].mean(dim=1)
+        v_mu = v_vals[:, NUM_EXACT_SINKS:, :].mean(dim=1)
+    else:
+        k_mu = k_vals.mean(dim=1)
+        v_mu = v_vals.mean(dim=1)
+    k_mu_f16 = (
+        torch.nan_to_num(k_mu, nan=0.0, posinf=65504.0, neginf=-65504.0)
+        .clamp(-65504.0, 65504.0)
+        .to(torch.float16)
+    )
+    v_mu_f16 = (
+        torch.nan_to_num(v_mu, nan=0.0, posinf=65504.0, neginf=-65504.0)
+        .clamp(-65504.0, 65504.0)
+        .to(torch.float16)
+    )
+    if bool(zero_heads.all()):
+        anchor_dc_slab[phys_blk, :, 0, :].copy_(k_mu_f16)
+        anchor_dc_slab[phys_blk, :, 1, :].copy_(v_mu_f16)
+    else:
+        zh = zero_heads.unsqueeze(-1)
+        anchor_dc_slab[phys_blk, :, 0, :].copy_(
+            torch.where(zh, k_mu_f16, anchor_dc_slab[phys_blk, :, 0, :])
+        )
+        anchor_dc_slab[phys_blk, :, 1, :].copy_(
+            torch.where(zh, v_mu_f16, anchor_dc_slab[phys_blk, :, 1, :])
+        )
 
 
 def _anchor_page_encode_rotated(
@@ -9026,6 +10782,7 @@ def _anchor_page_encode_rotated(
     anchor_dc_slab: torch.Tensor,
     *,
     macro_period: int = ANCHOR_MACRO_PERIOD,
+    skip_sinks_blk0: bool = True,
 ) -> None:
     """Encode already-rotated `[N, Hk, D]` K/V into `P=16` Causal Anchor-Pages."""
     N, Hk, D = k_rot.shape
@@ -9037,6 +10794,7 @@ def _anchor_page_encode_rotated(
     kv_sub4d = as_planar_subblocks(kv_cache, page_size)
     k0, v0 = layout["k_codes"][0], layout["v_codes"][0]
     ksc0, vsc0 = layout["k_sc"][0], layout["v_sc"][0]
+    eff_macro = max(1, int(macro_period))
 
     cur = 0
     while cur < N:
@@ -9047,42 +10805,78 @@ def _anchor_page_encode_rotated(
         if blk_idx >= block_table_row.shape[0]:
             break
         phys_blk = int(block_table_row[blk_idx].item())
-        anc_idx = (blk_idx // macro_period) * macro_period
-        phys_anc = int(block_table_row[anc_idx].item())
-        if phys_blk < 0 or phys_blk >= kv_cache.shape[0] or phys_anc < 0 or phys_anc >= anchor_dc_slab.shape[0]:
-            break
+        anc_idx = (blk_idx // eff_macro) * eff_macro
+        phys_anc = int(block_table_row[anc_idx].item()) if anc_idx < block_table_row.shape[0] else -1
+        if phys_blk < 0 or phys_blk >= kv_cache.shape[0]:
+            cur += take
+            continue
         kf = k_rot[cur : cur + take].float()
         vf = v_rot[cur : cur + take].float()
 
-        is_anchor = (blk_idx % macro_period) == 0
-        if is_anchor and off_in_page == 0 and take == page_size:
-            if blk_idx == 0 and page_size > NUM_EXACT_SINKS:
-                k_src = kf[NUM_EXACT_SINKS:]
-                v_src = vf[NUM_EXACT_SINKS:]
+        is_anchor = (blk_idx % eff_macro) == 0
+        anc_valid = 0 <= phys_anc < anchor_dc_slab.shape[0]
+        skip4_here = bool(skip_sinks_blk0) and blk_idx == 0 and page_size > NUM_EXACT_SINKS
+        non_sink_take = max(0, take - NUM_EXACT_SINKS) if skip4_here else take
+        use_dc = False
+        if is_anchor and off_in_page == 0 and (take == page_size or non_sink_take >= 4):
+            if anc_valid:
+                if skip4_here:
+                    k_src = kf[NUM_EXACT_SINKS:]
+                    v_src = vf[NUM_EXACT_SINKS:]
+                else:
+                    k_src = kf
+                    v_src = vf
+                k_mu = (
+                    torch.nan_to_num(k_src.mean(dim=0), nan=0.0, posinf=65504.0, neginf=-65504.0)
+                    .clamp(-65504.0, 65504.0)
+                    .to(torch.float16)
+                )
+                v_mu = (
+                    torch.nan_to_num(v_src.mean(dim=0), nan=0.0, posinf=65504.0, neginf=-65504.0)
+                    .clamp(-65504.0, 65504.0)
+                    .to(torch.float16)
+                )
+                anchor_dc_slab[phys_anc, :, 0, :].copy_(k_mu)
+                anchor_dc_slab[phys_anc, :, 1, :].copy_(v_mu)
+                use_dc = True
+        elif is_anchor and off_in_page == 0:
+            # Partial anchor start with < 4 non-sink tokens: carry forward from previous
+            # anchor page if blk_idx >= eff_macro; otherwise zero slab (blk0 <= 4 toks).
+            if blk_idx >= eff_macro and (blk_idx - eff_macro) < block_table_row.shape[0]:
+                prev_phys_anc = int(block_table_row[blk_idx - eff_macro].item())
+                if anc_valid and 0 <= prev_phys_anc < anchor_dc_slab.shape[0]:
+                    if prev_phys_anc != phys_anc:
+                        anchor_dc_slab[phys_anc].copy_(anchor_dc_slab[prev_phys_anc])
+                    use_dc = True
+                else:
+                    if anc_valid:
+                        anchor_dc_slab[phys_anc].zero_()
+                    use_dc = False
             else:
-                k_src = kf
-                v_src = vf
-            k_mu = (
-                torch.nan_to_num(k_src.mean(dim=0), nan=0.0, posinf=65504.0, neginf=-65504.0)
-                .clamp(-65504.0, 65504.0)
-                .to(torch.float16)
-            )
-            v_mu = (
-                torch.nan_to_num(v_src.mean(dim=0), nan=0.0, posinf=65504.0, neginf=-65504.0)
-                .clamp(-65504.0, 65504.0)
-                .to(torch.float16)
-            )
-            anchor_dc_slab[phys_anc, :, 0, :].copy_(k_mu)
-            anchor_dc_slab[phys_anc, :, 1, :].copy_(v_mu)
+                if anc_valid:
+                    anchor_dc_slab[phys_anc].zero_()
+                use_dc = False
+        elif is_anchor:
+            # Chunked continuation (off_in_page > 0): anchor_dc_slab[phys_anc] is already
+            # populated (or all-zero if blk0 <= 4, in which case gate=0 naturally).
+            use_dc = anc_valid
+        else:
+            use_dc = anc_valid
 
-        k_mu_f = anchor_dc_slab[phys_anc, :, 0, :].float()
-        v_mu_f = anchor_dc_slab[phys_anc, :, 1, :].float()
-        kd = kf - k_mu_f.unsqueeze(0)
-        vd = vf - v_mu_f.unsqueeze(0)
-        gk = (kd.square().sum(dim=-1) < kf.square().sum(dim=-1)).to(torch.uint8)
-        gv = (vd.square().sum(dim=-1) < vf.square().sum(dim=-1)).to(torch.uint8)
-        k_res = torch.where(gk.unsqueeze(-1).bool(), kd, kf)
-        v_res = torch.where(gv.unsqueeze(-1).bool(), vd, vf)
+        if use_dc:
+            k_mu_f = anchor_dc_slab[phys_anc, :, 0, :].float()
+            v_mu_f = anchor_dc_slab[phys_anc, :, 1, :].float()
+            kd = kf - k_mu_f.unsqueeze(0)
+            vd = vf - v_mu_f.unsqueeze(0)
+            gk = (kd.square().sum(dim=-1) < kf.square().sum(dim=-1)).to(torch.uint8)
+            gv = (vd.square().sum(dim=-1) < vf.square().sum(dim=-1)).to(torch.uint8)
+            k_res = torch.where(gk.unsqueeze(-1).bool(), kd, kf)
+            v_res = torch.where(gv.unsqueeze(-1).bool(), vd, vf)
+        else:
+            gk = torch.zeros((take, Hk), device=k_rot.device, dtype=torch.uint8)
+            gv = torch.zeros((take, Hk), device=k_rot.device, dtype=torch.uint8)
+            k_res = kf
+            v_res = vf
         k_codes, k_sc_b = _quantize_rotated_tensor_cpu(
             k_res, preset.k_bits, preset, gate=gk, is_value=False
         )
@@ -9103,6 +10897,18 @@ def _anchor_page_encode_rotated(
         kv_sub4d[phys_blk, 0, :, vsc0 + ot_s * 2 : vsc0 + ot_e * 2] = (
             v_sc_b.transpose(0, 1).reshape(Hk, take * 2)
         )
+        # If an all-zero-DC chunked anchor page just reached its final token, finalize its DC
+        # (_anchor_finalize_dc_cpu guards max_abs == 0.0 so non-zero DC is never clobbered!).
+        if is_anchor and off_in_page > 0 and (off_in_page + take) == page_size and anc_valid:
+            _anchor_finalize_dc_cpu(
+                kv_sub4d,
+                phys_blk,
+                D,
+                page_size,
+                preset,
+                anchor_dc_slab,
+                skip4=(skip_sinks_blk0 and blk_idx == 0),
+            )
         cur += take
 
 
@@ -9124,14 +10930,23 @@ def manifold_anchor_page_store_batch(
     seq_lens: torch.Tensor | None = None,
     q_len: int = 1,
     macro_period: int = ANCHOR_MACRO_PERIOD,
+    skip_sinks_blk0: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused zero-host-sync GPU batch store for `P=16` Causal Anchor-Page decode &
-    speculative verify (`1 <= q_len <= 16`): 1 native-dtype `_rotate_kv_pair` +
-    1 fused `_manifold_anchor_store_planar_kernel` (0 intermediate HBM buffers!)."""
+    speculative verify (`1 <= q_len <= 16`).
+
+    Race-free, CUDA/XPU-graph safe, spec-rejection safe:
+      - `q_len == 1`: `store(causal carry-forward on anchor blk_idx >= M)` -> `finalize_dc` (all-zero guard).
+      - `2 <= q_len <= 16`: `store(ANCHOR_ONLY)` -> `finalize_dc` (all-zero guard) -> `store(FOLLOWER_ONLY)`.
+    """
     N, Hk, D = key.shape
     if N <= 0:
         return key, value
+    if not anchor_dc_slab.is_contiguous():
+        raise ValueError("anchor_dc_slab must be contiguous for in-place P=16 anchor DC updates")
     num_blocks, page_size, _, _ = kv_cache.shape
+    eff_macro = max(1, int(macro_period))
+    eff_q = max(1, int(q_len))
     work_dtype = (
         key.dtype if key.dtype in (torch.float16, torch.bfloat16) else torch.float32
     )
@@ -9151,13 +10966,10 @@ def manifold_anchor_page_store_batch(
     )
     kv_sub4d = as_planar_subblocks(kv_cache, page_size)
     on_gpu = key.is_cuda or getattr(key, "is_xpu", False)
+    use_pa = (block_table is None) or (seq_lens is None)
     if HAVE_TRITON and on_gpu and (D & (D - 1)) == 0:
-        # Single-launch fused Triton P=16 Anchor-Page store (zero intermediate allocations,
-        # zero host syncs, 100% CUDA-graph capture & replay safe!).
-        adc = anchor_dc_slab if anchor_dc_slab.is_contiguous() else anchor_dc_slab.contiguous()
         cb_k, thr_k = _get_encode_cb_thr(preset.k_bits, preset.is_s4d_k, key.device)
         cb_v, thr_v = _get_encode_cb_thr(preset.v_bits, preset.is_s4d_v, key.device)
-        use_pa = (block_table is None) or (seq_lens is None)
         if use_pa:
             assert phys_ancs is not None
             pa_p = (
@@ -9167,121 +10979,377 @@ def manifold_anchor_page_store_batch(
             )
             bt_p, sl_p = pa_p, pa_p
             bt_stride0, max_bt_cols = 1, 1
-        else:
-            assert block_table is not None and seq_lens is not None
-            bt_p = (
-                block_table
-                if block_table.dtype == torch.int32 and block_table.is_contiguous()
-                else block_table.to(torch.int32).contiguous()
+            _manifold_anchor_store_planar_kernel[(int(sm.shape[0]), Hk)](
+                k_rot,
+                v_rot,
+                kv_sub4d,
+                sm,
+                bt_p,
+                sl_p,
+                pa_p,
+                anchor_dc_slab,
+                cb_k,
+                thr_k,
+                cb_v,
+                thr_v,
+                int(num_blocks),
+                int(anchor_dc_slab.shape[0]),
+                max_bt_cols,
+                int(sm.shape[0]),
+                k_rot.stride(0),
+                k_rot.stride(1),
+                v_rot.stride(0),
+                v_rot.stride(1),
+                kv_sub4d.stride(0),
+                kv_sub4d.stride(1),
+                kv_sub4d.stride(2),
+                bt_stride0,
+                anchor_dc_slab.stride(0),
+                anchor_dc_slab.stride(1),
+                anchor_dc_slab.stride(2),
+                BLOCK_SIZE=page_size,
+                HEAD_DIM=D,
+                K_BITS=preset.k_bits,
+                V_BITS=preset.v_bits,
+                V_USE_PROJ_EXACT=preset.v_use_proj_exact,
+                IS_S4D_K=preset.is_s4d_k,
+                IS_S4D_V=preset.is_s4d_v,
+                Q_LEN=eff_q,
+                ANCHOR_MACRO_MASK=max(0, eff_macro - 1),
+                USE_PHYS_ANCS=True,
+                ANCHOR_MODE=0,
+                num_warps=2 if D <= 128 else 4,
             )
-            sl_p = (
-                seq_lens
-                if seq_lens.dtype == torch.int32 and seq_lens.is_contiguous()
-                else seq_lens.to(torch.int32).contiguous()
-            )
-            pa_p = sl_p
-            bt_stride0 = bt_p.stride(0)
-            max_bt_cols = int(bt_p.shape[1])
-        _manifold_anchor_store_planar_kernel[(int(sm.shape[0]), Hk)](
-            k_rot,
-            v_rot,
-            kv_sub4d,
-            sm,
-            bt_p,
-            sl_p,
-            pa_p,
-            adc,
-            cb_k,
-            thr_k,
-            cb_v,
-            thr_v,
-            int(num_blocks),
-            int(adc.shape[0]),
-            max_bt_cols,
-            k_rot.stride(0),
-            k_rot.stride(1),
-            v_rot.stride(0),
-            v_rot.stride(1),
-            kv_sub4d.stride(0),
-            kv_sub4d.stride(1),
-            kv_sub4d.stride(2),
-            bt_stride0,
-            adc.stride(0),
-            adc.stride(1),
-            adc.stride(2),
-            BLOCK_SIZE=page_size,
-            HEAD_DIM=D,
-            K_BITS=preset.k_bits,
-            V_BITS=preset.v_bits,
-            V_USE_PROJ_EXACT=preset.v_use_proj_exact,
-            IS_S4D_K=preset.is_s4d_k,
-            IS_S4D_V=preset.is_s4d_v,
-            Q_LEN=max(1, int(q_len)),
-            ANCHOR_MACRO_MASK=max(0, int(macro_period) - 1),
-            USE_PHYS_ANCS=use_pa,
-            num_warps=2 if D <= 128 else 4,
+            return k_rot, v_rot
+
+        assert block_table is not None and seq_lens is not None
+        bt_p = (
+            block_table
+            if block_table.dtype == torch.int32 and block_table.is_contiguous()
+            else block_table.to(torch.int32).contiguous()
         )
+        sl_p = (
+            seq_lens
+            if seq_lens.dtype == torch.int32 and seq_lens.is_contiguous()
+            else seq_lens.to(torch.int32).contiguous()
+        )
+        pa_p = sl_p
+        bt_stride0 = bt_p.stride(0)
+        max_bt_cols = int(bt_p.shape[1])
+        num_reqs = int(sl_p.shape[0])
+        cb_k_u = _get_unpack_cb_f32_side(preset.k_bits, preset.is_s4d_k, key.device)
+        cb_v_u = _get_unpack_cb_f32_side(preset.v_bits, preset.is_s4d_v, key.device)
+        n_grid = int(sm.shape[0])
+        n_warps = 2 if D <= 128 else 4
+        if eff_q == 1:
+            _manifold_anchor_store_planar_kernel[(n_grid, Hk)](
+                k_rot,
+                v_rot,
+                kv_sub4d,
+                sm,
+                bt_p,
+                sl_p,
+                pa_p,
+                anchor_dc_slab,
+                cb_k,
+                thr_k,
+                cb_v,
+                thr_v,
+                int(num_blocks),
+                int(anchor_dc_slab.shape[0]),
+                max_bt_cols,
+                num_reqs,
+                k_rot.stride(0),
+                k_rot.stride(1),
+                v_rot.stride(0),
+                v_rot.stride(1),
+                kv_sub4d.stride(0),
+                kv_sub4d.stride(1),
+                kv_sub4d.stride(2),
+                bt_stride0,
+                anchor_dc_slab.stride(0),
+                anchor_dc_slab.stride(1),
+                anchor_dc_slab.stride(2),
+                BLOCK_SIZE=page_size,
+                HEAD_DIM=D,
+                K_BITS=preset.k_bits,
+                V_BITS=preset.v_bits,
+                V_USE_PROJ_EXACT=preset.v_use_proj_exact,
+                IS_S4D_K=preset.is_s4d_k,
+                IS_S4D_V=preset.is_s4d_v,
+                Q_LEN=1,
+                ANCHOR_MACRO_MASK=max(0, eff_macro - 1),
+                USE_PHYS_ANCS=False,
+                ANCHOR_MODE=1,
+                num_warps=n_warps,
+            )
+            _manifold_anchor_finalize_dc_kernel[(n_grid, Hk)](
+                kv_sub4d,
+                sm,
+                sl_p,
+                sl_p,
+                sl_p,
+                anchor_dc_slab,
+                cb_k_u,
+                cb_v_u,
+                int(num_blocks),
+                int(anchor_dc_slab.shape[0]),
+                num_reqs,
+                kv_sub4d.stride(0),
+                kv_sub4d.stride(2),
+                anchor_dc_slab.stride(0),
+                anchor_dc_slab.stride(1),
+                anchor_dc_slab.stride(2),
+                BLOCK_SIZE=page_size,
+                HEAD_DIM=D,
+                K_BITS=preset.k_bits,
+                V_BITS=preset.v_bits,
+                IS_S4D_K=preset.is_s4d_k,
+                IS_S4D_V=preset.is_s4d_v,
+                Q_LEN=1,
+                ANCHOR_MACRO_MASK=max(0, eff_macro - 1),
+                SKIP_SINKS_BLK0=bool(skip_sinks_blk0),
+                USE_PHYS_LIST=False,
+                num_warps=n_warps,
+            )
+        else:
+            # 3-phase race-free verify: ANCHOR_ONLY -> finalize_dc (all-zero guard) -> FOLLOWER_ONLY
+            _manifold_anchor_store_planar_kernel[(n_grid, Hk)](
+                k_rot,
+                v_rot,
+                kv_sub4d,
+                sm,
+                bt_p,
+                sl_p,
+                pa_p,
+                anchor_dc_slab,
+                cb_k,
+                thr_k,
+                cb_v,
+                thr_v,
+                int(num_blocks),
+                int(anchor_dc_slab.shape[0]),
+                max_bt_cols,
+                num_reqs,
+                k_rot.stride(0),
+                k_rot.stride(1),
+                v_rot.stride(0),
+                v_rot.stride(1),
+                kv_sub4d.stride(0),
+                kv_sub4d.stride(1),
+                kv_sub4d.stride(2),
+                bt_stride0,
+                anchor_dc_slab.stride(0),
+                anchor_dc_slab.stride(1),
+                anchor_dc_slab.stride(2),
+                BLOCK_SIZE=page_size,
+                HEAD_DIM=D,
+                K_BITS=preset.k_bits,
+                V_BITS=preset.v_bits,
+                V_USE_PROJ_EXACT=preset.v_use_proj_exact,
+                IS_S4D_K=preset.is_s4d_k,
+                IS_S4D_V=preset.is_s4d_v,
+                Q_LEN=eff_q,
+                ANCHOR_MACRO_MASK=max(0, eff_macro - 1),
+                USE_PHYS_ANCS=False,
+                ANCHOR_MODE=2,
+                num_warps=n_warps,
+            )
+            _manifold_anchor_finalize_dc_kernel[(n_grid, Hk)](
+                kv_sub4d,
+                sm,
+                sl_p,
+                sl_p,
+                sl_p,
+                anchor_dc_slab,
+                cb_k_u,
+                cb_v_u,
+                int(num_blocks),
+                int(anchor_dc_slab.shape[0]),
+                num_reqs,
+                kv_sub4d.stride(0),
+                kv_sub4d.stride(2),
+                anchor_dc_slab.stride(0),
+                anchor_dc_slab.stride(1),
+                anchor_dc_slab.stride(2),
+                BLOCK_SIZE=page_size,
+                HEAD_DIM=D,
+                K_BITS=preset.k_bits,
+                V_BITS=preset.v_bits,
+                IS_S4D_K=preset.is_s4d_k,
+                IS_S4D_V=preset.is_s4d_v,
+                Q_LEN=eff_q,
+                ANCHOR_MACRO_MASK=max(0, eff_macro - 1),
+                SKIP_SINKS_BLK0=bool(skip_sinks_blk0),
+                USE_PHYS_LIST=False,
+                num_warps=n_warps,
+            )
+            _manifold_anchor_store_planar_kernel[(n_grid, Hk)](
+                k_rot,
+                v_rot,
+                kv_sub4d,
+                sm,
+                bt_p,
+                sl_p,
+                pa_p,
+                anchor_dc_slab,
+                cb_k,
+                thr_k,
+                cb_v,
+                thr_v,
+                int(num_blocks),
+                int(anchor_dc_slab.shape[0]),
+                max_bt_cols,
+                num_reqs,
+                k_rot.stride(0),
+                k_rot.stride(1),
+                v_rot.stride(0),
+                v_rot.stride(1),
+                kv_sub4d.stride(0),
+                kv_sub4d.stride(1),
+                kv_sub4d.stride(2),
+                bt_stride0,
+                anchor_dc_slab.stride(0),
+                anchor_dc_slab.stride(1),
+                anchor_dc_slab.stride(2),
+                BLOCK_SIZE=page_size,
+                HEAD_DIM=D,
+                K_BITS=preset.k_bits,
+                V_BITS=preset.v_bits,
+                V_USE_PROJ_EXACT=preset.v_use_proj_exact,
+                IS_S4D_K=preset.is_s4d_k,
+                IS_S4D_V=preset.is_s4d_v,
+                Q_LEN=eff_q,
+                ANCHOR_MACRO_MASK=max(0, eff_macro - 1),
+                USE_PHYS_ANCS=False,
+                ANCHOR_MODE=3,
+                num_warps=n_warps,
+            )
         return k_rot, v_rot
 
-    if phys_ancs is None:
-        assert block_table is not None and seq_lens is not None
-        B_fb = int(seq_lens.shape[0])
-        ql_fb = max(1, int(q_len))
-        q_offs = torch.arange(ql_fb, device=key.device, dtype=torch.int64)
-        pos_2d = (seq_lens.to(torch.int64)[:, None] - ql_fb + q_offs[None, :]).clamp_min(0)
-        anc_lp = (((pos_2d // page_size) // macro_period) * macro_period).clamp(
-            0, block_table.shape[1] - 1
-        )
-        phys_ancs = block_table[:B_fb].gather(1, anc_lp).reshape(-1)[:N]
-
-    valid = (sm >= 0) & (sm < num_blocks * page_size)
-    if not bool(valid.all()):
-        idx = valid.nonzero(as_tuple=False).squeeze(-1)
-        if idx.numel() == 0:
-            return k_rot, v_rot
-        sm_v = sm.index_select(0, idx)
-        pa_v = phys_ancs.index_select(0, idx).to(torch.int64).clamp(0, anchor_dc_slab.shape[0] - 1)
-        kf = k_rot.index_select(0, idx).float()
-        vf = v_rot.index_select(0, idx).float()
-    else:
-        sm_v = sm
-        pa_v = phys_ancs.to(torch.int64).clamp(0, anchor_dc_slab.shape[0] - 1)
-        kf = k_rot.float()
-        vf = v_rot.float()
-
-    phys_blks = sm_v // page_size
-    offs = sm_v % page_size
-    anc_dc = anchor_dc_slab.index_select(0, pa_v)  # [M, Hk, 2, D]
-    k_mu_f = anc_dc[:, :, 0, :].float()
-    v_mu_f = anc_dc[:, :, 1, :].float()
-    kd = kf - k_mu_f
-    vd = vf - v_mu_f
-    gk = (kd.square().sum(dim=-1) < kf.square().sum(dim=-1)).to(torch.uint8)
-    gv = (vd.square().sum(dim=-1) < vf.square().sum(dim=-1)).to(torch.uint8)
-    k_res = torch.where(gk.unsqueeze(-1).bool(), kd, kf).contiguous()
-    v_res = torch.where(gv.unsqueeze(-1).bool(), vd, vf).contiguous()
-
-    k_codes, k_sc_b = _quantize_rotated_tensor_cpu(
-        k_res, preset.k_bits, preset, gate=gk, is_value=False
-    )
-    v_codes, v_sc_b = _quantize_rotated_tensor_cpu(
-        v_res, preset.v_bits, preset, gate=gv, is_value=True
-    )
-
+    # CPU / non-Triton fallback mirroring the exact same causal carry-forward + finalize semantics
     layout = anchor_page_layout(D, preset, page_size=page_size)
     kp, vp = (D * preset.k_bits) // 8, (D * preset.v_bits) // 8
     k0, v0 = layout["k_codes"][0], layout["v_codes"][0]
     ksc0, vsc0 = layout["k_sc"][0], layout["v_sc"][0]
-
     kv_k = kv_sub4d[:, 0, :, k0 : k0 + page_size * kp].view(num_blocks, Hk, page_size, kp)
     kv_v = kv_sub4d[:, 0, :, v0 : v0 + page_size * vp].view(num_blocks, Hk, page_size, vp)
     kv_ksc = kv_sub4d[:, 0, :, ksc0 : ksc0 + page_size * 2].view(num_blocks, Hk, page_size, 2)
     kv_vsc = kv_sub4d[:, 0, :, vsc0 : vsc0 + page_size * 2].view(num_blocks, Hk, page_size, 2)
+    num_adc_blks = int(anchor_dc_slab.shape[0])
 
-    kv_k[phys_blks, :, offs] = k_codes
-    kv_v[phys_blks, :, offs] = v_codes
-    kv_ksc[phys_blks, :, offs] = k_sc_b
-    kv_vsc[phys_blks, :, offs] = v_sc_b
+    def _cpu_store_indices(sel_idx: torch.Tensor, sel_pa: torch.Tensor) -> None:
+        if sel_idx.numel() == 0:
+            return
+        sm_v = sm.index_select(0, sel_idx)
+        kf = k_rot.index_select(0, sel_idx).float()
+        vf = v_rot.index_select(0, sel_idx).float()
+        phys_blks = sm_v // page_size
+        offs = sm_v % page_size
+        anc_ok = (sel_pa >= 0) & (sel_pa < num_adc_blks)
+        pa_safe = torch.where(anc_ok, sel_pa, torch.zeros_like(sel_pa))
+        anc_dc = anchor_dc_slab.index_select(0, pa_safe)
+        anc_m = anc_ok.view(-1, 1, 1)
+        k_mu_f = torch.where(anc_m, anc_dc[:, :, 0, :].float(), 0.0)
+        v_mu_f = torch.where(anc_m, anc_dc[:, :, 1, :].float(), 0.0)
+        kd = kf - k_mu_f
+        vd = vf - v_mu_f
+        gk = ((kd.square().sum(dim=-1) < kf.square().sum(dim=-1)) & anc_ok.unsqueeze(1)).to(torch.uint8)
+        gv = ((vd.square().sum(dim=-1) < vf.square().sum(dim=-1)) & anc_ok.unsqueeze(1)).to(torch.uint8)
+        k_res = torch.where(gk.unsqueeze(-1).bool(), kd, kf).contiguous()
+        v_res = torch.where(gv.unsqueeze(-1).bool(), vd, vf).contiguous()
+        k_codes, k_sc_b = _quantize_rotated_tensor_cpu(
+            k_res, preset.k_bits, preset, gate=gk, is_value=False
+        )
+        v_codes, v_sc_b = _quantize_rotated_tensor_cpu(
+            v_res, preset.v_bits, preset, gate=gv, is_value=True
+        )
+        kv_k[phys_blks, :, offs] = k_codes
+        kv_v[phys_blks, :, offs] = v_codes
+        kv_ksc[phys_blks, :, offs] = k_sc_b
+        kv_vsc[phys_blks, :, offs] = v_sc_b
+
+    valid = (sm >= 0) & (sm < num_blocks * page_size)
+    idx_all = valid.nonzero(as_tuple=False).squeeze(-1)
+    if idx_all.numel() == 0:
+        return k_rot, v_rot
+
+    if use_pa:
+        assert phys_ancs is not None
+        _cpu_store_indices(idx_all, phys_ancs.index_select(0, idx_all).to(torch.int64))
+        return k_rot, v_rot
+
+    assert block_table is not None and seq_lens is not None
+    B_fb = int(seq_lens.shape[0])
+    max_bt_cols = int(block_table.shape[1])
+    anc_idxs: list[int] = []
+    anc_pas: list[int] = []
+    anc_copy_ops: list[tuple[int, int]] = []
+    anc_zero_ops: list[int] = []
+    fol_idxs: list[int] = []
+    fol_pas: list[int] = []
+    fin_list: list[tuple[int, bool]] = []
+    for gi_t in idx_all.tolist():
+        req_i = gi_t // eff_q
+        if req_i >= B_fb:
+            continue
+        sl_i = int(seq_lens[req_i].item())
+        if sl_i <= 0:
+            continue
+        q_i = gi_t - req_i * eff_q
+        pos_i = max(0, sl_i - eff_q + q_i)
+        blk_idx = pos_i // page_size
+        s_val = int(sm[gi_t].item())
+        pb_i = s_val // page_size
+        ot_i = s_val - pb_i * page_size
+        if (blk_idx % eff_macro) == 0:
+            if ot_i <= q_i:
+                prev_pa = -1
+                if blk_idx >= eff_macro:
+                    prev_lp = blk_idx - eff_macro
+                    if 0 <= prev_lp < max_bt_cols:
+                        cand_pa = int(block_table[req_i, prev_lp].item())
+                        if 0 <= cand_pa < num_adc_blks:
+                            prev_pa = cand_pa
+                anc_idxs.append(gi_t)
+                anc_pas.append(prev_pa)
+                if ot_i == 0 and 0 <= pb_i < num_adc_blks:
+                    if prev_pa >= 0:
+                        if prev_pa != pb_i:
+                            anc_copy_ops.append((prev_pa, pb_i))
+                    else:
+                        anc_zero_ops.append(pb_i)
+            else:
+                anc_idxs.append(gi_t)
+                anc_pas.append(pb_i)
+            if ot_i == page_size - 1:
+                fin_list.append((pb_i, bool(skip_sinks_blk0 and blk_idx == 0)))
+        else:
+            anc_lp = (blk_idx // eff_macro) * eff_macro
+            pa_i = (
+                int(block_table[req_i, min(anc_lp, max_bt_cols - 1)].item())
+                if max_bt_cols > 0
+                else -1
+            )
+            fol_idxs.append(gi_t)
+            fol_pas.append(pa_i)
+
+    for pb_z in anc_zero_ops:
+        anchor_dc_slab[pb_z].zero_()
+    for src_pa, dst_pa in anc_copy_ops:
+        anchor_dc_slab[dst_pa].copy_(anchor_dc_slab[src_pa])
+    if anc_idxs:
+        ai_t = torch.tensor(anc_idxs, device=key.device, dtype=torch.int64)
+        ap_t = torch.tensor(anc_pas, device=key.device, dtype=torch.int64)
+        _cpu_store_indices(ai_t, ap_t)
+    for pb_f, s4_f in fin_list:
+        _anchor_finalize_dc_cpu(
+            kv_sub4d, pb_f, D, page_size, preset, anchor_dc_slab, skip4=s4_f
+        )
+    if fol_idxs:
+        fi_t = torch.tensor(fol_idxs, device=key.device, dtype=torch.int64)
+        fp_t = torch.tensor(fol_pas, device=key.device, dtype=torch.int64)
+        _cpu_store_indices(fi_t, fp_t)
     return k_rot, v_rot
 
 
@@ -9302,17 +11370,39 @@ def manifold_anchor_page_store_prefill_batch(
     dual_band_carrier: object | None = None,
     positions: torch.Tensor | None = None,
     absorbed_rv: bool = False,
+    any_skip4: bool | None = None,
+    partial_anc_zero_phys: torch.Tensor | None = None,
+    completing_anc_phys: torch.Tensor | None = None,
+    completing_anc_skip4: torch.Tensor | None = None,
+    partial_anc_starts: torch.Tensor | None = None,
+    partial_anc_lens: torch.Tensor | None = None,
+    partial_anc_phys: torch.Tensor | None = None,
+    partial_anc_skip4: torch.Tensor | None = None,
+    copy_anc_src_phys: torch.Tensor | None = None,
+    copy_anc_dst_phys: torch.Tensor | None = None,
+    macro_period: int = ANCHOR_MACRO_PERIOD,
+    skip_sinks_blk0: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused GPU batched prefill store for `P=16` Causal Anchor-Pages across ALL requests.
 
-    Executes 1 batched `_rotate_kv_pair` GEMM + 1 vectorized anchor-mean update (only when
-    complete 16-token anchor pages exist) + 1 fused `_manifold_anchor_store_planar_kernel`
-    across all `N` tokens — replacing the per-request Python `_quantize_rotated_tensor_cpu` loop!
+    Ordering:
+      0. Zero `anchor_dc_slab[partial_anc_zero_phys]` (`blk0` with `<= 4` usable toks).
+      1. Compute exact FP32 `(k_mu, v_mu)` for `full_anc_*` (16-tok anchor pages).
+      2. Compute exact FP32 `(k_mu, v_mu)` for `partial_anc_*` (`off_in_p == 0`, `>= 4` non-sink toks).
+      3. Copy `anchor_dc_slab[copy_anc_dst_phys] = anchor_dc_slab[copy_anc_src_phys]`
+         (before store when no completing anchors; after Phase 2 `finalize_dc` when
+         `completing_anc_phys` is non-empty so newly finalized anchors propagate cleanly).
+      4. Quantize & pack all N tokens (1 launch normally; 3-phase when `completing_anc_phys`
+         is non-empty, storing completing anchor tokens even when `phys_anc >= 0`).
     """
     N, Hk, D = key.shape
     if N <= 0:
         return key, value
+    if not anchor_dc_slab.is_contiguous():
+        raise ValueError("anchor_dc_slab must be contiguous for in-place P=16 anchor DC updates")
     num_blocks, page_size, _, _ = kv_cache.shape
+    num_adc_blks = int(anchor_dc_slab.shape[0])
+    eff_macro = max(1, int(macro_period))
     work_dtype = (
         key.dtype if key.dtype in (torch.float16, torch.bfloat16) else torch.float32
     )
@@ -9325,6 +11415,11 @@ def manifold_anchor_page_store_prefill_batch(
     k_rot, v_rot = _rotate_kv_pair(
         key_eff, value, R_k_eff, R_mat, work_dtype, absorbed_rv=absorbed_rv
     )
+    # 0. Zero anchor_dc_slab rows for partial-start blk0 anchor pages (<= 4 usable toks)
+    if partial_anc_zero_phys is not None and partial_anc_zero_phys.numel() > 0:
+        zp = partial_anc_zero_phys.to(device=anchor_dc_slab.device, dtype=torch.int64)
+        anchor_dc_slab.index_fill_(0, zp, 0.0)
+
     # 1. Compute and store (k_mu, v_mu) for every complete anchor page in one batched GPU op
     if (
         full_anc_starts is not None
@@ -9336,22 +11431,21 @@ def manifold_anchor_page_store_prefill_batch(
         idx_2d = full_anc_starts.unsqueeze(1) + offs_p.unsqueeze(0)  # [A, P]
         k_anc = k_rot.index_select(0, idx_2d.reshape(-1)).view(A, page_size, Hk, D).float()
         v_anc = v_rot.index_select(0, idx_2d.reshape(-1)).view(A, page_size, Hk, D).float()
-        if (
-            full_anc_skip4 is not None
+        do_skip4 = (
+            bool(skip_sinks_blk0)
+            and full_anc_skip4 is not None
             and page_size > NUM_EXACT_SINKS
-            and bool(full_anc_skip4.any())
-        ):
-            # Exclude exact sinks [0..3] on blk_idx == 0 pages
-            tok_mask = torch.ones((A, page_size), device=key.device, dtype=torch.float32)
-            tok_mask[:, :NUM_EXACT_SINKS] = torch.where(
-                full_anc_skip4.unsqueeze(1),
-                torch.zeros((A, NUM_EXACT_SINKS), device=key.device, dtype=torch.float32),
-                torch.ones((A, NUM_EXACT_SINKS), device=key.device, dtype=torch.float32),
-            )
-            denom = tok_mask.sum(dim=1).clamp_min(1.0).view(A, 1, 1)
-            w = tok_mask.view(A, page_size, 1, 1)
-            k_mu = (k_anc * w).sum(dim=1) / denom
-            v_mu = (v_anc * w).sum(dim=1) / denom
+            and (bool(any_skip4) if any_skip4 is not None else bool(full_anc_skip4.any()))
+        )
+        if do_skip4 and full_anc_skip4 is not None:
+            tok_valid = torch.ones((A, page_size), device=key.device, dtype=torch.bool)
+            tok_valid[:, :NUM_EXACT_SINKS] = ~full_anc_skip4.to(
+                device=key.device, dtype=torch.bool
+            ).unsqueeze(1)
+            denom = tok_valid.to(torch.float32).sum(dim=1).clamp_min(1.0).view(A, 1, 1)
+            vm4 = tok_valid.view(A, page_size, 1, 1)
+            k_mu = torch.where(vm4, k_anc, 0.0).sum(dim=1) / denom
+            v_mu = torch.where(vm4, v_anc, 0.0).sum(dim=1) / denom
         else:
             k_mu = k_anc.mean(dim=1)
             v_mu = v_anc.mean(dim=1)
@@ -9368,92 +11462,339 @@ def manifold_anchor_page_store_prefill_batch(
         mu_pair = torch.stack([k_mu_f16, v_mu_f16], dim=2)  # [A, Hk, 2, D]
         anchor_dc_slab.index_copy_(0, full_anc_phys, mu_pair)
 
-    # 2. Quantize & pack all N tokens in ONE fused Triton kernel launch!
+    # 2. Compute and store (k_mu, v_mu) for every partial-start anchor page (>= 4 non-sink toks)
+    if (
+        partial_anc_starts is not None
+        and partial_anc_lens is not None
+        and partial_anc_phys is not None
+        and partial_anc_starts.numel() > 0
+    ):
+        PA = int(partial_anc_starts.shape[0])
+        pa_starts = partial_anc_starts.to(device=key.device, dtype=torch.int64)
+        pa_lens = partial_anc_lens.to(device=key.device, dtype=torch.int64).clamp(
+            0, page_size
+        )
+        pa_phys = partial_anc_phys.to(device=anchor_dc_slab.device, dtype=torch.int64)
+        offs_p = torch.arange(page_size, device=key.device, dtype=torch.int64)
+        tok_valid = offs_p.unsqueeze(0) < pa_lens.unsqueeze(1)  # [PA, P]
+        if (
+            bool(skip_sinks_blk0)
+            and partial_anc_skip4 is not None
+            and page_size > NUM_EXACT_SINKS
+        ):
+            s4 = partial_anc_skip4.to(device=key.device, dtype=torch.bool).unsqueeze(1)
+            tok_valid = tok_valid & (~(s4 & (offs_p.unsqueeze(0) < NUM_EXACT_SINKS)))
+        idx_2d = (pa_starts.unsqueeze(1) + offs_p.unsqueeze(0)).clamp(0, max(0, N - 1))
+        k_pa = k_rot.index_select(0, idx_2d.reshape(-1)).view(PA, page_size, Hk, D).float()
+        v_pa = v_rot.index_select(0, idx_2d.reshape(-1)).view(PA, page_size, Hk, D).float()
+        vm4 = tok_valid.view(PA, page_size, 1, 1)
+        denom = tok_valid.to(torch.float32).sum(dim=1).clamp_min(1.0).view(PA, 1, 1)
+        k_mu = torch.where(vm4, k_pa, 0.0).sum(dim=1) / denom
+        v_mu = torch.where(vm4, v_pa, 0.0).sum(dim=1) / denom
+        k_mu_f16 = (
+            torch.nan_to_num(k_mu, nan=0.0, posinf=65504.0, neginf=-65504.0)
+            .clamp(-65504.0, 65504.0)
+            .to(torch.float16)
+        )
+        v_mu_f16 = (
+            torch.nan_to_num(v_mu, nan=0.0, posinf=65504.0, neginf=-65504.0)
+            .clamp(-65504.0, 65504.0)
+            .to(torch.float16)
+        )
+        mu_pair = torch.stack([k_mu_f16, v_mu_f16], dim=2)  # [PA, Hk, 2, D]
+        anchor_dc_slab.index_copy_(0, pa_phys, mu_pair)
+
+    def _apply_copy_anc() -> None:
+        if (
+            copy_anc_src_phys is not None
+            and copy_anc_dst_phys is not None
+            and copy_anc_src_phys.numel() > 0
+            and copy_anc_dst_phys.numel() > 0
+        ):
+            src_p = copy_anc_src_phys.to(device=anchor_dc_slab.device, dtype=torch.int64)
+            dst_p = copy_anc_dst_phys.to(device=anchor_dc_slab.device, dtype=torch.int64)
+            n_cp = min(int(src_p.shape[0]), int(dst_p.shape[0]))
+            if n_cp > 0:
+                anchor_dc_slab.index_copy_(
+                    0, dst_p[:n_cp], anchor_dc_slab.index_select(0, src_p[:n_cp])
+                )
+
+    # 3. Quantize & pack all N tokens (1 launch normally; 3-phase when chunked anchor completes)
     sm = (
         slot_mapping
         if slot_mapping.dtype == torch.int64 and slot_mapping.is_contiguous()
         else slot_mapping.to(torch.int64).contiguous()
     )
+    pa_p = (
+        phys_ancs
+        if phys_ancs.dtype == torch.int64 and phys_ancs.is_contiguous()
+        else phys_ancs.to(torch.int64).contiguous()
+    )
     kv_sub4d = as_planar_subblocks(kv_cache, page_size)
+    has_completing = (
+        completing_anc_phys is not None and completing_anc_phys.numel() > 0
+    )
+    if not has_completing:
+        _apply_copy_anc()
+
     on_gpu = key.is_cuda or getattr(key, "is_xpu", False)
     if HAVE_TRITON and on_gpu and (D & (D - 1)) == 0:
-        adc = anchor_dc_slab if anchor_dc_slab.is_contiguous() else anchor_dc_slab.contiguous()
         cb_k, thr_k = _get_encode_cb_thr(preset.k_bits, preset.is_s4d_k, key.device)
         cb_v, thr_v = _get_encode_cb_thr(preset.v_bits, preset.is_s4d_v, key.device)
-        pa_p = (
-            phys_ancs
-            if phys_ancs.dtype == torch.int64 and phys_ancs.is_contiguous()
-            else phys_ancs.to(torch.int64).contiguous()
-        )
-        _manifold_anchor_store_planar_kernel[(int(sm.shape[0]), Hk)](
-            k_rot,
-            v_rot,
-            kv_sub4d,
-            sm,
-            pa_p,
-            pa_p,
-            pa_p,
-            adc,
-            cb_k,
-            thr_k,
-            cb_v,
-            thr_v,
-            int(num_blocks),
-            int(adc.shape[0]),
-            1,
-            k_rot.stride(0),
-            k_rot.stride(1),
-            v_rot.stride(0),
-            v_rot.stride(1),
-            kv_sub4d.stride(0),
-            kv_sub4d.stride(1),
-            kv_sub4d.stride(2),
-            1,
-            adc.stride(0),
-            adc.stride(1),
-            adc.stride(2),
-            BLOCK_SIZE=page_size,
-            HEAD_DIM=D,
-            K_BITS=preset.k_bits,
-            V_BITS=preset.v_bits,
-            V_USE_PROJ_EXACT=preset.v_use_proj_exact,
-            IS_S4D_K=preset.is_s4d_k,
-            IS_S4D_V=preset.is_s4d_v,
-            Q_LEN=1,
-            ANCHOR_MACRO_MASK=max(0, ANCHOR_MACRO_PERIOD - 1),
-            USE_PHYS_ANCS=True,
-            num_warps=2 if D <= 128 else 4,
-        )
+        n_grid = int(sm.shape[0])
+        n_warps = 2 if D <= 128 else 4
+        if not has_completing:
+            _manifold_anchor_store_planar_kernel[(n_grid, Hk)](
+                k_rot,
+                v_rot,
+                kv_sub4d,
+                sm,
+                pa_p,
+                pa_p,
+                pa_p,
+                anchor_dc_slab,
+                cb_k,
+                thr_k,
+                cb_v,
+                thr_v,
+                int(num_blocks),
+                num_adc_blks,
+                1,
+                n_grid,
+                k_rot.stride(0),
+                k_rot.stride(1),
+                v_rot.stride(0),
+                v_rot.stride(1),
+                kv_sub4d.stride(0),
+                kv_sub4d.stride(1),
+                kv_sub4d.stride(2),
+                1,
+                anchor_dc_slab.stride(0),
+                anchor_dc_slab.stride(1),
+                anchor_dc_slab.stride(2),
+                BLOCK_SIZE=page_size,
+                HEAD_DIM=D,
+                K_BITS=preset.k_bits,
+                V_BITS=preset.v_bits,
+                V_USE_PROJ_EXACT=preset.v_use_proj_exact,
+                IS_S4D_K=preset.is_s4d_k,
+                IS_S4D_V=preset.is_s4d_v,
+                Q_LEN=1,
+                ANCHOR_MACRO_MASK=max(0, eff_macro - 1),
+                USE_PHYS_ANCS=True,
+                ANCHOR_MODE=0,
+                num_warps=n_warps,
+            )
+        else:
+            assert completing_anc_phys is not None
+            cap_p = (
+                completing_anc_phys
+                if completing_anc_phys.dtype == torch.int64 and completing_anc_phys.is_contiguous()
+                else completing_anc_phys.to(device=key.device, dtype=torch.int64).contiguous()
+            )
+            if completing_anc_skip4 is not None:
+                cas4_p = (
+                    completing_anc_skip4.to(device=key.device, dtype=torch.uint8).contiguous()
+                )
+            else:
+                cas4_p = torch.zeros(cap_p.shape, device=key.device, dtype=torch.uint8)
+            cb_k_u = _get_unpack_cb_f32_side(preset.k_bits, preset.is_s4d_k, key.device)
+            cb_v_u = _get_unpack_cb_f32_side(preset.v_bits, preset.is_s4d_v, key.device)
+            valid_sm = (sm >= 0) & (sm < num_blocks * page_size)
+            pb_all = torch.where(valid_sm, sm // page_size, -1)
+            is_comp_tok = valid_sm & (
+                (pa_p < 0) | (pb_all.unsqueeze(1) == cap_p.unsqueeze(0)).any(dim=1)
+            )
+            sm_p1 = torch.where(is_comp_tok, sm, -1).contiguous()
+            sm_p3 = torch.where(valid_sm & (~is_comp_tok), sm, -1).contiguous()
+            # Phase 1: store completing anchor tokens (including phys_anc == phys_blk >= 0)
+            # and any phys_anc < 0 tokens BEFORE finalize_dc
+            _manifold_anchor_store_planar_kernel[(n_grid, Hk)](
+                k_rot,
+                v_rot,
+                kv_sub4d,
+                sm_p1,
+                pa_p,
+                pa_p,
+                pa_p,
+                anchor_dc_slab,
+                cb_k,
+                thr_k,
+                cb_v,
+                thr_v,
+                int(num_blocks),
+                num_adc_blks,
+                1,
+                n_grid,
+                k_rot.stride(0),
+                k_rot.stride(1),
+                v_rot.stride(0),
+                v_rot.stride(1),
+                kv_sub4d.stride(0),
+                kv_sub4d.stride(1),
+                kv_sub4d.stride(2),
+                1,
+                anchor_dc_slab.stride(0),
+                anchor_dc_slab.stride(1),
+                anchor_dc_slab.stride(2),
+                BLOCK_SIZE=page_size,
+                HEAD_DIM=D,
+                K_BITS=preset.k_bits,
+                V_BITS=preset.v_bits,
+                V_USE_PROJ_EXACT=preset.v_use_proj_exact,
+                IS_S4D_K=preset.is_s4d_k,
+                IS_S4D_V=preset.is_s4d_v,
+                Q_LEN=1,
+                ANCHOR_MACRO_MASK=max(0, eff_macro - 1),
+                USE_PHYS_ANCS=True,
+                ANCHOR_MODE=0,
+                num_warps=n_warps,
+            )
+            # Phase 2: finalize anchor_dc_slab for completed all-zero chunked anchor pages
+            _manifold_anchor_finalize_dc_kernel[(int(cap_p.shape[0]), Hk)](
+                kv_sub4d,
+                sm,
+                pa_p,
+                cap_p,
+                cas4_p,
+                anchor_dc_slab,
+                cb_k_u,
+                cb_v_u,
+                int(num_blocks),
+                num_adc_blks,
+                0,
+                kv_sub4d.stride(0),
+                kv_sub4d.stride(2),
+                anchor_dc_slab.stride(0),
+                anchor_dc_slab.stride(1),
+                anchor_dc_slab.stride(2),
+                BLOCK_SIZE=page_size,
+                HEAD_DIM=D,
+                K_BITS=preset.k_bits,
+                V_BITS=preset.v_bits,
+                IS_S4D_K=preset.is_s4d_k,
+                IS_S4D_V=preset.is_s4d_v,
+                Q_LEN=1,
+                ANCHOR_MACRO_MASK=max(0, eff_macro - 1),
+                SKIP_SINKS_BLK0=bool(skip_sinks_blk0),
+                USE_PHYS_LIST=True,
+                num_warps=n_warps,
+            )
+            # Phase 2.5: copy causal carry-forward anchor DCs after finalize_dc
+            _apply_copy_anc()
+            # Phase 3: store all remaining tokens (full/partial/copy_anc_dst/followers)
+            _manifold_anchor_store_planar_kernel[(n_grid, Hk)](
+                k_rot,
+                v_rot,
+                kv_sub4d,
+                sm_p3,
+                pa_p,
+                pa_p,
+                pa_p,
+                anchor_dc_slab,
+                cb_k,
+                thr_k,
+                cb_v,
+                thr_v,
+                int(num_blocks),
+                num_adc_blks,
+                1,
+                n_grid,
+                k_rot.stride(0),
+                k_rot.stride(1),
+                v_rot.stride(0),
+                v_rot.stride(1),
+                kv_sub4d.stride(0),
+                kv_sub4d.stride(1),
+                kv_sub4d.stride(2),
+                1,
+                anchor_dc_slab.stride(0),
+                anchor_dc_slab.stride(1),
+                anchor_dc_slab.stride(2),
+                BLOCK_SIZE=page_size,
+                HEAD_DIM=D,
+                K_BITS=preset.k_bits,
+                V_BITS=preset.v_bits,
+                V_USE_PROJ_EXACT=preset.v_use_proj_exact,
+                IS_S4D_K=preset.is_s4d_k,
+                IS_S4D_V=preset.is_s4d_v,
+                Q_LEN=1,
+                ANCHOR_MACRO_MASK=max(0, eff_macro - 1),
+                USE_PHYS_ANCS=True,
+                ANCHOR_MODE=0,
+                num_warps=n_warps,
+            )
         return k_rot, v_rot
 
     # Fallback (CPU / non-Triton)
     valid = (sm >= 0) & (sm < num_blocks * page_size)
-    idx = valid.nonzero(as_tuple=False).squeeze(-1)
-    if idx.numel() == 0:
+    idx_all = valid.nonzero(as_tuple=False).squeeze(-1)
+    if idx_all.numel() == 0:
         return k_rot, v_rot
-    sm_v = sm.index_select(0, idx)
-    pa_v = phys_ancs.index_select(0, idx).to(torch.int64).clamp(0, anchor_dc_slab.shape[0] - 1)
-    kf = k_rot.index_select(0, idx).float()
-    vf = v_rot.index_select(0, idx).float()
-    phys_blks = sm_v // page_size
-    offs = sm_v % page_size
-    anc_dc = anchor_dc_slab.index_select(0, pa_v)
-    kd = kf - anc_dc[:, :, 0, :].float()
-    vd = vf - anc_dc[:, :, 1, :].float()
-    gk = (kd.square().sum(dim=-1) < kf.square().sum(dim=-1)).to(torch.uint8)
-    gv = (vd.square().sum(dim=-1) < vf.square().sum(dim=-1)).to(torch.uint8)
-    k_res = torch.where(gk.unsqueeze(-1).bool(), kd, kf).contiguous()
-    v_res = torch.where(gv.unsqueeze(-1).bool(), vd, vf).contiguous()
-    k_codes, k_sc_b = _quantize_rotated_tensor_cpu(k_res, preset.k_bits, preset, gate=gk, is_value=False)
-    v_codes, v_sc_b = _quantize_rotated_tensor_cpu(v_res, preset.v_bits, preset, gate=gv, is_value=True)
     layout = anchor_page_layout(D, preset, page_size=page_size)
     kp, vp = (D * preset.k_bits) // 8, (D * preset.v_bits) // 8
     k0, v0 = layout["k_codes"][0], layout["v_codes"][0]
     ksc0, vsc0 = layout["k_sc"][0], layout["v_sc"][0]
-    kv_sub4d[:, 0, :, k0 : k0 + page_size * kp].view(num_blocks, Hk, page_size, kp)[phys_blks, :, offs] = k_codes
-    kv_sub4d[:, 0, :, v0 : v0 + page_size * vp].view(num_blocks, Hk, page_size, vp)[phys_blks, :, offs] = v_codes
-    kv_sub4d[:, 0, :, ksc0 : ksc0 + page_size * 2].view(num_blocks, Hk, page_size, 2)[phys_blks, :, offs] = k_sc_b
-    kv_sub4d[:, 0, :, vsc0 : vsc0 + page_size * 2].view(num_blocks, Hk, page_size, 2)[phys_blks, :, offs] = v_sc_b
+    kv_k = kv_sub4d[:, 0, :, k0 : k0 + page_size * kp].view(num_blocks, Hk, page_size, kp)
+    kv_v = kv_sub4d[:, 0, :, v0 : v0 + page_size * vp].view(num_blocks, Hk, page_size, vp)
+    kv_ksc = kv_sub4d[:, 0, :, ksc0 : ksc0 + page_size * 2].view(num_blocks, Hk, page_size, 2)
+    kv_vsc = kv_sub4d[:, 0, :, vsc0 : vsc0 + page_size * 2].view(num_blocks, Hk, page_size, 2)
+
+    def _cpu_prefill_store(sub_idx: torch.Tensor) -> None:
+        if sub_idx.numel() == 0:
+            return
+        sm_v = sm.index_select(0, sub_idx)
+        pa_raw = pa_p.index_select(0, sub_idx)
+        anc_ok = (pa_raw >= 0) & (pa_raw < num_adc_blks)
+        pa_safe = torch.where(anc_ok, pa_raw, torch.zeros_like(pa_raw))
+        kf = k_rot.index_select(0, sub_idx).float()
+        vf = v_rot.index_select(0, sub_idx).float()
+        phys_blks = sm_v // page_size
+        offs = sm_v % page_size
+        anc_dc = anchor_dc_slab.index_select(0, pa_safe)
+        anc_m = anc_ok.view(-1, 1, 1)
+        k_mu_f = torch.where(anc_m, anc_dc[:, :, 0, :].float(), 0.0)
+        v_mu_f = torch.where(anc_m, anc_dc[:, :, 1, :].float(), 0.0)
+        kd = kf - k_mu_f
+        vd = vf - v_mu_f
+        gk = ((kd.square().sum(dim=-1) < kf.square().sum(dim=-1)) & anc_ok.unsqueeze(1)).to(torch.uint8)
+        gv = ((vd.square().sum(dim=-1) < vf.square().sum(dim=-1)) & anc_ok.unsqueeze(1)).to(torch.uint8)
+        k_res = torch.where(gk.unsqueeze(-1).bool(), kd, kf).contiguous()
+        v_res = torch.where(gv.unsqueeze(-1).bool(), vd, vf).contiguous()
+        k_codes, k_sc_b = _quantize_rotated_tensor_cpu(k_res, preset.k_bits, preset, gate=gk, is_value=False)
+        v_codes, v_sc_b = _quantize_rotated_tensor_cpu(v_res, preset.v_bits, preset, gate=gv, is_value=True)
+        kv_k[phys_blks, :, offs] = k_codes
+        kv_v[phys_blks, :, offs] = v_codes
+        kv_ksc[phys_blks, :, offs] = k_sc_b
+        kv_vsc[phys_blks, :, offs] = v_sc_b
+
+    if not has_completing:
+        _cpu_prefill_store(idx_all)
+    else:
+        assert completing_anc_phys is not None
+        cap_p = completing_anc_phys.to(device=key.device, dtype=torch.int64)
+        pa_all = pa_p.index_select(0, idx_all)
+        pb_all = sm.index_select(0, idx_all) // page_size
+        is_comp_all = (pa_all < 0) | (pb_all.unsqueeze(1) == cap_p.unsqueeze(0)).any(dim=1)
+        _cpu_prefill_store(idx_all[is_comp_all])
+        cap_list = cap_p.tolist()
+        cas4_list = (
+            [bool(x) for x in completing_anc_skip4.tolist()]
+            if completing_anc_skip4 is not None
+            else [False] * len(cap_list)
+        )
+        for pb_f, s4_f in zip(cap_list, cas4_list):
+            _anchor_finalize_dc_cpu(
+                kv_sub4d,
+                int(pb_f),
+                D,
+                page_size,
+                preset,
+                anchor_dc_slab,
+                skip4=(bool(skip_sinks_blk0) and s4_f),
+            )
+        _apply_copy_anc()
+        _cpu_prefill_store(idx_all[~is_comp_all])
     return k_rot, v_rot
 
 
@@ -9536,13 +11877,33 @@ def manifold_anchor_page_dequant_slice(
     layout = anchor_page_layout(head_dim, preset, page_size=page_size)
     kp, vp = (head_dim * preset.k_bits) // 8, (head_dim * preset.v_bits) // 8
     kv_sub4d = as_planar_subblocks(kv_cache, page_size)
+    eff_macro = max(1, int(macro_period))
     first_page = start_pos // page_size
     last_page = (end_pos + page_size - 1) // page_size
     n_pages = last_page - first_page
+    bt_len = int(block_table_row.shape[0])
+    num_kv_blks = int(kv_cache.shape[0])
+    num_adc_blks = int(anchor_dc_slab.shape[0])
     page_range = torch.arange(first_page, last_page, device=kv_cache.device)
-    blks = block_table_row[page_range].long()
-    anc_logical = (page_range // macro_period) * macro_period
-    phys_ancs = block_table_row[anc_logical].long()
+    bt_in = (page_range >= 0) & (page_range < bt_len)
+    pr_safe = page_range.clamp(0, max(0, bt_len - 1))
+    blks_raw = (
+        torch.where(bt_in, block_table_row[pr_safe].long(), torch.full_like(pr_safe, -1))
+        if bt_len > 0
+        else torch.full_like(pr_safe, -1)
+    )
+    blk_ok = (blks_raw >= 0) & (blks_raw < num_kv_blks)
+    blks = torch.where(blk_ok, blks_raw, torch.zeros_like(blks_raw))
+    anc_logical = (page_range // eff_macro) * eff_macro
+    anc_bt_in = (anc_logical >= 0) & (anc_logical < bt_len)
+    al_safe = anc_logical.clamp(0, max(0, bt_len - 1))
+    phys_ancs_raw = (
+        torch.where(anc_bt_in, block_table_row[al_safe].long(), torch.full_like(al_safe, -1))
+        if bt_len > 0
+        else torch.full_like(al_safe, -1)
+    )
+    anc_ok = (phys_ancs_raw >= 0) & (phys_ancs_raw < num_adc_blks)
+    phys_ancs = torch.where(anc_ok, phys_ancs_raw, torch.zeros_like(phys_ancs_raw))
     raw = kv_sub4d[blks, 0]  # [n_pages, Hk, sub_bytes]
     k_raw = raw[:, :, layout["k_codes"][0] : layout["k_codes"][1]].reshape(
         n_pages, Hk, page_size, kp
@@ -9572,23 +11933,29 @@ def manifold_anchor_page_dequant_slice(
         .view(torch.uint16)
         .reshape(n_pages, Hk, page_size)
     )
-    k_mu = anchor_dc_slab[phys_ancs, :, 0, :].float()
-    v_mu = anchor_dc_slab[phys_ancs, :, 1, :].float()
+    anc_m = anc_ok.view(n_pages, 1, 1)
+    k_mu = torch.where(anc_m, anchor_dc_slab[phys_ancs, :, 0, :].float(), 0.0)
+    v_mu = torch.where(anc_m, anchor_dc_slab[phys_ancs, :, 1, :].float(), 0.0)
+    blk_m = blk_ok.view(n_pages, 1, 1, 1)
     local_lo = start_pos - first_page * page_size
     local_hi = local_lo + n_tok
     k_rot = (
-        (
+        torch.where(
+            blk_m,
             k_q * k_sc.unsqueeze(-1)
-            + torch.where(g_k.unsqueeze(-1) > 0.0, k_mu.unsqueeze(2), 0.0)
+            + torch.where(g_k.unsqueeze(-1) > 0.0, k_mu.unsqueeze(2), 0.0),
+            0.0,
         )
         .transpose(1, 2)
         .reshape(n_pages * page_size, Hk, head_dim)[local_lo:local_hi]
         .contiguous()
     )
     v_rot = (
-        (
+        torch.where(
+            blk_m,
             v_q * v_sc.unsqueeze(-1)
-            + torch.where(g_v.unsqueeze(-1) > 0.0, v_mu.unsqueeze(2), 0.0)
+            + torch.where(g_v.unsqueeze(-1) > 0.0, v_mu.unsqueeze(2), 0.0),
+            0.0,
         )
         .transpose(1, 2)
         .reshape(n_pages * page_size, Hk, head_dim)[local_lo:local_hi]
@@ -9645,10 +12012,31 @@ def manifold_anchor_page_dequant(
     layout = anchor_page_layout(head_dim, preset, page_size=page_size)
     kp, vp = (head_dim * preset.k_bits) // 8, (head_dim * preset.v_bits) // 8
     kv_sub4d = as_planar_subblocks(kv_cache, page_size)
+    eff_macro = max(1, int(macro_period))
     n_pages = (kv_len + page_size - 1) // page_size
-    blks = block_table_row[:n_pages].long()
-    anc_logical = (torch.arange(n_pages, device=kv_cache.device) // macro_period) * macro_period
-    phys_ancs = block_table_row[anc_logical].long()
+    bt_len = int(block_table_row.shape[0])
+    num_kv_blks = int(kv_cache.shape[0])
+    num_adc_blks = int(anchor_dc_slab.shape[0])
+    page_range = torch.arange(n_pages, device=kv_cache.device)
+    bt_in = page_range < bt_len
+    pr_safe = page_range.clamp(0, max(0, bt_len - 1))
+    blks_raw = (
+        torch.where(bt_in, block_table_row[pr_safe].long(), torch.full_like(pr_safe, -1))
+        if bt_len > 0
+        else torch.full_like(pr_safe, -1)
+    )
+    blk_ok = (blks_raw >= 0) & (blks_raw < num_kv_blks)
+    blks = torch.where(blk_ok, blks_raw, torch.zeros_like(blks_raw))
+    anc_logical = (page_range // eff_macro) * eff_macro
+    anc_bt_in = anc_logical < bt_len
+    al_safe = anc_logical.clamp(0, max(0, bt_len - 1))
+    phys_ancs_raw = (
+        torch.where(anc_bt_in, block_table_row[al_safe].long(), torch.full_like(al_safe, -1))
+        if bt_len > 0
+        else torch.full_like(al_safe, -1)
+    )
+    anc_ok = (phys_ancs_raw >= 0) & (phys_ancs_raw < num_adc_blks)
+    phys_ancs = torch.where(anc_ok, phys_ancs_raw, torch.zeros_like(phys_ancs_raw))
     raw = kv_sub4d[blks, 0]  # [n_pages, Hk, sub_bytes]
     k_raw = raw[:, :, layout["k_codes"][0] : layout["k_codes"][1]].reshape(
         n_pages, Hk, page_size, kp
@@ -9678,28 +12066,34 @@ def manifold_anchor_page_dequant(
         .view(torch.uint16)
         .reshape(n_pages, Hk, page_size)
     )
-    k_mu = anchor_dc_slab[phys_ancs, :, 0, :].float()
-    v_mu = anchor_dc_slab[phys_ancs, :, 1, :].float()
+    anc_m = anc_ok.view(n_pages, 1, 1)
+    k_mu = torch.where(anc_m, anchor_dc_slab[phys_ancs, :, 0, :].float(), 0.0)
+    v_mu = torch.where(anc_m, anchor_dc_slab[phys_ancs, :, 1, :].float(), 0.0)
+    blk_m = blk_ok.view(n_pages, 1, 1, 1)
     k_rot = (
-        (
+        torch.where(
+            blk_m,
             k_q * k_sc.unsqueeze(-1)
-            + torch.where(g_k.unsqueeze(-1) > 0.0, k_mu.unsqueeze(2), 0.0)
+            + torch.where(g_k.unsqueeze(-1) > 0.0, k_mu.unsqueeze(2), 0.0),
+            0.0,
         )
         .transpose(1, 2)
         .reshape(n_pages * page_size, Hk, head_dim)[:kv_len]
         .contiguous()
     )
     v_rot = (
-        (
+        torch.where(
+            blk_m,
             v_q * v_sc.unsqueeze(-1)
-            + torch.where(g_v.unsqueeze(-1) > 0.0, v_mu.unsqueeze(2), 0.0)
+            + torch.where(g_v.unsqueeze(-1) > 0.0, v_mu.unsqueeze(2), 0.0),
+            0.0,
         )
         .transpose(1, 2)
         .reshape(n_pages * page_size, Hk, head_dim)[:kv_len]
         .contiguous()
     )
-    if sink_k is not None and sink_v is not None and blk_to_sink is not None:
-        blk0 = int(blks[0].item())
+    if sink_k is not None and sink_v is not None and blk_to_sink is not None and bt_len > 0:
+        blk0 = int(block_table_row[0].item())
         s_slot = int(blk_to_sink[blk0].item()) if 0 <= blk0 < blk_to_sink.numel() else -1
         if s_slot >= 0:
             ns = min(NUM_EXACT_SINKS, kv_len)

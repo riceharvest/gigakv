@@ -193,14 +193,27 @@ def _probe_model_kv_geometry(model: str) -> Tuple[int, int, int]:
 
 
 def _default_kv_budget_gib(explicit_gib: Optional[float]) -> float:
+    """Query free GPU VRAM without initializing a PyTorch CUDA context in process 0
+    (which would force `spawn` multiprocessing and waste ~300-500 MB VRAM).
+    """
     if explicit_gib is not None and explicit_gib > 0:
         return float(explicit_gib)
     try:
-        import torch
+        import pynvml  # type: ignore[import-untyped]
 
-        if torch.cuda.is_available():
-            free_b, _ = torch.cuda.mem_get_info()
-            return max(1.0, round(0.75 * float(free_b) / (1024.0 ** 3), 2))
+        pynvml.nvmlInit()
+        try:
+            dev_idx = 0
+            vis = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+            if vis:
+                first = vis.split(",")[0].strip()
+                if first.isdigit():
+                    dev_idx = int(first)
+            handle = pynvml.nvmlDeviceGetHandleByIndex(dev_idx)
+            mem = pynvml.nvmlDeviceGetMemoryInfo(handle)
+            return max(1.0, round(0.75 * float(mem.free) / (1024.0 ** 3), 2))
+        finally:
+            pynvml.nvmlShutdown()
     except Exception:
         pass
     return 16.0

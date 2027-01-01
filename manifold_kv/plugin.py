@@ -37,12 +37,16 @@ head per token).  For `D=128`: BF16 K+V is 512 B/head/token, `manifold_4b2b` is
 """
 from __future__ import annotations
 
+import copy
+import dataclasses
 import importlib
 import importlib.util
 import inspect
 import logging
+import math
 import os
 import sys
+import types
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Mapping, MutableMapping, Optional, Sequence, Tuple
 
@@ -719,6 +723,391 @@ _ALL_BACKEND_ENUM_MAP: Mapping[str, Tuple[str, str]] = {
 _BACKEND_ENUM_MAP: Mapping[str, Tuple[str, str]] = {
     k: v for k, v in _ALL_BACKEND_ENUM_MAP.items() if k in PRESETS
 }
+_ALLOWED_MANIFOLD_ENUMS: Mapping[str, str] = {
+    enum_name: cls_path for enum_name, cls_path in _ALL_BACKEND_ENUM_MAP.values()
+}
+
+_MKV_LAYER_ATTRS: Tuple[str, ...] = (
+    "_mkv_qk_norm",
+    "_mkv_qk_norm_neox",
+    "_mkv_is_hybrid",
+    "_mkv_rope_params",
+    "_mkv_dual_band_carrier",
+    "_mkv_dual_band_source",
+    "_mkv_absorbed_rv",
+    "_mkv_skip_l0_keys",
+)
+
+
+def _install_enum_reduce_hook(enum_cls: Any) -> None:
+    """Make dynamically registered ManifoldKV `AttentionBackendEnum` members
+    unpickle cleanly in spawned child processes (EngineCoreProc / WorkerProc /
+    Ray) before `vllm.plugins.load_general_plugins()` executes.
+    """
+    if getattr(enum_cls, "_mkv_reduce_patched", False):
+        return
+    orig_reduce_ex = getattr(enum_cls, "__reduce_ex__", None)
+    if orig_reduce_ex is None:
+        return
+
+    def _mkv_enum_reduce_ex(self: Any, proto: int) -> Any:
+        name = getattr(self, "_name_", None)
+        val = getattr(self, "_value_", None)
+        if isinstance(name, str) and _ALLOWED_MANIFOLD_ENUMS.get(name) == val:
+            return (_unpickle_manifold_backend_enum, (name, val))
+        return orig_reduce_ex(self, proto)
+
+    try:
+        enum_cls.__reduce_ex__ = _mkv_enum_reduce_ex
+        enum_cls._mkv_reduce_patched = True
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _unpickle_manifold_backend_enum(enum_name: str, cls_path: str) -> Any:
+    """Reconstruct an allowlisted ManifoldKV `AttentionBackendEnum` member
+    during `multiprocessing.spawn` unpickling without importing `torch.cuda`
+    or any vLLM platform modules.
+    """
+    expected = _ALLOWED_MANIFOLD_ENUMS.get(enum_name)
+    if expected is None or expected != cls_path:
+        raise ValueError(
+            "refusing to unpickle non-ManifoldKV AttentionBackendEnum %r -> %r"
+            % (enum_name, cls_path)
+        )
+    reg_mod = importlib.import_module("vllm.v1.attention.backends.registry")
+    enum_cls = reg_mod.AttentionBackendEnum
+    member = getattr(enum_cls, enum_name, None)
+    if member is None:
+        member = enum_cls.register(enum_name, cls_path)
+    _install_enum_reduce_hook(enum_cls)
+    return member
+
+
+def _is_manifold_attn_module(attn: Any) -> bool:
+    """True if `attn` is a ManifoldKV attention layer (or a bare unit-test mock
+    with no `kv_cache_dtype`/`impl` attributes). Rejects vision encoders,
+    `--kv-cache-dtype-skip-layers` layers, and non-Manifold drafter layers.
+    """
+    kv_dtype = getattr(attn, "kv_cache_dtype", None)
+    if isinstance(kv_dtype, str):
+        return kv_dtype.startswith(DTYPE_PREFIX)
+    impl = getattr(attn, "impl", None)
+    if impl is not None:
+        impl_dtype = getattr(impl, "kv_cache_dtype", None)
+        if isinstance(impl_dtype, str):
+            return impl_dtype.startswith(DTYPE_PREFIX)
+        return type(impl).__name__ == "ManifoldAttentionImpl"
+    if "ENCODER" in type(attn).__name__.upper():
+        return False
+    return True
+
+
+def _is_dflash_non_causal(hf_config: Any) -> bool:
+    if hf_config is None:
+        return False
+    try:
+        q3d_mod = importlib.import_module("vllm.model_executor.models.qwen3_dflash")
+        fn = getattr(q3d_mod, "dflash_has_any_non_causal", None)
+        if callable(fn):
+            return bool(fn(hf_config))
+    except Exception:  # noqa: BLE001
+        pass
+    return False
+
+
+def _install_dflash_non_causal_hook() -> None:
+    """Lazily hook DFlash draft loading so non-causal DFlash drafters cleanly
+    default to `cache_dtype="auto"` when the target uses `manifold_*` and the
+    user did not specify `speculative_config.kv_cache_dtype`.
+    """
+    def _maybe_auto_draft_vllm_config(vllm_config: Any) -> Any:
+        spec_cfg = getattr(vllm_config, "speculative_config", None)
+        cache_cfg = getattr(vllm_config, "cache_config", None)
+        cache_dtype = getattr(cache_cfg, "cache_dtype", None)
+        if (
+            spec_cfg is None
+            or cache_cfg is None
+            or getattr(spec_cfg, "kv_cache_dtype", None) is not None
+            or not (isinstance(cache_dtype, str) and cache_dtype in _ALL_BACKEND_ENUM_MAP)
+        ):
+            return vllm_config
+        draft_model_cfg = getattr(spec_cfg, "draft_model_config", None)
+        draft_hf_cfg = getattr(draft_model_cfg, "hf_config", None)
+        if not _is_dflash_non_causal(draft_hf_cfg):
+            return vllm_config
+        cfg_copy = copy.copy(vllm_config)
+        cache_copy = copy.copy(cache_cfg)
+        cache_copy.cache_dtype = "auto"
+        cfg_copy.cache_config = cache_copy
+        _LOG.info(
+            "ManifoldKV: non-causal DFlash drafter defaulting to kv_cache_dtype='auto' "
+            "(target uses %s; pass speculative_config.kv_cache_dtype to override).",
+            cache_dtype,
+        )
+        return cfg_copy
+
+    try:
+        dflash_utils = importlib.import_module(
+            "vllm.v1.worker.gpu.spec_decode.dflash.utils"
+        )
+        orig_load_dflash = getattr(dflash_utils, "load_dflash_model", None)
+        if callable(orig_load_dflash) and not getattr(
+            orig_load_dflash, "_mkv_plugin_patched", False
+        ):
+            def _mkv_load_dflash_model(target_model, vllm_config, *args, **kwargs):
+                vllm_config = _maybe_auto_draft_vllm_config(vllm_config)
+                return orig_load_dflash(target_model, vllm_config, *args, **kwargs)
+
+            _mkv_load_dflash_model._mkv_plugin_patched = True  # type: ignore[attr-defined]
+            dflash_utils.load_dflash_model = _mkv_load_dflash_model
+            dflash_spec_mod = sys.modules.get(
+                "vllm.v1.worker.gpu.spec_decode.dflash.speculator"
+            )
+            if dflash_spec_mod is not None and getattr(
+                dflash_spec_mod, "load_dflash_model", None
+            ) is orig_load_dflash:
+                dflash_spec_mod.load_dflash_model = _mkv_load_dflash_model
+    except Exception:  # noqa: BLE001
+        pass
+
+    try:
+        dflash_spec_mod = importlib.import_module(
+            "vllm.v1.worker.gpu.spec_decode.dflash.speculator"
+        )
+        spec_cls = getattr(dflash_spec_mod, "DFlashSpeculator", None)
+        if (
+            spec_cls is not None
+            and hasattr(spec_cls, "load_draft_model")
+            and not getattr(spec_cls, "_mkv_dflash_patched", False)
+        ):
+            orig_load_draft = spec_cls.load_draft_model
+
+            def _mkv_load_draft_model(
+                self, target_model, target_attn_layer_names, *args, **kwargs
+            ):
+                orig_vc = getattr(self, "vllm_config", None)
+                new_vc = (
+                    _maybe_auto_draft_vllm_config(orig_vc)
+                    if orig_vc is not None
+                    else orig_vc
+                )
+                if new_vc is orig_vc:
+                    return orig_load_draft(
+                        self, target_model, target_attn_layer_names, *args, **kwargs
+                    )
+                self.vllm_config = new_vc
+                try:
+                    return orig_load_draft(
+                        self, target_model, target_attn_layer_names, *args, **kwargs
+                    )
+                finally:
+                    self.vllm_config = orig_vc
+
+            spec_cls.load_draft_model = _mkv_load_draft_model
+            spec_cls._mkv_dflash_patched = True
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _install_metadata_builder_dtype_hook() -> None:
+    """Lazily hook `AttentionGroup.create_metadata_builders` so coexisting
+    non-Manifold backends (e.g. FlashInfer `fp8` drafter, FlashAttention FA3
+    `auto` drafter or `--kv-cache-dtype-skip-layers`) see their own per-layer
+    `cache_dtype` instead of the engine-wide `manifold_*` target dtype.
+
+    Preserves `kv_cache_layout` and all other engine-resolved `cache_config`
+    state via shallow copy (`copy.copy`).
+    """
+    try:
+        worker_utils = importlib.import_module("vllm.v1.worker.utils")
+    except Exception:  # noqa: BLE001
+        return
+    attn_group_cls = getattr(worker_utils, "AttentionGroup", None)
+    if (
+        attn_group_cls is None
+        or not hasattr(attn_group_cls, "create_metadata_builders")
+        or getattr(attn_group_cls, "_mkv_dtype_iso_patched", False)
+    ):
+        return
+
+    orig_create = attn_group_cls.create_metadata_builders
+
+    def _mkv_create_metadata_builders(self, vllm_config, device, *args, **kwargs):
+        cache_cfg = getattr(vllm_config, "cache_config", None)
+        cache_dtype = getattr(cache_cfg, "cache_dtype", None)
+        backend = getattr(self, "backend", None)
+        if (
+            cache_cfg is not None
+            and isinstance(cache_dtype, str)
+            and cache_dtype in _ALL_BACKEND_ENUM_MAP
+            and backend is not None
+        ):
+            is_ssm = False
+            try:
+                is_ssm_fn = getattr(backend, "is_ssm", None)
+                is_ssm = bool(is_ssm_fn()) if callable(is_ssm_fn) else False
+            except Exception:  # noqa: BLE001
+                is_ssm = False
+
+            bname = ""
+            try:
+                gname = getattr(backend, "get_name", None)
+                bname = str(gname() if callable(gname) else getattr(backend, "__name__", ""))
+            except Exception:  # noqa: BLE001
+                bname = str(getattr(backend, "__name__", ""))
+            is_manifold_backend = bname.upper().startswith("MANIFOLD_") or (
+                isinstance(backend, type)
+                and any(c.__name__ == "ManifoldAttentionBackend" for c in backend.__mro__)
+            )
+
+            if not is_ssm and not is_manifold_backend:
+                layer_dtype: Optional[str] = None
+                layer_names = getattr(self, "layer_names", None) or []
+                if layer_names:
+                    try:
+                        backends_utils = importlib.import_module(
+                            "vllm.v1.attention.backends.utils"
+                        )
+                        get_layer_dtype = getattr(
+                            backends_utils, "get_kv_cache_dtype_from_layers", None
+                        )
+                        if callable(get_layer_dtype):
+                            resolved = get_layer_dtype(vllm_config, list(layer_names))
+                            if isinstance(resolved, str) and resolved:
+                                layer_dtype = resolved
+                    except Exception:  # noqa: BLE001
+                        layer_dtype = None
+                if layer_dtype is None:
+                    qmode = getattr(
+                        getattr(self, "kv_cache_spec", None), "kv_quant_mode", None
+                    )
+                    if qmode is not None and getattr(qmode, "name", "") == "NONE":
+                        layer_dtype = "auto"
+                if layer_dtype is not None and layer_dtype != cache_dtype:
+                    cfg_copy = copy.copy(vllm_config)
+                    cache_copy = copy.copy(cache_cfg)
+                    cache_copy.cache_dtype = layer_dtype
+                    cfg_copy.cache_config = cache_copy
+                    vllm_config = cfg_copy
+        return orig_create(self, vllm_config, device, *args, **kwargs)
+
+    attn_group_cls.create_metadata_builders = _mkv_create_metadata_builders
+    attn_group_cls._mkv_dtype_iso_patched = True
+
+
+def _compute_hybrid_effective_page_size(
+    vllm_config: Any,
+    cache_dtype: str,
+    mkv_cls: Any,
+) -> Optional[int]:
+    """Compute the 1-token page size for hybrid attention/Mamba alignment when
+    a separate drafter (`speculative_config.draft_model_config`) is present.
+
+    Avoids vLLM's coprime `lcm(target_manifold_1tok, draft_manifold_1tok)` blowup
+    (70-140x when target D=256 and draft D=128) by resolving the drafter's real
+    KV dtype (explicit `speculative_config.kv_cache_dtype`, `"auto"` for
+    non-causal DFlash, or target dtype for same-dtype drafters) and capping
+    `eff_a1 = lcm(t_1, d_1_real)` when `lcm <= 4 * max(t_1, d_1_real)` else
+    `max(t_1, d_1_real)` (`B_max` policy).
+    """
+    spec_config = getattr(vllm_config, "speculative_config", None)
+    draft_config = (
+        getattr(spec_config, "draft_model_config", None)
+        if spec_config is not None
+        else None
+    )
+    if draft_config is None or getattr(draft_config, "use_mla", False):
+        return None
+
+    model_config = getattr(vllm_config, "model_config", None)
+    parallel_config = getattr(vllm_config, "parallel_config", None)
+    if model_config is None or parallel_config is None:
+        return None
+
+    try:
+        from vllm.config.vllm import set_current_vllm_config
+        from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
+        from vllm.v1.kv_cache_interface import AttentionSpec, get_kv_quant_mode
+        from manifold_kv.vllm_attn_backend import MANIFOLD_BACKEND_CLASSES
+    except Exception:  # noqa: BLE001
+        return None
+
+    draft_parallel_config = (
+        getattr(spec_config, "draft_parallel_config", None) or parallel_config
+    )
+    with set_current_vllm_config(vllm_config):
+        t_qmode = get_kv_quant_mode(cache_dtype)
+        t_spec = AttentionSpec(
+            block_size=1,
+            num_kv_heads=model_config.get_num_kv_heads(parallel_config),
+            head_size=model_config.get_head_size(),
+            dtype=torch.uint8,
+            kv_quant_mode=t_qmode,
+        )
+        t_1 = int(mkv_cls.customize_spec(t_spec).page_size_bytes)
+
+        spec_draft_dtype = getattr(spec_config, "kv_cache_dtype", None)
+        if spec_draft_dtype is not None:
+            eff_draft_dtype = str(spec_draft_dtype)
+        elif _is_dflash_non_causal(getattr(draft_config, "hf_config", None)):
+            eff_draft_dtype = "auto"
+        else:
+            eff_draft_dtype = cache_dtype
+
+        d_nkv = draft_config.get_num_kv_heads(draft_parallel_config)
+        d_hs = draft_config.get_head_size()
+        d_qmode = get_kv_quant_mode(eff_draft_dtype)
+        if eff_draft_dtype in _ALL_BACKEND_ENUM_MAP:
+            d_mkv_cls = MANIFOLD_BACKEND_CLASSES.get(eff_draft_dtype, mkv_cls)
+            d_spec = AttentionSpec(
+                block_size=1,
+                num_kv_heads=d_nkv,
+                head_size=d_hs,
+                dtype=torch.uint8,
+                kv_quant_mode=d_qmode,
+            )
+            d_1_real = int(d_mkv_cls.customize_spec(d_spec).page_size_bytes)
+        else:
+            draft_model_dtype = getattr(draft_config, "dtype", model_config.dtype)
+            d_torch_dtype = (
+                draft_model_dtype
+                if eff_draft_dtype == "auto"
+                else STR_DTYPE_TO_TORCH_DTYPE.get(eff_draft_dtype, draft_model_dtype)
+            )
+            d_spec = AttentionSpec(
+                block_size=1,
+                num_kv_heads=d_nkv,
+                head_size=d_hs,
+                dtype=d_torch_dtype,
+                kv_quant_mode=d_qmode,
+            )
+            d_1_real = int(d_spec.page_size_bytes)
+
+    if t_1 <= 0 or d_1_real <= 0:
+        return None
+    pair_max = max(t_1, d_1_real)
+    pair_lcm = math.lcm(t_1, d_1_real)
+    return pair_lcm if pair_lcm <= 4 * pair_max else pair_max
+
+
+def _make_fixed_page_backend_proxy(mkv_cls: Any, fixed_1tok_bytes: int) -> Any:
+    """Thin subclass of `mkv_cls` whose `customize_spec` reports `fixed_1tok_bytes`
+    for 1-token hybrid alignment probes without triggering `page_size_padded < unpadded`.
+    """
+    class _HybridAlignBackendProxy(mkv_cls):  # type: ignore[misc, valid-type]
+        @classmethod
+        def customize_spec(cls, spec: Any) -> Any:
+            if hasattr(spec, "num_head_slots") and hasattr(spec, "state_content_bytes"):
+                return dataclasses.replace(
+                    spec,
+                    num_head_slots=1,
+                    state_content_bytes=int(fixed_1tok_bytes),
+                    page_size_padded=None,
+                )
+            return types.SimpleNamespace(page_size_bytes=int(fixed_1tok_bytes))
+
+    return _HybridAlignBackendProxy
 
 
 def _install_vllm_backend_and_hooks() -> List[str]:
@@ -754,6 +1143,7 @@ def _install_vllm_backend_and_hooks() -> List[str]:
 
     if not registered_enums:
         return notes
+    _install_enum_reduce_hook(enum_cls)
     notes.append("registered %d out-of-tree attention backends" % len(registered_enums))
 
     def _should_route_to_manifold(
@@ -764,15 +1154,22 @@ def _install_vllm_backend_and_hooks() -> List[str]:
         """True when a `manifold_*` KV dtype should route to its ManifoldAttentionBackend.
 
         Routes when `selected_backend is None` OR when a model config (e.g. Gemma-4 /
-        EmbeddingGemma2 / DiffusionGemma on non-FA4 GPUs) auto-forced `TRITON_ATTN`,
-        which never supports `manifold_*` KV dtypes. Preserves explicit user
-        `--attention-backend` overrides that are compatible (e.g. `MANIFOLD_*`) or
-        explicit non-TRITON backend choices.
+        EmbeddingGemma2 on non-FA4 GPUs) auto-forced `TRITON_ATTN`, which never
+        supports `manifold_*` KV dtypes. Rejects MLA, non-causal (e.g. DFlash), and
+        encoder/cross-attention layers, and preserves explicit non-TRITON user
+        `--attention-backend` overrides.
         """
         if kv_dtype not in registered_enums:
             return False
         if getattr(attn_selector_config, "use_mla", False):
             return False
+        if getattr(attn_selector_config, "use_non_causal", False):
+            return False
+        attn_type = getattr(attn_selector_config, "attn_type", None)
+        if attn_type is not None:
+            atype_u = str(getattr(attn_type, "value", attn_type)).upper()
+            if "ENCODER" in atype_u:
+                return False
         if selected_backend is None:
             return True
         if selected_backend in registered_enums.values():
@@ -850,6 +1247,21 @@ def _install_vllm_backend_and_hooks() -> List[str]:
                         selected_backend, kv_dtype, attn_selector_config
                     ):
                         return registered_enums[kv_dtype].get_path()
+                    attn_type = getattr(attn_selector_config, "attn_type", None)
+                    is_encoder = (
+                        attn_type is not None
+                        and "ENCODER"
+                        in str(getattr(attn_type, "value", attn_type)).upper()
+                    )
+                    if (
+                        selected_backend in registered_enums.values()
+                        and kv_dtype in registered_enums
+                        and selected_backend == registered_enums[kv_dtype]
+                        and not getattr(attn_selector_config, "use_mla", False)
+                        and not getattr(attn_selector_config, "use_non_causal", False)
+                        and not is_encoder
+                    ):
+                        return selected_backend.get_path()
                     return orig_xpu_get(
                         cls, selected_backend, attn_selector_config, *args, **kwargs
                     )
@@ -860,62 +1272,7 @@ def _install_vllm_backend_and_hooks() -> List[str]:
         except Exception:  # noqa: BLE001
             pass
 
-    # 2b. Model-config hooks (Gemma-4 / EmbeddingGemma2): prevent heterogeneous head-dim
-    # model configs from forcing TRITON_ATTN or FA4 when user selected `manifold_*` KV
-    # dtype without an explicit `--attention-backend` override.
-    try:
-        mcfg_mod = importlib.import_module("vllm.model_executor.models.config")
-        for cfg_cls_name in ("Gemma4Config", "EmbeddingGemma2ModelConfig"):
-            cfg_cls = getattr(mcfg_mod, cfg_cls_name, None)
-            if (
-                cfg_cls is not None
-                and hasattr(cfg_cls, "verify_and_update_config")
-                and not getattr(cfg_cls, "_mkv_plugin_patched", False)
-            ):
-                orig_verify = cfg_cls.verify_and_update_config
-
-                def _make_mkv_verify(fn, cls_name: str):
-                    def _mkv_verify_and_update_config(vllm_config):
-                        cache_dtype = getattr(
-                            getattr(vllm_config, "cache_config", None),
-                            "cache_dtype",
-                            None,
-                        )
-                        attn_cfg = getattr(vllm_config, "attention_config", None)
-                        use_mla = bool(
-                            getattr(
-                                getattr(vllm_config, "model_config", None),
-                                "use_mla",
-                                False,
-                            )
-                        )
-                        if (
-                            attn_cfg is not None
-                            and getattr(attn_cfg, "backend", None) is None
-                            and cache_dtype in registered_enums
-                            and not use_mla
-                        ):
-                            attn_cfg.backend = registered_enums[cache_dtype]
-                            _LOG.info(
-                                "ManifoldKV: routing %s with kv_cache_dtype=%s to %s "
-                                "(skipping TRITON_ATTN/FA4 override).",
-                                cls_name,
-                                cache_dtype,
-                                registered_enums[cache_dtype],
-                            )
-                        return fn(vllm_config)
-
-                    return staticmethod(_mkv_verify_and_update_config)
-
-                cfg_cls.verify_and_update_config = _make_mkv_verify(
-                    orig_verify, cfg_cls_name
-                )
-                cfg_cls._mkv_plugin_patched = True
-                notes.append("hooked %s" % cfg_cls_name)
-    except Exception:  # noqa: BLE001
-        pass
-
-    # 3. Hybrid + skip-layers block-size alignment hook on stock vLLM
+    # 3. Hybrid + heterogeneous skip-layers block-size alignment hooks on stock vLLM
     try:
         plat_iface = importlib.import_module("vllm.platforms.interface")
         plat_cls = getattr(plat_iface, "Platform", None)
@@ -941,7 +1298,13 @@ def _install_vllm_backend_and_hooks() -> List[str]:
 
                     mkv_cls = MANIFOLD_BACKEND_CLASSES.get(cache_dtype)
                     if mkv_cls is not None:
-                        backend_cls = mkv_cls
+                        eff_a1 = _compute_hybrid_effective_page_size(
+                            vllm_config, cache_dtype, mkv_cls
+                        )
+                        if eff_a1 is not None and eff_a1 > 0:
+                            backend_cls = _make_fixed_page_backend_proxy(mkv_cls, eff_a1)
+                        else:
+                            backend_cls = mkv_cls
                     # Guard against vLLM #75841 LCM page-size blowup when L0 skip is requested
                     skip_l0, sep_grp, reason = compute_safe_l0_skip_config(
                         is_hybrid=True,
@@ -971,6 +1334,36 @@ def _install_vllm_backend_and_hooks() -> List[str]:
             plat_cls._align_hybrid_block_size = _mkv_align_hybrid_block_size
             plat_cls._mkv_hybrid_patched = True
             notes.append("hooked Platform._align_hybrid_block_size")
+
+        if (
+            plat_cls is not None
+            and hasattr(plat_cls, "_align_heterogeneous_kv_block_size")
+            and not getattr(plat_cls, "_mkv_hetero_patched", False)
+        ):
+            orig_align_hetero = plat_cls._align_heterogeneous_kv_block_size.__func__
+
+            @classmethod  # type: ignore[misc]
+            def _mkv_align_heterogeneous_kv_block_size(cls, vllm_config, backend_cls):
+                cache_dtype = getattr(
+                    getattr(vllm_config, "cache_config", None), "cache_dtype", ""
+                )
+                if (
+                    isinstance(cache_dtype, str)
+                    and cache_dtype in _ALL_BACKEND_ENUM_MAP
+                    and not getattr(vllm_config.model_config, "use_mla", False)
+                ):
+                    from manifold_kv.vllm_attn_backend import MANIFOLD_BACKEND_CLASSES
+
+                    mkv_cls = MANIFOLD_BACKEND_CLASSES.get(cache_dtype)
+                    if mkv_cls is not None:
+                        backend_cls = mkv_cls
+                return orig_align_hetero(cls, vllm_config, backend_cls)
+
+            plat_cls._align_heterogeneous_kv_block_size = (
+                _mkv_align_heterogeneous_kv_block_size
+            )
+            plat_cls._mkv_hetero_patched = True
+            notes.append("hooked Platform._align_heterogeneous_kv_block_size")
     except Exception:  # noqa: BLE001
         pass
 
@@ -983,12 +1376,35 @@ def _install_vllm_backend_and_hooks() -> List[str]:
                 getattr(vllm_config, "cache_config", None), "cache_dtype", ""
             )
             if isinstance(cache_dtype, str) and cache_dtype.startswith("manifold_"):
+                # Install worker-only lazy hooks strictly before draft-model load
+                # and KV-cache metadata builder creation (zero process-0 imports).
+                _install_metadata_builder_dtype_hook()
+                if getattr(vllm_config, "speculative_config", None) is not None:
+                    _install_dflash_non_causal_hook()
+
                 from manifold_kv.vllm_ops import (
                     _detect_hybrid_attention_model,
                     attach_manifold_dual_band_carriers,
                     attach_manifold_qk_norm_weights,
+                    is_dual_band_dc_enabled,
                     should_skip_layer0_keys,
                 )
+
+                non_mkv_preexisting: Dict[int, set[str]] = {}
+                non_mkv_attns: List[Any] = []
+                for _, mod in model.named_modules():
+                    attn = getattr(mod, "attn", None)
+                    if attn is not None and not _is_manifold_attn_module(attn):
+                        aid = id(attn)
+                        if aid not in non_mkv_preexisting:
+                            pre_attrs = {
+                                attr for attr in _MKV_LAYER_ATTRS if hasattr(attn, attr)
+                            }
+                            pre_attrs.update(
+                                k for k in getattr(attn, "__dict__", ()) if k.startswith("_mkv_")
+                            )
+                            non_mkv_preexisting[aid] = pre_attrs
+                            non_mkv_attns.append(attn)
 
                 n_qk = attach_manifold_qk_norm_weights(model)
                 n_db = attach_manifold_dual_band_carriers(
@@ -997,7 +1413,21 @@ def _install_vllm_backend_and_hooks() -> List[str]:
                         getattr(getattr(vllm_config, "cache_config", None), "block_size", 64)
                         or 64
                     ),
+                    attach_carrier=is_dual_band_dc_enabled(),
                 )
+                for attn in non_mkv_attns:
+                    pre = non_mkv_preexisting.get(id(attn), set())
+                    strip_attrs = set(_MKV_LAYER_ATTRS)
+                    strip_attrs.update(
+                        k for k in list(getattr(attn, "__dict__", ())) if k.startswith("_mkv_")
+                    )
+                    for attr in strip_attrs:
+                        if attr not in pre and hasattr(attn, attr):
+                            try:
+                                delattr(attn, attr)
+                            except Exception:  # noqa: BLE001
+                                pass
+
                 is_hybrid = _detect_hybrid_attention_model(model)
                 blk_sz = int(
                     getattr(getattr(vllm_config, "cache_config", None), "block_size", 64)
@@ -1013,7 +1443,7 @@ def _install_vllm_backend_and_hooks() -> List[str]:
                 model_absorbed_rv = bool(getattr(model, "absorbed_manifold_rv", False))
                 for mod_name, mod in model.named_modules():
                     attn = getattr(mod, "attn", None)
-                    if attn is not None:
+                    if attn is not None and _is_manifold_attn_module(attn):
                         if model_absorbed_rv or getattr(mod, "_mkv_absorbed_rv", False):
                             attn._mkv_absorbed_rv = True
                         if should_skip_layer0_keys(
@@ -1041,6 +1471,14 @@ def _install_vllm_backend_and_hooks() -> List[str]:
 
     for loader_mod_path, loader_cls_name in (
         ("vllm.model_executor.model_loader.base_loader", "BaseModelLoader"),
+        (
+            "vllm.model_executor.model_loader.weight_cache.ipc_loader",
+            "IpcModelLoader",
+        ),
+        (
+            "vllm.model_executor.model_loader.weight_cache.weight_seed.loader",
+            "PeerModelLoader",
+        ),
         (
             "vllm.model_executor.model_loader.ipc_weight_cache_loader",
             "IpcWeightCacheLoader",
