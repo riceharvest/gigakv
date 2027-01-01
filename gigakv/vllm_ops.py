@@ -114,20 +114,15 @@ TIER_K4V4: int = 0
 TIER_K4V2: int = 1
 TIER_K2V2: int = 2
 
-# Positive halves of exact symmetric N(0, 1) Lloyd-Max centroids (Max 1960)
+# Positive halves of symmetric N(0, 1) Lloyd-Max centroids:
+# - 2b, 3b, 5b (default FP16-MMA): exact continuous Max-1960 centroids.
+# - 4b (unified across CPU/FP16-MMA/FP8-MMA): provably DP-optimal float8_e4m3fn grid
+#   with zero-op scale folding `alpha_4 = 1.0915` (all 8 levels exact in E4M3FN, FP16,
+#   BF16, FP32; -0.030 dB vs continuous LM vs -0.202 dB naive E4M3 rounding).
 _POS_CB: dict[int, tuple[float, ...]] = {
     2: (0.4527800, 1.5104176),
     3: (0.24509416, 0.75600525, 1.34390927, 2.15194567),
-    4: (
-        0.1283978,
-        0.3880492,
-        0.6567580,
-        0.9423438,
-        1.2561598,
-        1.6180494,
-        2.0690169,
-        2.7325926,
-    ),
+    4: (0.140625, 0.40625, 0.6875, 1.0, 1.375, 1.75, 2.25, 3.0),
     5: (
         0.0658897,
         0.1980518,
@@ -147,11 +142,34 @@ _POS_CB: dict[int, tuple[float, ...]] = {
         3.2607325,
     ),
 }
+_POS_CB_ALPHA: dict[int, float] = {2: 1.0, 3: 1.0, 4: 1.0915, 5: 1.0}
 
-_LM_CACHE: dict[tuple[int, str], tuple[torch.Tensor, torch.Tensor]] = {}
-_CB_FP16_CACHE: dict[tuple[int, str], torch.Tensor] = {}
-_CB_FP8_CACHE: dict[tuple[int, str], torch.Tensor] = {}
-_UNPACK_CB5_CACHE: dict[tuple[str, int | None], torch.Tensor] = {}
+# DP-optimal 5-bit float8_e4m3fn codebook (used atomically for both encode & decode
+# when GIGAKV_5B_FP8_MMA=1; cuts 5b E4M3 codebook penalty 5.4x vs naive rounding).
+_POS_CB_5B_E4M3: tuple[float, ...] = (
+    0.0859375,
+    0.25,
+    0.4375,
+    0.625,
+    0.8125,
+    1.0,
+    1.25,
+    1.5,
+    1.75,
+    2.0,
+    2.25,
+    2.5,
+    2.75,
+    3.25,
+    3.75,
+    4.5,
+)
+_POS_CB_5B_E4M3_ALPHA: float = 1.3930
+
+_LM_CACHE: dict[tuple[int, str, bool], tuple[torch.Tensor, torch.Tensor]] = {}
+_CB_FP16_CACHE: dict[tuple[int, str, bool], torch.Tensor] = {}
+_CB_FP8_CACHE: dict[tuple[int, str, bool], torch.Tensor] = {}
+_UNPACK_CB5_CACHE: dict[tuple[str, int | None, bool], torch.Tensor] = {}
 _S4D_SHAPES_CACHE: dict[str, torch.Tensor] = {}
 _S4D_LUT_F32_CACHE: dict[str, torch.Tensor] = {}
 _S4D_LUT_FP16_CACHE: dict[str, torch.Tensor] = {}
@@ -161,7 +179,12 @@ _S4D_SWAR_FP16_CACHE: dict[str, torch.Tensor] = {}
 _S4D_SWAR_F32_CACHE: dict[str, torch.Tensor] = {}
 _RHT2_SIGNS_CACHE: dict[tuple[int, str, int], tuple[torch.Tensor, torch.Tensor]] = {}
 _SM_COUNT_CACHE: dict[int, int] = {}
+_SM_MAJOR_CACHE: dict[int, int] = {}
 _FP8_MMA_CAP_CACHE: dict[int, bool] = {}
+
+# Optional constant scale factor `alpha` folded into FP8-E4M3FN LUT centroids (and
+# cancelled via `1/alpha` in `_manifold_paged_decode_fp8mma_kernel` at zero inner-loop cost).
+_CB_FP8_SCALE: dict[int, float] = {2: 1.0, 3: 1.0, 4: 1.0, 5: 1.0}
 
 # Signed-4D 16-Shape (S4D-2b) positive-orthant codebook (exact 2.00 bpw):
 #   byte = (sign_bits << 4) | shape_idx, bit (4+j)=1 iff coord j < 0.
@@ -485,17 +508,30 @@ def get_auto_demote_config() -> dict[str, float | int]:
     }
 
 
+def is_auto_absorb_rv_enabled() -> bool:
+    """True when guarded model-load `R_v` absorption is enabled (e.g. `--profile enterprise`)."""
+    for env_name in ("GIGAKV_AUTO_ABSORB_RV", "VLLM_MANIFOLD_AUTO_ABSORB_RV"):
+        raw = os.environ.get(env_name, "").strip().lower()
+        if raw in ("1", "true", "yes"):
+            return True
+        if raw in ("0", "false", "no"):
+            return False
+    return False
+
+
 def is_absorbed_rv_enabled(layer: object | None = None) -> bool:
     """True when `R_v`/`R_v^T` is already absorbed into `W_V`/`W_O` (0 online V/O rotation GEMMs)."""
     if layer is not None:
         flag = getattr(layer, "_mkv_absorbed_rv", None)
         if flag is not None:
             return bool(flag)
-    return os.environ.get("MANIFOLD_KV_ABSORBED_RV", "").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-    )
+    for env_name in ("GIGAKV_ABSORBED_RV", "MANIFOLD_KV_ABSORBED_RV"):
+        raw = os.environ.get(env_name, "").strip().lower()
+        if raw in ("1", "true", "yes"):
+            return True
+        if raw in ("0", "false", "no"):
+            return False
+    return False
 
 
 _LAYER_IDX_RE = re.compile(r"(?:^|[._/])(?:layers?|l)[._/]?(\d+)(?:$|[._/])", re.IGNORECASE)
@@ -605,6 +641,26 @@ class ManifoldPreset:
 
 
 MANIFOLD_PRESETS: dict[str, ManifoldPreset] = {
+    "giga_2b2b": ManifoldPreset("giga_2b2b", k_bits=2, v_bits=2),
+    "giga_s4d_2b2b": ManifoldPreset(
+        "giga_s4d_2b2b", k_bits=2, v_bits=2, use_s4d=True
+    ),
+    "giga_3b2b": ManifoldPreset("giga_3b2b", k_bits=3, v_bits=2),
+    "giga_3b3b": ManifoldPreset("giga_3b3b", k_bits=3, v_bits=3),
+    "giga_4b2b": ManifoldPreset("giga_4b2b", k_bits=4, v_bits=2),
+    "giga_4b_s4d2b": ManifoldPreset(
+        "giga_4b_s4d2b",
+        k_bits=4,
+        v_bits=2,
+        use_s4d=False,
+        k_use_s4d=False,
+        v_use_s4d=True,
+    ),
+    "giga_4b3b": ManifoldPreset("giga_4b3b", k_bits=4, v_bits=3),
+    "giga_4b4b": ManifoldPreset("giga_4b4b", k_bits=4, v_bits=4),
+    "giga_5b4b_fp16": ManifoldPreset("giga_5b4b_fp16", k_bits=5, v_bits=4),
+    "giga_5b5b": ManifoldPreset("giga_5b5b", k_bits=5, v_bits=5),
+    "giga_5b5b_fp16": ManifoldPreset("giga_5b5b_fp16", k_bits=5, v_bits=5),
     "manifold_2b2b": ManifoldPreset("manifold_2b2b", k_bits=2, v_bits=2),
     "manifold_s4d_2b2b": ManifoldPreset(
         "manifold_s4d_2b2b", k_bits=2, v_bits=2, use_s4d=True
@@ -625,19 +681,27 @@ MANIFOLD_PRESETS: dict[str, ManifoldPreset] = {
     "manifold_5b4b_fp16": ManifoldPreset("manifold_5b4b_fp16", k_bits=5, v_bits=4),
     "manifold_5b5b_fp16": ManifoldPreset("manifold_5b5b_fp16", k_bits=5, v_bits=5),
 }
+GIGA_PRESETS = MANIFOLD_PRESETS
 
 
 def get_manifold_preset(
     kv_cache_dtype: str, *, is_hybrid: bool = False
 ) -> ManifoldPreset:
     key = kv_cache_dtype.lower().strip().replace("-", "_")
-    for prefix in ("mkv_", "manifoldkv_"):
+    for prefix, canonical in (
+        ("gkv_", "giga_"),
+        ("gigakv_", "giga_"),
+        ("mkv_", "manifold_"),
+        ("manifoldkv_", "manifold_"),
+    ):
         if key.startswith(prefix):
-            key = "manifold_" + key[len(prefix) :]
+            key = canonical + key[len(prefix) :]
             break
+    if key == "manifold_5b5b":
+        key = "manifold_5b5b_fp16"
     if key not in MANIFOLD_PRESETS:
         raise ValueError(
-            f"Unknown ManifoldKV dtype {kv_cache_dtype!r}. "
+            f"Unknown GigaKV/ManifoldKV dtype {kv_cache_dtype!r}. "
             f"Valid presets: {list(MANIFOLD_PRESETS)}"
         )
     preset = MANIFOLD_PRESETS[key]
@@ -762,15 +826,22 @@ def get_lloyd_max_codebook(
     bits: int, device: torch.device | str
 ) -> tuple[torch.Tensor, torch.Tensor]:
     dev = torch.device(device)
-    key = (bits, str(dev))
+    use_5b_e4m3 = (bits == 5) and _is_5b_fp8_mma_enabled()
+    key = (bits, str(dev), use_5b_e4m3)
     if key in _LM_CACHE:
         return _LM_CACHE[key]
     if bits not in _POS_CB:
         raise ValueError(f"Unsupported ManifoldKV bit-width {bits}; expected 2, 3, 4, 5")
-    pos = _POS_CB[bits]
+    if use_5b_e4m3:
+        pos = _POS_CB_5B_E4M3
+        alpha = _POS_CB_5B_E4M3_ALPHA
+    else:
+        pos = _POS_CB[bits]
+        alpha = _POS_CB_ALPHA.get(bits, 1.0)
     vals = tuple(-x for x in reversed(pos)) + pos
     c = torch.tensor(vals, device=dev, dtype=torch.float32)
-    res = (c, 0.5 * (c[:-1] + c[1:]))
+    thr = (0.5 * (c[:-1] + c[1:])) / float(alpha)
+    res = (c, thr.contiguous())
     if not _is_graph_capturing(dev):
         _LM_CACHE[key] = res
     return res
@@ -779,15 +850,17 @@ def get_lloyd_max_codebook(
 def get_lloyd_max_5b_pos(
     device: torch.device | str,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    cb, _ = get_lloyd_max_codebook(5, device)
+    cb, thr = get_lloyd_max_codebook(5, device)
     cb_pos = cb[16:].contiguous()
-    return cb_pos, (0.5 * (cb_pos[:-1] + cb_pos[1:])).contiguous()
+    # Slice positive thresholds directly so /alpha_5 is preserved identically under GIGAKV_5B_FP8_MMA=1
+    return cb_pos, thr[16:].contiguous()
 
 
 def _get_unpack_cb_f32(bits: int, device: torch.device) -> torch.Tensor:
     if bits != 5:
         return get_lloyd_max_codebook(bits, device)[0]
-    key = (device.type, device.index)
+    use_5b_e4m3 = _is_5b_fp8_mma_enabled()
+    key = (device.type, device.index, use_5b_e4m3)
     cb = _UNPACK_CB5_CACHE.get(key)
     if cb is None:
         cb_pos, _ = get_lloyd_max_5b_pos(device)
@@ -798,7 +871,8 @@ def _get_unpack_cb_f32(bits: int, device: torch.device) -> torch.Tensor:
 
 
 def _get_cb_fp16(bits: int, device: torch.device) -> torch.Tensor:
-    key = (bits, str(device))
+    use_5b_e4m3 = (bits == 5) and _is_5b_fp8_mma_enabled()
+    key = (bits, str(device), use_5b_e4m3)
     t = _CB_FP16_CACHE.get(key)
     if t is None:
         t = _get_unpack_cb_f32(bits, device).to(torch.float16).contiguous()
@@ -807,11 +881,21 @@ def _get_cb_fp16(bits: int, device: torch.device) -> torch.Tensor:
     return t
 
 
+def _get_cb_fp8_scale(bits: int, is_s4d: bool = False) -> float:
+    if is_s4d:
+        return 1.0
+    return float(_CB_FP8_SCALE.get(int(bits), 1.0))
+
+
 def _get_cb_fp8(bits: int, device: torch.device) -> torch.Tensor:
-    key = (bits, str(device))
+    use_5b_e4m3 = (bits == 5) and _is_5b_fp8_mma_enabled()
+    key = (bits, str(device), use_5b_e4m3)
     t = _CB_FP8_CACHE.get(key)
     if t is None:
-        t = _get_unpack_cb_f32(bits, device).to(torch.float8_e4m3fn).contiguous()
+        alpha = _get_cb_fp8_scale(bits)
+        base = _get_unpack_cb_f32(bits, device)
+        scaled = base * alpha if alpha != 1.0 else base
+        t = scaled.to(torch.float8_e4m3fn).contiguous()
         if not _is_graph_capturing(device):
             _CB_FP8_CACHE[key] = t
     return t
@@ -1036,15 +1120,35 @@ def _get_num_sms(device: torch.device) -> int:
     return sms
 
 
-def _supports_fp8_mma(device: torch.device) -> bool:
+def _get_sm_major(device: torch.device) -> int:
     if device.type != "cuda":
-        return False
-    if os.environ.get("VLLM_MANIFOLD_DISABLE_FP8_MMA", "").strip() in (
+        return 0
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    maj = _SM_MAJOR_CACHE.get(idx)
+    if maj is None:
+        maj = int(torch.cuda.get_device_capability(idx)[0])
+        _SM_MAJOR_CACHE[idx] = maj
+    return maj
+
+
+def _is_5b_fp8_mma_enabled() -> bool:
+    """True when 5-bit FP8-MMA decode is enabled via `GIGAKV_5B_FP8_MMA=1`."""
+    return os.environ.get("GIGAKV_5B_FP8_MMA", "").strip().lower() in (
         "1",
         "true",
         "yes",
-    ):
+    )
+
+
+def _supports_fp8_mma(device: torch.device) -> bool:
+    if device.type != "cuda":
         return False
+    for dis_env in ("GIGAKV_DISABLE_FP8_MMA", "VLLM_MANIFOLD_DISABLE_FP8_MMA"):
+        if os.environ.get(dis_env, "").strip().lower() in ("1", "true", "yes"):
+            return False
+    for en_env in ("GIGAKV_FP8_MMA", "VLLM_MANIFOLD_FP8_MMA"):
+        if os.environ.get(en_env, "").strip().lower() in ("0", "false", "no"):
+            return False
     idx = device.index if device.index is not None else torch.cuda.current_device()
     cap = _FP8_MMA_CAP_CACHE.get(idx)
     if cap is None:
@@ -1052,6 +1156,33 @@ def _supports_fp8_mma(device: torch.device) -> bool:
         cap = (major, minor) >= (8, 9) and hasattr(torch, "float8_e4m3fn")
         _FP8_MMA_CAP_CACHE[idx] = cap
     return cap
+
+
+def _should_use_fp8_mma(
+    preset: ManifoldPreset,
+    device: torch.device,
+    *,
+    tile_t: int,
+    m_act: int = 1,
+    supports_fp8_hw: bool | None = None,
+) -> bool:
+    """Decide whether `_launch_splitk` dispatches to native FP8-MMA Tensor Core decode.
+
+    Auto-enables FP8-MMA on `sm >= 89` for `2b`/`3b`/`4b` (`giga_4b4b`, `giga_2b2b`, ...)
+    without requiring `m_act >= 32` (fixes `G=8` single-token decode starvation on 30B/70B).
+    Gates `5b` (`giga_5b5b` / `giga_5b5b_fp16`) behind `GIGAKV_5B_FP8_MMA=1` (default `0`).
+    """
+    _ = m_act  # intentionally unrestricted for sm >= 89 2b/3b/4b decode
+    if tile_t < 32:
+        return False
+    hw_ok = _supports_fp8_mma(device) if supports_fp8_hw is None else bool(supports_fp8_hw)
+    if not hw_ok:
+        return False
+    if preset.k_bits not in (2, 3, 4, 5) or preset.v_bits not in (2, 3, 4, 5):
+        return False
+    if preset.k_bits == 5 or preset.v_bits == 5:
+        return _is_5b_fp8_mma_enabled()
+    return True
 
 
 def build_rht_matrix(
@@ -1155,7 +1286,8 @@ def compute_online_v_coherence_scale(
     denom = one_m_d + delta_b * (rho_eta / rho_v.clamp_min(1.0))
     c_star = (1.0 / denom.clamp_min(1e-3)).clamp(min=1.0)
     c_star = torch.minimum(c_star, 1.0 / one_m_d)
-    return torch.where(tot_y_sq > 1e-12, c_star, torch.ones_like(c_star))
+    # Only apply c* > 1 when genuine positive residual coherence exists (rho_v > 1.0).
+    return torch.where((tot_y_sq > 1e-12) & (rho_v > 1.0), c_star, torch.ones_like(c_star))
 
 
 def _is_unit_offset_norm(norm_mod: object, w: torch.Tensor | None) -> bool:
@@ -1624,6 +1756,160 @@ def attach_manifold_dual_band_carriers(
     return attached
 
 
+_QUANTIZED_LINEAR_ATTRS: tuple[str, ...] = (
+    "weight_scale",
+    "weight_scale_inv",
+    "input_scale",
+    "qweight",
+    "qzeros",
+    "scales",
+    "g_idx",
+    "weight_zero_point",
+    "w_q",
+    "weight_packed",
+    "weight_shape",
+    "marlin_qweight",
+    "quant_state",
+)
+
+
+def _is_unquantized_float_linear(proj: object | None) -> bool:
+    """Strictly verify `proj` is an unquantized dense BF16/FP16/FP32 linear layer.
+
+    Rejects FP8, INT8, AWQ, GPTQ, Marlin, compressed-tensors, bitsandbytes, and any
+    layer carrying quantization scales/packed weights or non-`UnquantizedLinearMethod`.
+    """
+    if proj is None:
+        return False
+    w = getattr(proj, "weight", None)
+    if not isinstance(w, torch.Tensor) or w.ndim != 2:
+        return False
+    if w.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+        return False
+    qmethod = getattr(proj, "quant_method", None)
+    if qmethod is not None and type(qmethod).__name__ != "UnquantizedLinearMethod":
+        return False
+    if getattr(proj, "quant_config", None) is not None:
+        return False
+    for attr in _QUANTIZED_LINEAR_ATTRS:
+        if getattr(proj, attr, None) is not None:
+            return False
+    if isinstance(proj, torch.nn.Module):
+        for pname, pval in proj.named_parameters(recurse=False):
+            if pval is not None and (
+                pname in _QUANTIZED_LINEAR_ATTRS or "scale" in pname or "qweight" in pname
+            ):
+                return False
+        for bname, bval in proj.named_buffers(recurse=False):
+            if bval is not None and (
+                bname in _QUANTIZED_LINEAR_ATTRS or "scale" in bname or "qweight" in bname
+            ):
+                return False
+    bias = getattr(proj, "bias", None)
+    if bias is not None and (
+        not isinstance(bias, torch.Tensor)
+        or bias.ndim != 1
+        or bias.dtype not in (torch.bfloat16, torch.float16, torch.float32)
+    ):
+        return False
+    return True
+
+
+def _has_weighted_v_norm(mod: object) -> bool:
+    """True if `mod` applies a learned elementwise Value norm that does not commute with `R_v`."""
+    for attr in ("v_norm", "value_norm"):
+        vn = getattr(mod, attr, None)
+        if vn is not None and getattr(vn, "weight", None) is not None:
+            return True
+    return False
+
+
+def _resolve_qkv_v_slice(
+    qkv_proj: object,
+    attn: object | None,
+    mod: object,
+    cfg: object | None,
+    Hq_local: int,
+    D: int,
+) -> tuple[int, int] | None:
+    """Resolve `(v_start, v_sz)` on a local TP-sharded `qkv_proj.weight` fail-safely.
+
+    Returns `None` (triggering safe online `R_v` fallback) if TP-sharded `Hk_local` is
+    ambiguous or inconsistent with `qkv_proj.weight.shape[0]`.
+    """
+    wqkv = getattr(qkv_proj, "weight", None)
+    if not isinstance(wqkv, torch.Tensor) or wqkv.ndim != 2:
+        return None
+    total_rows = int(wqkv.shape[0])
+    attn_hk = getattr(attn, "num_kv_heads", None)
+    if not isinstance(attn_hk, int) or attn_hk <= 0:
+        attn_hk = None
+
+    out_sizes = getattr(qkv_proj, "output_sizes", None)
+    if out_sizes is not None and len(out_sizes) == 3:
+        q_sz, k_sz, v_sz = int(out_sizes[0]), int(out_sizes[1]), int(out_sizes[2])
+        if (
+            q_sz == Hq_local * D
+            and k_sz == v_sz
+            and v_sz > 0
+            and v_sz % D == 0
+            and q_sz + k_sz + v_sz == total_rows
+        ):
+            hk_out = v_sz // D
+            if attn_hk is not None and hk_out != attn_hk:
+                return None
+            if Hq_local % hk_out != 0:
+                return None
+            return (q_sz + k_sz, v_sz)
+        return None
+
+    # No output_sizes: infer local Hk from local attn/qkv_proj shard metadata ONLY,
+    # strictly cross-checked against `total_rows == (Hq_local + 2 * Hk_local) * D`.
+    rem = total_rows - Hq_local * D
+    if rem <= 0 or rem % (2 * D) != 0:
+        return None
+    hk_inferred = rem // (2 * D)
+    if hk_inferred <= 0 or Hq_local % hk_inferred != 0:
+        return None
+
+    local_hk: int | None = attn_hk
+    if local_hk is None:
+        cand = getattr(qkv_proj, "num_kv_heads", None)
+        if isinstance(cand, int) and cand > 0:
+            local_hk = cand
+    if local_hk is None:
+        for attr in ("num_kv_heads", "num_key_value_heads"):
+            cand = getattr(mod, attr, None)
+            if isinstance(cand, int) and cand > 0:
+                # Only trust mod-level Hk if it matches local inferred shard count.
+                local_hk = cand
+                break
+    if local_hk is None and cfg is not None:
+        cfg_hq = getattr(cfg, "num_attention_heads", None)
+        cfg_hk = getattr(cfg, "num_key_value_heads", None)
+        if (
+            isinstance(cfg_hq, int)
+            and isinstance(cfg_hk, int)
+            and cfg_hq > 0
+            and cfg_hk > 0
+            and cfg_hq % Hq_local == 0
+        ):
+            tp_size = cfg_hq // Hq_local
+            if cfg_hk % tp_size == 0:
+                local_hk = cfg_hk // tp_size
+            elif tp_size > cfg_hk and tp_size % cfg_hk == 0:
+                local_hk = 1
+
+    if local_hk is None or local_hk != hk_inferred:
+        return None
+
+    v_sz = local_hk * D
+    v_start = total_rows - v_sz
+    if v_start != Hq_local * D + v_sz:
+        return None
+    return (v_start, v_sz)
+
+
 def absorb_value_rotation_into_model(
     model: torch.nn.Module,
     *,
@@ -1632,18 +1918,26 @@ def absorb_value_rotation_into_model(
     seed: int = 1337,
     use_rht2: bool | None = None,
 ) -> int:
-    """Absorb RoPE-free orthogonal `R_v` / `R_v^T` directly into `W_V` (`v_proj` or
-    `qkv_proj` V-slice) and `W_O` (`o_proj`) so `ManifoldAttentionImpl` skips BOTH online
-    V/O rotation GEMMs automatically (`MANIFOLD_KV_ABSORBED_RV=1`).
+    """Absorb RoPE-free orthogonal `R_v` / `R_v^T` directly into unquantized BF16/FP16
+    `W_V` (`v_proj` or `qkv_proj` V-slice) and `W_O` (`o_proj`) so `ManifoldAttentionImpl`
+    skips BOTH online V/O rotation GEMMs automatically.
 
-    Exact identity per head:
+    Exact identity per head (under GQA and TP sharding):
       `W_{V,h}' = R_v^T @ W_{V,h}`, `b_{V,h}' = b_{V,h} @ R_v`  =>  `v' = v @ R_v`
       `W_{O,h}' = W_{O,h} @ R_v`                               =>  `o_rot @ (W_O')^T = (o_rot @ R_v^T) @ W_O^T`
-    Idempotent: skips layers already tagged `_mkv_absorbed_rv = True`.
+
+    Safety guarantees:
+      - Strictly guards on unquantized BF16/FP16/FP32 linear layers (`UnquantizedLinearMethod`,
+        no `weight_scale`/`qweight`/quant params). Quantized layers are never mutated and are
+        explicitly marked `_mkv_absorbed_rv = False` so decode falls back cleanly to online `R_v`.
+      - Resolves local TP-sharded `Hk` from `attn.num_kv_heads` / validated `output_sizes`,
+        failing safe (skip + online fallback) if ambiguous.
+      - Idempotent: skips layers already tagged `_mkv_absorbed_rv = True`.
     """
     rht2_flag = is_rht2_enabled() if use_rht2 is None else bool(use_rht2)
     cfg = getattr(model, "config", None)
     absorbed = 0
+    total_candidates = 0
     r_cache: dict[tuple[int, str], torch.Tensor] = {}
 
     def _get_R(D: int, dev: torch.device) -> torch.Tensor:
@@ -1660,21 +1954,34 @@ def absorb_value_rotation_into_model(
             r_cache[key] = mat
         return mat
 
+    def _mark_skipped(m: object, a: object | None) -> None:
+        m._mkv_absorbed_rv = False  # type: ignore[attr-defined]
+        if a is not None:
+            a._mkv_absorbed_rv = False  # type: ignore[attr-defined]
+
     with torch.no_grad():
         for mod in model.modules():
-            if getattr(mod, "_mkv_absorbed_rv", False):
+            if getattr(mod, "_mkv_absorbed_rv", None) is True:
                 continue
             o_proj = getattr(mod, "o_proj", None)
-            if o_proj is None or not hasattr(o_proj, "weight") or o_proj.weight is None:
-                continue
             v_proj = getattr(mod, "v_proj", None)
             qkv_proj = getattr(mod, "qkv_proj", None)
-            if (
-                (v_proj is None or getattr(v_proj, "weight", None) is None)
-                and (qkv_proj is None or getattr(qkv_proj, "weight", None) is None)
-            ):
+            if o_proj is None or (v_proj is None and qkv_proj is None):
                 continue
             attn = getattr(mod, "attn", None)
+            total_candidates += 1
+
+            if _has_weighted_v_norm(mod):
+                _mark_skipped(mod, attn)
+                continue
+            if not _is_unquantized_float_linear(o_proj):
+                _mark_skipped(mod, attn)
+                continue
+            src_proj = v_proj if v_proj is not None else qkv_proj
+            if not _is_unquantized_float_linear(src_proj):
+                _mark_skipped(mod, attn)
+                continue
+
             D = (
                 head_dim
                 or getattr(attn, "head_size", None)
@@ -1686,21 +1993,53 @@ def absorb_value_rotation_into_model(
                 nh = getattr(cfg, "num_attention_heads", None)
                 if hs and nh:
                     D = int(hs) // int(nh)
-            if not isinstance(D, int) or D <= 0:
+            if not isinstance(D, int) or D <= 0 or (D & (D - 1)) != 0:
+                _mark_skipped(mod, attn)
                 continue
-            if o_proj.weight.shape[1] % D != 0:
+            if rotation_matrix is not None and tuple(rotation_matrix.shape) != (D, D):
+                _mark_skipped(mod, attn)
                 continue
-            Hq = o_proj.weight.shape[1] // D
+            wo = o_proj.weight
+            if wo.shape[1] % D != 0:
+                _mark_skipped(mod, attn)
+                continue
+            Hq_local = int(wo.shape[1]) // D
+            if Hq_local <= 0:
+                _mark_skipped(mod, attn)
+                continue
+            attn_hq = getattr(attn, "num_heads", None)
+            if isinstance(attn_hq, int) and attn_hq > 0 and attn_hq != Hq_local:
+                _mark_skipped(mod, attn)
+                continue
 
-            R = _get_R(D, o_proj.weight.device)
+            # Validate V-side geometry atomically BEFORE mutating either weight
+            if v_proj is not None:
+                wv = v_proj.weight
+                if wv.shape[0] % D != 0 or wv.shape[0] <= 0:
+                    _mark_skipped(mod, attn)
+                    continue
+                Hk = int(wv.shape[0]) // D
+                attn_hk = getattr(attn, "num_kv_heads", None)
+                if isinstance(attn_hk, int) and attn_hk > 0 and attn_hk != Hk:
+                    _mark_skipped(mod, attn)
+                    continue
+                if Hq_local % Hk != 0:
+                    _mark_skipped(mod, attn)
+                    continue
+                v_slice: tuple[int, int] | None = None
+            else:
+                v_slice = _resolve_qkv_v_slice(qkv_proj, attn, mod, cfg, Hq_local, D)
+                if v_slice is None:
+                    _mark_skipped(mod, attn)
+                    continue
+
+            R = _get_R(D, wo.device)
 
             # 1. Absorb R_v^T into W_V (and R_v into b_V)
-            if v_proj is not None and getattr(v_proj, "weight", None) is not None:
+            if v_proj is not None:
                 wv = v_proj.weight
-                if wv.shape[0] % D != 0:
-                    continue
-                Hk = wv.shape[0] // D
-                d_in = wv.shape[1]
+                Hk = int(wv.shape[0]) // D
+                d_in = int(wv.shape[1])
                 R_v_dev = _get_R(D, wv.device)
                 RT_v = R_v_dev.T.contiguous()
                 wv_3d = wv.float().view(Hk, D, d_in)
@@ -1710,26 +2049,12 @@ def absorb_value_rotation_into_model(
                     bv = v_proj.bias
                     bv_new = torch.matmul(bv.float().view(Hk, D), R_v_dev).reshape(Hk * D)
                     bv.copy_(bv_new.to(bv.dtype))
-            elif qkv_proj is not None and getattr(qkv_proj, "weight", None) is not None:
+            else:
+                assert qkv_proj is not None and v_slice is not None
+                v_start, v_sz = v_slice
                 wqkv = qkv_proj.weight
-                out_sizes = getattr(qkv_proj, "output_sizes", None)
-                if out_sizes is not None and len(out_sizes) >= 3:
-                    v_start = int(out_sizes[0]) + int(out_sizes[1])
-                    v_sz = int(out_sizes[2])
-                else:
-                    Hk_cfg = (
-                        getattr(attn, "num_kv_heads", None)
-                        or getattr(mod, "num_key_value_heads", None)
-                        or getattr(mod, "num_kv_heads", None)
-                        or (getattr(cfg, "num_key_value_heads", None) if cfg is not None else None)
-                        or Hq
-                    )
-                    v_sz = int(Hk_cfg) * D
-                    v_start = wqkv.shape[0] - v_sz
-                if v_start < 0 or v_sz <= 0 or v_sz % D != 0 or v_start + v_sz > wqkv.shape[0]:
-                    continue
                 Hk = v_sz // D
-                d_in = wqkv.shape[1]
+                d_in = int(wqkv.shape[1])
                 R_v_dev = _get_R(D, wqkv.device)
                 RT_v = R_v_dev.T.contiguous()
                 wv_3d = wqkv[v_start : v_start + v_sz].float().view(Hk, D, d_in)
@@ -1743,10 +2068,9 @@ def absorb_value_rotation_into_model(
                     bqkv[v_start : v_start + v_sz].copy_(bv_new.to(bqkv.dtype))
 
             # 2. Absorb R_v into W_O: W_{O,h}' = W_{O,h} @ R_v
-            wo = o_proj.weight
-            d_out = wo.shape[0]
-            wo_3d = wo.float().view(d_out, Hq, D)
-            wo_new = torch.matmul(wo_3d, R).reshape(d_out, Hq * D)
+            d_out = int(wo.shape[0])
+            wo_3d = wo.float().view(d_out, Hq_local, D)
+            wo_new = torch.matmul(wo_3d, R).reshape(d_out, Hq_local * D)
             wo.copy_(wo_new.to(wo.dtype))
 
             mod._mkv_absorbed_rv = True
@@ -1754,8 +2078,12 @@ def absorb_value_rotation_into_model(
                 attn._mkv_absorbed_rv = True
             absorbed += 1
 
-    if absorbed > 0:
+    # Only set model-level absorbed_manifold_rv if EVERY candidate attention layer was absorbed.
+    # On mixed-precision or quantized models, per-layer `_mkv_absorbed_rv` governs dispatch.
+    if absorbed > 0 and absorbed == total_candidates:
         model.absorbed_manifold_rv = True
+    elif total_candidates > 0 and absorbed < total_candidates:
+        model.absorbed_manifold_rv = False
     return absorbed
 
 
@@ -3009,6 +3337,7 @@ if HAVE_TRITON:
                 one_m_d + delta_b * (rho_eta / tl.maximum(rho_v, 1.0)), 1e-3
             )
             c_star = tl.minimum(tl.maximum(c_star, 1.0), 1.0 / one_m_d)
+            c_star = tl.where(rho_v > 1.0, c_star, 1.0)
             offs_all = tl.arange(0, SUB_BLK)
             raw_i16 = tl.load(
                 (sub_base + VSC_OFF).to(tl.pointer_type(tl.int16)) + offs_all
@@ -5217,6 +5546,32 @@ if HAVE_TRITON:
         return tl.load(cb_fp8_ptr + codes.to(tl.int32))
 
     @triton.jit
+    def _unpack_5b_lut_fp8_tile(
+        sub_base,
+        CODES_OFF: tl.constexpr,
+        sub_off0,
+        offs_t,
+        offs_d4,
+        valid,
+        cb_fp8_ptr,
+        TILE_T: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+    ):
+        """32-byte L1 FP8 LUT 5-bit unpack (mag4 | sgn1) -> [TILE_T, HEAD_DIM] float8e4nv."""
+        HALF_D: tl.constexpr = HEAD_DIM // 2
+        PACK5: tl.constexpr = (HEAD_DIM * 5) // 8
+        tbase = sub_base + CODES_OFF + (sub_off0 + offs_t[:, None]) * PACK5
+        b = tl.load(tbase + offs_d4[None, :], mask=valid[:, None], other=0).to(tl.int32)
+        sb = tl.load(
+            tbase + HALF_D + (offs_d4 >> 2)[None, :], mask=valid[:, None], other=0
+        ).to(tl.int32)
+        sbit0 = (offs_d4 & 3) * 2
+        idx0 = (((sb >> sbit0[None, :]) & 1) << 4) | (b & 0x0F)
+        idx1 = (((sb >> (sbit0[None, :] + 1)) & 1) << 4) | ((b >> 4) & 0x0F)
+        codes = tl.reshape(tl.join(idx0, idx1), (TILE_T, HEAD_DIM))
+        return tl.load(cb_fp8_ptr + codes)
+
+    @triton.jit
     def _unpack_s4d_2b_swar_fp8_tile(
         sub_base,
         CODES_OFF: tl.constexpr,
@@ -5731,10 +6086,11 @@ if HAVE_TRITON:
                 acc3 += tl.where(pgs > 0.0, pgs * _ld32(vmu_p, op, 4, 3), 0.0)
 
             inv_l = (1.0 / tl.maximum(l_i, 1e-12))[:, None]
-            tl.store(mo_base + op[None, :] * 4 + 0, acc0 * inv_l, mask=mv2)
-            tl.store(mo_base + op[None, :] * 4 + 1, acc1 * inv_l, mask=mv2)
-            tl.store(mo_base + op[None, :] * 4 + 2, acc2 * inv_l, mask=mv2)
-            tl.store(mo_base + op[None, :] * 4 + 3, acc3 * inv_l, mask=mv2)
+            mo_dt = mid_o_ptr.dtype.element_ty
+            tl.store(mo_base + op[None, :] * 4 + 0, (acc0 * inv_l).to(mo_dt), mask=mv2)
+            tl.store(mo_base + op[None, :] * 4 + 1, (acc1 * inv_l).to(mo_dt), mask=mv2)
+            tl.store(mo_base + op[None, :] * 4 + 2, (acc2 * inv_l).to(mo_dt), mask=mv2)
+            tl.store(mo_base + op[None, :] * 4 + 3, (acc3 * inv_l).to(mo_dt), mask=mv2)
         elif IS_SYM_FAST:
             HALF_D: tl.constexpr = HEAD_DIM // 2
             op = tl.arange(0, HALF_D)
@@ -5897,8 +6253,9 @@ if HAVE_TRITON:
                 )
 
             inv_l = (1.0 / tl.maximum(l_i, 1e-12))[:, None]
-            tl.store(mo_base + op[None, :] * 2 + 0, acc0 * inv_l, mask=mv2)
-            tl.store(mo_base + op[None, :] * 2 + 1, acc1 * inv_l, mask=mv2)
+            mo_dt = mid_o_ptr.dtype.element_ty
+            tl.store(mo_base + op[None, :] * 2 + 0, (acc0 * inv_l).to(mo_dt), mask=mv2)
+            tl.store(mo_base + op[None, :] * 2 + 1, (acc1 * inv_l).to(mo_dt), mask=mv2)
         else:
             # Unified full-width FP16 path: asymmetric K/V (4b2b, 4b_s4d2b, 3b2b, 4b3b, 5b4b)
             # + 3-bit + Causal Anchor-Page P=16 DC mode + FP64-reanchored Dual-Band DC
@@ -6127,7 +6484,11 @@ if HAVE_TRITON:
                 acc += tl.where(pgs > 0.0, pgs * v_mu[None, :], 0.0)
 
             inv_l = (1.0 / tl.maximum(l_i, 1e-12))[:, None]
-            tl.store(mo_base + offs_d[None, :], acc * inv_l, mask=mv2)
+            tl.store(
+                mo_base + offs_d[None, :],
+                (acc * inv_l).to(mid_o_ptr.dtype.element_ty),
+                mask=mv2,
+            )
 
         if WRITE_LSE:
             tl.store(
@@ -6219,10 +6580,12 @@ if HAVE_TRITON:
         HAS_ANCHOR_DC: tl.constexpr = False,
         ANCHOR_MACRO_MASK: tl.constexpr = 3,
         HAS_DUAL_BAND: tl.constexpr = False,
+        CB_K_INV_ALPHA: tl.constexpr = 1.0,
+        CB_V_INV_ALPHA: tl.constexpr = 1.0,
     ):
         """Native sm_89+ (Ada/Hopper/Blackwell) asymmetric FP8-MMA Tensor Core paged decode.
 
-        Supports independent K/V bit-widths (2, 3, 4) and 16-shape (64-B) SWAR sign-XOR
+        Supports independent K/V bit-widths (2, 3, 4, 5) and 16-shape (64-B) SWAR sign-XOR
         for S4D-2b, 2-page speculative commit tail rings, and P=16 Causal Anchor-Page DC.
         """
         K_PACK: tl.constexpr = (HEAD_DIM * K_BITS) // 8
@@ -6310,6 +6673,7 @@ if HAVE_TRITON:
         q_amax = tl.max(tl.abs(q_f32), axis=1)
         q_sc = tl.maximum(q_amax / 448.0, 1e-8)
         q_fp8 = (q_f32 / q_sc[:, None]).to(tl.float8e4nv)
+        q_sc_k = q_sc * CB_K_INV_ALPHA
 
         m_i = tl.full((BLOCK_M,), -float("inf"), dtype=tl.float32)
         l_i = tl.zeros((BLOCK_M,), dtype=tl.float32)
@@ -6490,6 +6854,18 @@ if HAVE_TRITON:
                 k_fp8 = _unpack_3b_lut_fp8_tile(
                     sub_base, 0, sub_off0, offs_t, valid, cb_k_fp8_ptr, HEAD_DIM
                 )
+            elif K_BITS == 5:
+                k_fp8 = _unpack_5b_lut_fp8_tile(
+                    sub_base,
+                    0,
+                    sub_off0,
+                    offs_t,
+                    offs_d4,
+                    valid,
+                    cb_k_fp8_ptr,
+                    TILE_T,
+                    HEAD_DIM,
+                )
             else:
                 k_fp8 = _unpack_4b_lut_fp8_tile(
                     sub_base,
@@ -6502,7 +6878,7 @@ if HAVE_TRITON:
                     TILE_T,
                     HEAD_DIM,
                 )
-            dz = tl.dot(q_fp8, tl.trans(k_fp8), out_dtype=tl.float32) * q_sc[:, None]
+            dz = tl.dot(q_fp8, tl.trans(k_fp8), out_dtype=tl.float32) * q_sc_k[:, None]
             tile_logits_fp8 = scale * (
                 dz * k_sc[None, :]
                 + tl.where(g_k[None, :] > 0.0, q_dot_kmu[:, None], 0.0)
@@ -6551,6 +6927,18 @@ if HAVE_TRITON:
                 v_fp8 = _unpack_3b_lut_fp8_tile(
                     sub_base, V_OFF, sub_off0, offs_t, valid, cb_v_fp8_ptr, HEAD_DIM
                 )
+            elif V_BITS == 5:
+                v_fp8 = _unpack_5b_lut_fp8_tile(
+                    sub_base,
+                    V_OFF,
+                    sub_off0,
+                    offs_t,
+                    offs_d4,
+                    valid,
+                    cb_v_fp8_ptr,
+                    TILE_T,
+                    HEAD_DIM,
+                )
             else:
                 v_fp8 = _unpack_4b_lut_fp8_tile(
                     sub_base,
@@ -6568,7 +6956,10 @@ if HAVE_TRITON:
             pw_amax = tl.max(pw, axis=1)
             pw_sc = tl.maximum(pw_amax / 448.0, 1e-8)
             pw_fp8 = (pw / pw_sc[:, None]).to(tl.float8e4nv)
-            acc += tl.dot(pw_fp8, v_fp8, out_dtype=tl.float32) * pw_sc[:, None]
+            acc += (
+                tl.dot(pw_fp8, v_fp8, out_dtype=tl.float32)
+                * (pw_sc * CB_V_INV_ALPHA)[:, None]
+            )
             pgs = tl.sum(p * g_v[None, :], axis=1)[:, None]
             if HAS_ANCHOR_DC:
                 v_mu = tl.load(
@@ -6594,7 +6985,11 @@ if HAVE_TRITON:
             + q_heads[:, None] * stride_moh
             + pid_s * stride_mos
         )
-        tl.store(mo_base + offs_d[None, :], acc * inv_l, mask=mv2)
+        tl.store(
+            mo_base + offs_d[None, :],
+            (acc * inv_l).to(mid_o_ptr.dtype.element_ty),
+            mask=mv2,
+        )
         if WRITE_LSE:
             tl.store(
                 mid_lse_ptr
@@ -9425,18 +9820,9 @@ def _launch_splitk(
         else seq_lens.to(torch.int32).contiguous()
     )
     m_act = q_len * num_kv_groups
-    force_fp8 = os.environ.get("VLLM_MANIFOLD_FP8_MMA", "").strip() in (
-        "1",
-        "true",
-        "yes",
+    want_fp8_mma = _should_use_fp8_mma(
+        preset, q_rot.device, tile_t=32, m_act=m_act
     )
-    can_fp8_hw = (
-        _supports_fp8_mma(q_rot.device)
-        and preset.k_bits in (2, 3, 4)
-        and preset.v_bits in (2, 3, 4)
-    )
-    auto_fp8_bits_ok = preset.k_bits <= 3 and preset.v_bits <= 3
-    want_fp8_mma = can_fp8_hw and (force_fp8 or (auto_fp8_bits_ok and m_act >= 32))
     tile_t = (
         min(sub_blk, 32 if want_fp8_mma else 16)
         if D >= 512
@@ -9460,7 +9846,12 @@ def _launch_splitk(
     block_m = 32 if (use_fp8_mma and m_act >= 32) else 16
     num_m_tiles = (m_act + block_m - 1) // block_m
     write_lse = (ns > 1) or (sinks is not None)
-    mid_o = torch.empty((B, q_len, Hq, ns, D), device=q_rot.device, dtype=torch.float32)
+    direct_out = (ns == 1) and (sinks is None) and bool(absorbed_rv)
+    mid_o = torch.empty(
+        (B, q_len, Hq, ns, D),
+        device=q_rot.device,
+        dtype=(out_dtype if direct_out else torch.float32),
+    )
     mid_lse = (
         torch.empty((B, q_len, Hq, ns), device=q_rot.device, dtype=torch.float32)
         if write_lse
@@ -9539,6 +9930,16 @@ def _launch_splitk(
         if use_fp8_mma
         else _manifold_paged_decode_splitk_kernel
     )
+    kernel_extra: dict[str, object] = {"num_warps": 4}
+    if not is_xpu and _get_sm_major(q_rot.device) >= 9:
+        kernel_extra["num_stages"] = 3
+    if use_fp8_mma:
+        kernel_extra["CB_K_INV_ALPHA"] = 1.0 / _get_cb_fp8_scale(
+            preset.k_bits, preset.is_s4d_k
+        )
+        kernel_extra["CB_V_INV_ALPHA"] = 1.0 / _get_cb_fp8_scale(
+            preset.v_bits, preset.is_s4d_v
+        )
     decode_kernel[(B * num_m_tiles, Hk, ns)](
         q_rot,
         kv_sub4d,
@@ -9615,7 +10016,7 @@ def _launch_splitk(
         HAS_ANCHOR_DC=has_anchor_dc,
         ANCHOR_MACRO_MASK=max(0, int(anchor_macro_period) - 1),
         HAS_DUAL_BAND=has_dual_band,
-        num_warps=4,
+        **kernel_extra,
     )
 
     if ns == 1 and sinks is None:

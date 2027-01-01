@@ -40,20 +40,20 @@ from .plugin import (
     supported_dtypes,
 )
 
-PROG = "manifold-kv-serve"
+PROG = "gigakv-serve"
 
-DEFAULT_DTYPE = "manifold_4b2b"
+DEFAULT_DTYPE = "giga_4b4b"
 
 #: Where vLLM's console entry point lives, in preference order.
 _VLLM_CLI_MODULES = ("vllm.entrypoints.cli.main",)
 
 _EPILOG = """\
 examples:
-  manifold-kv-serve Qwen/Qwen3-4B-Instruct-2507 --profile agent-parallel-longctx
-  manifold-kv-serve Qwen/Qwen3-4B-Instruct-2507 --kv-cache-dtype manifold_4b2b
-  manifold-kv-serve Qwen/Qwen3-4B-Instruct-2507 --kv-cache-dtype manifold_4b4b --port 8000
-  manifold-kv-serve --list-kv-cache-dtypes
-  manifold-kv-serve --dry-run Qwen/Qwen3-4B-Instruct-2507 --kv-cache-dtype manifold_2b2b
+  gigakv-serve Qwen/Qwen3-30B-A3B-Instruct-2507 --profile enterprise
+  gigakv-serve Qwen/Qwen3-30B-A3B-Instruct-2507 --kv-cache-dtype giga_5b5b --profile enterprise
+  gigakv-serve Qwen/Qwen3-30B-A3B-Instruct-2507 --kv-cache-dtype giga_4b4b --port 8000
+  gigakv-serve --list-kv-cache-dtypes
+  gigakv-serve --dry-run Qwen/Qwen3-30B-A3B-Instruct-2507 --kv-cache-dtype giga_2b2b
 
 profiles: %s
 presets: %s
@@ -76,7 +76,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--profile",
         choices=available_profiles(),
         default=None,
-        help="1-flag serving profile (e.g. agent-parallel-longctx)",
+        help="1-flag serving profile (e.g. enterprise, agent-parallel-longctx)",
     )
     parser.add_argument(
         "--kv-cache-dtype",
@@ -316,7 +316,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 2
         raw_dtype = str(profile_info["kv_cache_dtype"])
     else:
-        raw_dtype = ns.kv_cache_dtype or os.environ.get(DTYPE_ENV_VAR) or DEFAULT_DTYPE
+        raw_dtype = (
+            ns.kv_cache_dtype
+            or os.environ.get("GIGAKV_DTYPE")
+            or os.environ.get("GIGA_KV")
+            or os.environ.get(DTYPE_ENV_VAR)
+            or DEFAULT_DTYPE
+        )
 
     try:
         dtype = preset_name_for_dtype(raw_dtype)

@@ -74,6 +74,8 @@ from .layout import (
 )
 
 __all__ = [
+    "DP_E4M3_ALPHA",
+    "DP_E4M3_CENTROIDS",
     "LLOYD_MAX_CENTROIDS",
     "LM_DELTA",
     "SubblockEncoding",
@@ -216,6 +218,64 @@ LLOYD_MAX_CENTROIDS: Dict[int, Tuple[float, ...]] = {
 
 #: ``delta_b = E[(Z - Q_b(Z))^2]`` for ``Z ~ N(0, 1)``: the MSE a b-bit Lloyd-Max
 #: quantiser cannot avoid, i.e. the shrinkage factor the OLS scale must undo.
+#: Provably DP-optimal symmetric ``float8_e4m3fn`` codebooks (exact in FP32, FP16,
+#: BF16, and E4M3FN) with zero-op scale-folding factor ``alpha``.
+DP_E4M3_CENTROIDS: Dict[int, Tuple[float, ...]] = {
+    4: (
+        -3.0,
+        -2.25,
+        -1.75,
+        -1.375,
+        -1.0,
+        -0.6875,
+        -0.40625,
+        -0.140625,
+        0.140625,
+        0.40625,
+        0.6875,
+        1.0,
+        1.375,
+        1.75,
+        2.25,
+        3.0,
+    ),
+    5: (
+        -4.5,
+        -3.75,
+        -3.25,
+        -2.75,
+        -2.5,
+        -2.25,
+        -2.0,
+        -1.75,
+        -1.5,
+        -1.25,
+        -1.0,
+        -0.8125,
+        -0.625,
+        -0.4375,
+        -0.25,
+        -0.0859375,
+        0.0859375,
+        0.25,
+        0.4375,
+        0.625,
+        0.8125,
+        1.0,
+        1.25,
+        1.5,
+        1.75,
+        2.0,
+        2.25,
+        2.5,
+        2.75,
+        3.25,
+        3.75,
+        4.5,
+    ),
+}
+DP_E4M3_ALPHA: Dict[int, float] = {4: 1.0915, 5: 1.3930}
+
 LM_DELTA: Dict[int, float] = {
     1: 0.36338023,
     2: 0.11748021,
@@ -1061,7 +1121,7 @@ def compute_online_value_coherence_scale(
     denom = (1.0 - delta_b) + delta_b * (rho_eta / rho_v.clamp_min(1.0))
     max_gain = 1.0 / (1.0 - delta_b).clamp_min(1e-2)
     c_star = torch.where(
-        valid & (delta_b > 1e-9),
+        valid & (delta_b > 1e-9) & (rho_v > 1.0),
         (1.0 / denom.clamp_min(1e-6)).clamp(min=1.0),
         torch.ones_like(delta_b),
     )

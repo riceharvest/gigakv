@@ -62,21 +62,42 @@ from .vllm_backend import (
 
 _LOG = logging.getLogger("manifold_kv")
 
-#: Prefix every ManifoldKV `kv_cache_dtype` string carries.
+#: Legacy prefix kept for backward compatibility; see :data:`DTYPE_PREFIXES`.
 DTYPE_PREFIX = "manifold_"
+
+#: Supported prefixes for GigaKV primary and backward-compatible ManifoldKV dtypes.
+DTYPE_PREFIXES: Tuple[str, ...] = ("giga_", "manifold_")
 
 #: Accepted spellings that are not the canonical preset name.
 DTYPE_ALIASES: Mapping[str, str] = {
+    "gkv_": "giga_",  # gkv_4b4b -> giga_4b4b
+    "gigakv_": "giga_",
+    "giga-": "giga_",
     "mkv_": "manifold_",  # mkv_4b2b -> manifold_4b2b
     "manifoldkv_": "manifold_",
     "manifold-": "manifold_",
 }
 
-#: Environment variable read by `manifold-kv-serve`; also the in-tree knob.
+#: Environment variable read by `gigakv-serve` / `manifold-kv-serve`; also the in-tree knob.
 DTYPE_ENV_VAR = "MANIFOLD_KV"
 
 #: One-flag daily-driver serving profiles (env + canonical KV cache dtype).
 PROFILES: Mapping[str, Mapping[str, Any]] = {
+    "enterprise": {
+        "description": (
+            "Enterprise H100/B200 production serving: giga_4b4b (or --kv-cache-dtype "
+            "giga_5b5b), FULL CUDA graphs ON (AUTO_DEMOTE=0), and guarded model-load "
+            "R_v absorption on unquantized BF16/FP16 layers with safe online fallback "
+            "on quantized weights."
+        ),
+        "kv_cache_dtype": "giga_4b4b",
+        "env": {
+            "GIGAKV_DTYPE": "giga_4b4b",
+            "MANIFOLD_KV": "giga_4b4b",
+            "VLLM_MANIFOLD_AUTO_DEMOTE": "0",
+            "GIGAKV_AUTO_ABSORB_RV": "1",
+        },
+    },
     "agent-parallel-longctx": {
         "description": (
             "Parallel long-context (64K-900K, 100+ turns) agentic stack: "
@@ -140,6 +161,9 @@ def apply_profile(
         dtype = preset_name_for_dtype(kv_cache_dtype_override)
         target_env[DTYPE_ENV_VAR] = dtype
         applied[DTYPE_ENV_VAR] = dtype
+        if "GIGAKV_DTYPE" in spec["env"] or "GIGAKV_DTYPE" in target_env:
+            target_env["GIGAKV_DTYPE"] = dtype
+            applied["GIGAKV_DTYPE"] = dtype
     return {
         "profile": key,
         "description": str(spec["description"]),
@@ -256,7 +280,7 @@ def format_kv_capacity_report(
         active = [
             f"{k}={v}"
             for k, v in env.items()
-            if k.startswith(("VLLM_MANIFOLD_", "MANIFOLD_KV_"))
+            if k.startswith(("GIGAKV_", "VLLM_MANIFOLD_", "MANIFOLD_KV_"))
         ]
         if active:
             lines.append("  active v4 knobs: " + " ".join(active))
@@ -324,7 +348,14 @@ def normalize_dtype(dtype: str) -> str:
         if s.startswith(alias) and not s.startswith(canonical):
             s = canonical + s[len(alias) :]
             break
+    if s == "manifold_5b5b":
+        s = "manifold_5b5b_fp16"
     return s
+
+
+def is_giga_dtype(dtype: str) -> bool:
+    """True if `dtype` names a GigaKV (`giga_*`) or compat `manifold_*` preset."""
+    return is_manifold_dtype(dtype)
 
 
 def is_manifold_dtype(dtype: str) -> bool:
@@ -567,12 +598,19 @@ def register(force: bool = False) -> RegistrationResult:
     if _REGISTRATION is not None and not force:
         return _REGISTRATION
 
-    env_profile = os.environ.get("MANIFOLD_KV_PROFILE", "").strip()
+    env_profile = (
+        os.environ.get("GIGAKV_PROFILE", "").strip()
+        or os.environ.get("MANIFOLD_KV_PROFILE", "").strip()
+    )
     if env_profile:
         try:
             apply_profile(env_profile, overwrite=False)
         except ValueError as exc:
-            _LOG.warning("ManifoldKV: ignoring invalid MANIFOLD_KV_PROFILE=%r (%s)", env_profile, exc)
+            _LOG.warning(
+                "GigaKV: ignoring invalid GIGAKV_PROFILE/MANIFOLD_KV_PROFILE=%r (%s)",
+                env_profile,
+                exc,
+            )
 
     registry = handlers()
     dtypes = tuple(registry)
@@ -677,8 +715,52 @@ def register(force: bool = False) -> RegistrationResult:
     return result
 
 
-#: Out-of-tree vLLM backend enum names per production ManifoldKV preset.
+#: Out-of-tree vLLM backend enum names per production GigaKV & compat ManifoldKV preset.
 _ALL_BACKEND_ENUM_MAP: Mapping[str, Tuple[str, str]] = {
+    "giga_2b2b": (
+        "GIGA_2B2B",
+        "gigakv.vllm_attn_backend.Giga2B2BBackend",
+    ),
+    "giga_s4d_2b2b": (
+        "GIGA_S4D_2B2B",
+        "gigakv.vllm_attn_backend.GigaS4D2B2BBackend",
+    ),
+    "giga_3b2b": (
+        "GIGA_3B2B",
+        "gigakv.vllm_attn_backend.Giga3B2BBackend",
+    ),
+    "giga_3b3b": (
+        "GIGA_3B3B",
+        "gigakv.vllm_attn_backend.Giga3B3BBackend",
+    ),
+    "giga_4b2b": (
+        "GIGA_4B2B",
+        "gigakv.vllm_attn_backend.Giga4B2BBackend",
+    ),
+    "giga_4b_s4d2b": (
+        "GIGA_4B_S4D2B",
+        "gigakv.vllm_attn_backend.Giga4BS4D2BBackend",
+    ),
+    "giga_4b3b": (
+        "GIGA_4B3B",
+        "gigakv.vllm_attn_backend.Giga4B3BBackend",
+    ),
+    "giga_4b4b": (
+        "GIGA_4B4B",
+        "gigakv.vllm_attn_backend.Giga4B4BBackend",
+    ),
+    "giga_5b4b_fp16": (
+        "GIGA_5B4B_FP16",
+        "gigakv.vllm_attn_backend.Giga5B4BFP16Backend",
+    ),
+    "giga_5b5b": (
+        "GIGA_5B5B",
+        "gigakv.vllm_attn_backend.Giga5B5BBackend",
+    ),
+    "giga_5b5b_fp16": (
+        "GIGA_5B5B_FP16",
+        "gigakv.vllm_attn_backend.Giga5B5BFP16Backend",
+    ),
     "manifold_2b2b": (
         "MANIFOLD_2B2B",
         "gigakv.vllm_attn_backend.Manifold2B2BBackend",
@@ -785,19 +867,19 @@ def _unpickle_manifold_backend_enum(enum_name: str, cls_path: str) -> Any:
 
 
 def _is_manifold_attn_module(attn: Any) -> bool:
-    """True if `attn` is a ManifoldKV attention layer (or a bare unit-test mock
+    """True if `attn` is a GigaKV / ManifoldKV attention layer (or a bare unit-test mock
     with no `kv_cache_dtype`/`impl` attributes). Rejects vision encoders,
-    `--kv-cache-dtype-skip-layers` layers, and non-Manifold drafter layers.
+    `--kv-cache-dtype-skip-layers` layers, and non-GigaKV drafter layers.
     """
     kv_dtype = getattr(attn, "kv_cache_dtype", None)
     if isinstance(kv_dtype, str):
-        return kv_dtype.startswith(DTYPE_PREFIX)
+        return kv_dtype.startswith(DTYPE_PREFIXES)
     impl = getattr(attn, "impl", None)
     if impl is not None:
         impl_dtype = getattr(impl, "kv_cache_dtype", None)
         if isinstance(impl_dtype, str):
-            return impl_dtype.startswith(DTYPE_PREFIX)
-        return type(impl).__name__ == "ManifoldAttentionImpl"
+            return impl_dtype.startswith(DTYPE_PREFIXES)
+        return type(impl).__name__ in ("ManifoldAttentionImpl", "GigaAttentionImpl")
     if "ENCODER" in type(attn).__name__.upper():
         return False
     return True
@@ -956,7 +1038,7 @@ def _install_metadata_builder_dtype_hook() -> None:
                 bname = str(gname() if callable(gname) else getattr(backend, "__name__", ""))
             except Exception:  # noqa: BLE001
                 bname = str(getattr(backend, "__name__", ""))
-            is_manifold_backend = bname.upper().startswith("MANIFOLD_") or (
+            is_manifold_backend = bname.upper().startswith(("MANIFOLD_", "GIGA_")) or (
                 isinstance(backend, type)
                 and any(c.__name__ == "ManifoldAttentionBackend" for c in backend.__mro__)
             )
@@ -1178,7 +1260,7 @@ def _install_vllm_backend_and_hooks() -> List[str]:
         if not isinstance(bname, str):
             bname = str(selected_backend)
         bname_u = bname.upper()
-        if bname_u.startswith("MANIFOLD_"):
+        if bname_u.startswith(("MANIFOLD_", "GIGA_")):
             return False
         if bname_u == "TRITON_ATTN" or bname_u.endswith(".TRITON_ATTN"):
             _LOG.info(
@@ -1375,7 +1457,7 @@ def _install_vllm_backend_and_hooks() -> List[str]:
             cache_dtype = getattr(
                 getattr(vllm_config, "cache_config", None), "cache_dtype", ""
             )
-            if isinstance(cache_dtype, str) and cache_dtype.startswith("manifold_"):
+            if isinstance(cache_dtype, str) and cache_dtype.startswith(DTYPE_PREFIXES):
                 # Install worker-only lazy hooks strictly before draft-model load
                 # and KV-cache metadata builder creation (zero process-0 imports).
                 _install_metadata_builder_dtype_hook()
@@ -1384,8 +1466,10 @@ def _install_vllm_backend_and_hooks() -> List[str]:
 
                 from gigakv.vllm_ops import (
                     _detect_hybrid_attention_model,
+                    absorb_value_rotation_into_model as _absorb_rv,
                     attach_manifold_dual_band_carriers,
                     attach_manifold_qk_norm_weights,
+                    is_auto_absorb_rv_enabled,
                     is_dual_band_dc_enabled,
                     should_skip_layer0_keys,
                 )
@@ -1440,11 +1524,25 @@ def _install_vllm_backend_and_hooks() -> List[str]:
                         False,
                     )
                 )
+                n_rv_absorbed = 0
+                if is_auto_absorb_rv_enabled() and not getattr(
+                    model, "absorbed_manifold_rv", False
+                ):
+                    n_rv_absorbed = _absorb_rv(model)
+                    if n_rv_absorbed > 0:
+                        _LOG.info(
+                            "GigaKV plugin absorbed R_v into %d unquantized attention layer(s).",
+                            n_rv_absorbed,
+                        )
+
                 model_absorbed_rv = bool(getattr(model, "absorbed_manifold_rv", False))
                 for mod_name, mod in model.named_modules():
                     attn = getattr(mod, "attn", None)
                     if attn is not None and _is_manifold_attn_module(attn):
-                        if model_absorbed_rv or getattr(mod, "_mkv_absorbed_rv", False):
+                        mod_flag = getattr(mod, "_mkv_absorbed_rv", None)
+                        if mod_flag is not None:
+                            attn._mkv_absorbed_rv = bool(mod_flag)
+                        elif model_absorbed_rv:
                             attn._mkv_absorbed_rv = True
                         if should_skip_layer0_keys(
                             layer_name=mod_name,
@@ -1521,8 +1619,12 @@ def reset_registration() -> None:
 
 
 def preset_from_env() -> Optional[str]:
-    """Read the `MANIFOLD_KV` environment knob, validated against the presets."""
-    raw = os.environ.get(DTYPE_ENV_VAR, "").strip()
+    """Read `GIGAKV_DTYPE` / `GIGA_KV` / `MANIFOLD_KV`, validated against the presets."""
+    raw = (
+        os.environ.get("GIGAKV_DTYPE", "").strip()
+        or os.environ.get("GIGA_KV", "").strip()
+        or os.environ.get(DTYPE_ENV_VAR, "").strip()
+    )
     if not raw:
         return None
     return preset_name_for_dtype(raw)
@@ -1584,6 +1686,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 __all__ = [
     "DTYPE_PREFIX",
+    "DTYPE_PREFIXES",
     "DTYPE_ALIASES",
     "DTYPE_ENV_VAR",
     "PROFILES",
@@ -1602,6 +1705,7 @@ __all__ = [
     "handlers",
     "describe_dtypes",
     "normalize_dtype",
+    "is_giga_dtype",
     "is_manifold_dtype",
     "supported_dtypes",
     "config_for_dtype",

@@ -43,13 +43,45 @@ from vllm.v1.attention.backends.fa_utils import (
     get_flash_attn_version,
     is_flash_attn_varlen_func_available,
 )
-from vllm.v1.attention.backends.turboquant_attn import (
-    _HAS_FLASH_ATTN,
-    TurboQuantAttentionBackend,
-    TurboQuantAttentionImpl,
-    TurboQuantMetadata,
-    TurboQuantMetadataBuilder,
-)
+try:
+    from vllm.v1.attention.backends.turboquant_attn import (
+        _HAS_FLASH_ATTN,
+        TurboQuantAttentionBackend,
+        TurboQuantAttentionImpl,
+        TurboQuantMetadata,
+        TurboQuantMetadataBuilder,
+    )
+    _DECOUPLED_FROM_TURBOQUANT = False
+except ImportError:
+    try:
+        from vllm.v1.attention.backend import (
+            AttentionBackend as TurboQuantAttentionBackend,
+            AttentionImpl as TurboQuantAttentionImpl,
+            AttentionMetadataBuilder as TurboQuantMetadataBuilder,
+        )
+    except ImportError as exc:
+        raise ImportError(
+            "GigaKV requires stock vLLM V1 with custom packed KV-cache support "
+            "(vllm>=0.20.2 recommended). Upgrade with: pip install 'vllm>=0.20.2' 'gigakv[vllm]'"
+        ) from exc
+
+    _DECOUPLED_FROM_TURBOQUANT = True
+    _HAS_FLASH_ATTN = bool(is_flash_attn_varlen_func_available())
+
+    @dataclass
+    class TurboQuantMetadata:  # type: ignore[no-redef]
+        seq_lens: torch.Tensor
+        slot_mapping: torch.Tensor
+        block_table: torch.Tensor
+        query_start_loc: torch.Tensor
+        num_actual_tokens: int
+        max_query_len: int
+        max_seq_len: int
+        is_prefill: bool = False
+        num_decodes: int = 0
+        num_decode_tokens: int = 0
+        query_start_loc_cpu: torch.Tensor | None = None
+        seq_lens_cpu: torch.Tensor | None = None
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 try:
     from vllm.v1.attention.backends.utils import get_kv_cache_dtype_from_layers
@@ -143,6 +175,17 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 logger = init_logger(__name__)
 
 _MANIFOLD_DTYPES: list[CacheDType] = [
+    "giga_2b2b",
+    "giga_s4d_2b2b",
+    "giga_3b2b",
+    "giga_3b3b",
+    "giga_4b2b",
+    "giga_4b_s4d2b",
+    "giga_4b3b",
+    "giga_4b4b",
+    "giga_5b4b_fp16",
+    "giga_5b5b",
+    "giga_5b5b_fp16",
     "manifold_2b2b",
     "manifold_s4d_2b2b",
     "manifold_3b2b",
@@ -346,11 +389,23 @@ def _get_scratch_kv(
 
 
 class ManifoldAttentionBackend(TurboQuantAttentionBackend):
-    """Out-of-tree vLLM v1 backend for ManifoldKV `manifold_*` KV dtypes."""
+    """Out-of-tree vLLM v1 backend for GigaKV (`giga_*` and compat `manifold_*`) KV dtypes."""
 
+    accept_output_buffer: ClassVar[bool] = True
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = _MANIFOLD_DTYPES
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.bfloat16, torch.float16]
     _preset_name: ClassVar[str | None] = None
+
+    @staticmethod
+    def get_kv_cache_shape(
+        num_blocks: int,
+        block_size: int,
+        num_kv_heads: int,
+        head_size: int,
+        cache_dtype_str: str = "giga_4b4b",
+    ) -> tuple[int, ...]:
+        ss = slot_size(head_size, cache_dtype_str, block_size=block_size)
+        return (num_blocks, num_kv_heads, block_size, ss)
 
     @classmethod
     def _resolve_preset_name(cls, spec: AttentionSpec) -> str | None:
@@ -376,6 +431,11 @@ class ManifoldAttentionBackend(TurboQuantAttentionBackend):
     def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
         """Compute exact per-head packed slot size (and 1-page / 2-page commit BlockPool
         tail count, supporting both `B=64` and APC-safe `P=16` Causal Anchor-Page mode)."""
+        if not hasattr(spec, "state_content_bytes"):
+            raise RuntimeError(
+                "GigaKV requires vLLM V1 with custom packed AttentionSpec.state_content_bytes "
+                "(vllm>=0.20.2). Upgrade with: pip install 'vllm>=0.20.2' 'gigakv[vllm]'"
+            )
         if spec.state_content_bytes is not None:
             return spec
         if spec.dtype != torch.uint8:
@@ -472,10 +532,30 @@ class ManifoldAttentionBackend(TurboQuantAttentionBackend):
 
 
 class ManifoldAttentionMetadataBuilder(TurboQuantMetadataBuilder):
-    """Metadata builder for ManifoldKV-v2 with BlockPool-backed tail tables."""
+    """Metadata builder for GigaKV / ManifoldKV-v2 with BlockPool-backed tail tables."""
+
+    _cudagraph_support: ClassVar[AttentionCGSupport] = (
+        AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
+    )
 
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        try:
+            super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        except TypeError:
+            self.kv_cache_spec = kv_cache_spec
+            self.layer_names = layer_names
+            self.vllm_config = vllm_config
+            self.device = device
+        if getattr(self, "kv_cache_spec", None) is None:
+            self.kv_cache_spec = kv_cache_spec
+        if getattr(self, "layer_names", None) is None:
+            self.layer_names = layer_names
+        if getattr(self, "vllm_config", None) is None:
+            self.vllm_config = vllm_config
+        if getattr(self, "device", None) is None:
+            self.device = device
+        if getattr(self, "reorder_batch_threshold", None) is None:
+            self.reorder_batch_threshold = 1
         # Defensively release any max_model_len dequant scratch buffers a parent
         # TurboQuantMetadataBuilder may have allocated during super().__init__().
         for _attr in ("_dequant_k", "_dequant_v", "_scratch_k", "_scratch_v", "_kv_dequant_buf"):
@@ -1221,8 +1301,9 @@ class ManifoldAttentionMetadataBuilder(TurboQuantMetadataBuilder):
 
 
 class ManifoldAttentionImpl(TurboQuantAttentionImpl):
-    """Full ManifoldKV-v2 attention implementation (CUDA and Intel XPU)."""
+    """Full GigaKV / ManifoldKV-v2 attention implementation (CUDA and Intel XPU)."""
 
+    forward_includes_kv_cache_update: ClassVar[bool] = False
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.bfloat16, torch.float16]
 
     def __init__(
@@ -1233,7 +1314,7 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
         num_kv_heads: int | None = None,
         alibi_slopes: list[float] | None = None,
         sliding_window: int | None = None,
-        kv_cache_dtype: str = "manifold_5b5b_fp16",
+        kv_cache_dtype: str = "giga_4b4b",
         logits_soft_cap: float | None = None,
         attn_type: str = AttentionType.DECODER,
         kv_sharing_target_layer_name: str | None = None,
@@ -6248,7 +6329,166 @@ class Manifold5B5BFP16Backend(ManifoldAttentionBackend):
         return kv_cache_dtype == "manifold_5b5b_fp16"
 
 
+class Giga2B2BBackend(ManifoldAttentionBackend):
+    supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = ["giga_2b2b"]
+    _preset_name: ClassVar[str | None] = "giga_2b2b"
+
+    @staticmethod
+    def get_name() -> str:
+        return "GIGA_2B2B"
+
+    @classmethod
+    def supports_kv_cache_dtype(cls, kv_cache_dtype: CacheDType | None) -> bool:
+        return kv_cache_dtype == "giga_2b2b"
+
+
+class GigaS4D2B2BBackend(ManifoldAttentionBackend):
+    supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = ["giga_s4d_2b2b"]
+    _preset_name: ClassVar[str | None] = "giga_s4d_2b2b"
+
+    @staticmethod
+    def get_name() -> str:
+        return "GIGA_S4D_2B2B"
+
+    @classmethod
+    def supports_kv_cache_dtype(cls, kv_cache_dtype: CacheDType | None) -> bool:
+        return kv_cache_dtype == "giga_s4d_2b2b"
+
+
+class Giga3B2BBackend(ManifoldAttentionBackend):
+    supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = ["giga_3b2b"]
+    _preset_name: ClassVar[str | None] = "giga_3b2b"
+
+    @staticmethod
+    def get_name() -> str:
+        return "GIGA_3B2B"
+
+    @classmethod
+    def supports_kv_cache_dtype(cls, kv_cache_dtype: CacheDType | None) -> bool:
+        return kv_cache_dtype == "giga_3b2b"
+
+
+class Giga3B3BBackend(ManifoldAttentionBackend):
+    supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = ["giga_3b3b"]
+    _preset_name: ClassVar[str | None] = "giga_3b3b"
+
+    @staticmethod
+    def get_name() -> str:
+        return "GIGA_3B3B"
+
+    @classmethod
+    def supports_kv_cache_dtype(cls, kv_cache_dtype: CacheDType | None) -> bool:
+        return kv_cache_dtype == "giga_3b3b"
+
+
+class Giga4B2BBackend(ManifoldAttentionBackend):
+    supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = ["giga_4b2b"]
+    _preset_name: ClassVar[str | None] = "giga_4b2b"
+
+    @staticmethod
+    def get_name() -> str:
+        return "GIGA_4B2B"
+
+    @classmethod
+    def supports_kv_cache_dtype(cls, kv_cache_dtype: CacheDType | None) -> bool:
+        return kv_cache_dtype == "giga_4b2b"
+
+
+class Giga4BS4D2BBackend(ManifoldAttentionBackend):
+    supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = ["giga_4b_s4d2b"]
+    _preset_name: ClassVar[str | None] = "giga_4b_s4d2b"
+
+    @staticmethod
+    def get_name() -> str:
+        return "GIGA_4B_S4D2B"
+
+    @classmethod
+    def supports_kv_cache_dtype(cls, kv_cache_dtype: CacheDType | None) -> bool:
+        return kv_cache_dtype == "giga_4b_s4d2b"
+
+
+class Giga4B3BBackend(ManifoldAttentionBackend):
+    supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = ["giga_4b3b"]
+    _preset_name: ClassVar[str | None] = "giga_4b3b"
+
+    @staticmethod
+    def get_name() -> str:
+        return "GIGA_4B3B"
+
+    @classmethod
+    def supports_kv_cache_dtype(cls, kv_cache_dtype: CacheDType | None) -> bool:
+        return kv_cache_dtype == "giga_4b3b"
+
+
+class Giga4B4BBackend(ManifoldAttentionBackend):
+    supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = ["giga_4b4b"]
+    _preset_name: ClassVar[str | None] = "giga_4b4b"
+
+    @staticmethod
+    def get_name() -> str:
+        return "GIGA_4B4B"
+
+    @classmethod
+    def supports_kv_cache_dtype(cls, kv_cache_dtype: CacheDType | None) -> bool:
+        return kv_cache_dtype == "giga_4b4b"
+
+
+class Giga5B4BFP16Backend(ManifoldAttentionBackend):
+    supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = ["giga_5b4b_fp16"]
+    _preset_name: ClassVar[str | None] = "giga_5b4b_fp16"
+
+    @staticmethod
+    def get_name() -> str:
+        return "GIGA_5B4B_FP16"
+
+    @classmethod
+    def supports_kv_cache_dtype(cls, kv_cache_dtype: CacheDType | None) -> bool:
+        return kv_cache_dtype == "giga_5b4b_fp16"
+
+
+class Giga5B5BBackend(ManifoldAttentionBackend):
+    supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = ["giga_5b5b"]
+    _preset_name: ClassVar[str | None] = "giga_5b5b"
+
+    @staticmethod
+    def get_name() -> str:
+        return "GIGA_5B5B"
+
+    @classmethod
+    def supports_kv_cache_dtype(cls, kv_cache_dtype: CacheDType | None) -> bool:
+        return kv_cache_dtype == "giga_5b5b"
+
+
+class Giga5B5BFP16Backend(ManifoldAttentionBackend):
+    supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = ["giga_5b5b_fp16"]
+    _preset_name: ClassVar[str | None] = "giga_5b5b_fp16"
+
+    @staticmethod
+    def get_name() -> str:
+        return "GIGA_5B5B_FP16"
+
+    @classmethod
+    def supports_kv_cache_dtype(cls, kv_cache_dtype: CacheDType | None) -> bool:
+        return kv_cache_dtype == "giga_5b5b_fp16"
+
+
+GigaMetadata = ManifoldMetadata
+GigaAttentionBackend = ManifoldAttentionBackend
+GigaAttentionMetadataBuilder = ManifoldAttentionMetadataBuilder
+GigaAttentionImpl = ManifoldAttentionImpl
+
 MANIFOLD_BACKEND_CLASSES: dict[str, type[ManifoldAttentionBackend]] = {
+    "giga_2b2b": Giga2B2BBackend,
+    "giga_s4d_2b2b": GigaS4D2B2BBackend,
+    "giga_3b2b": Giga3B2BBackend,
+    "giga_3b3b": Giga3B3BBackend,
+    "giga_4b2b": Giga4B2BBackend,
+    "giga_4b_s4d2b": Giga4BS4D2BBackend,
+    "giga_4b3b": Giga4B3BBackend,
+    "giga_4b4b": Giga4B4BBackend,
+    "giga_5b4b_fp16": Giga5B4BFP16Backend,
+    "giga_5b5b": Giga5B5BBackend,
+    "giga_5b5b_fp16": Giga5B5BFP16Backend,
     "manifold_2b2b": Manifold2B2BBackend,
     "manifold_s4d_2b2b": ManifoldS4D2B2BBackend,
     "manifold_3b2b": Manifold3B2BBackend,
@@ -6260,3 +6500,4 @@ MANIFOLD_BACKEND_CLASSES: dict[str, type[ManifoldAttentionBackend]] = {
     "manifold_5b4b_fp16": Manifold5B4BFP16Backend,
     "manifold_5b5b_fp16": Manifold5B5BFP16Backend,
 }
+GIGA_BACKEND_CLASSES = MANIFOLD_BACKEND_CLASSES

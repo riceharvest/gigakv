@@ -78,6 +78,7 @@ import torch
 __all__ = [
     "CODEC_VERSION",
     "DEFAULT_HEAD_DIM",
+    "DEFAULT_PRESET",
     "NUM_EXACT_SINKS",
     "SCALE_BYTES",
     "SUB_BLOCK",
@@ -85,6 +86,7 @@ __all__ = [
     "TIER_K4V2",
     "TIER_K2V2",
     "CausalAnchorConfig",
+    "GigaKVConfig",
     "MLALayoutConfig",
     "ManifoldKVConfig",
     "NestedLayoutConfig",
@@ -288,8 +290,30 @@ class ManifoldKVConfig:
         return replace(self, **upd) if upd else self
 
 
-#: Shipped presets.  Every name maps to a KV-cache dtype accepted by the plugin.
+#: Canonical alias for :class:`ManifoldKVConfig`.
+GigaKVConfig = ManifoldKVConfig
+
+#: Clean default preset for GigaKV 0.5.0+.
+DEFAULT_PRESET = "giga_4b4b"
+
+#: Shipped presets.  Primary ``giga_*`` presets and 1:1 backward-compatible
+#: ``manifold_*`` aliases are both accepted by the plugin and vLLM backend.
 PRESETS: Dict[str, ManifoldKVConfig] = {
+    "giga_2b2b": ManifoldKVConfig("giga_2b2b", 2, 2),
+    "giga_s4d_2b2b": ManifoldKVConfig(
+        "giga_s4d_2b2b", 2, 2, k_use_s4d=True, v_use_s4d=True
+    ),
+    "giga_3b2b": ManifoldKVConfig("giga_3b2b", 3, 2),
+    "giga_3b3b": ManifoldKVConfig("giga_3b3b", 3, 3),
+    "giga_4b2b": ManifoldKVConfig("giga_4b2b", 4, 2),
+    "giga_4b_s4d2b": ManifoldKVConfig(
+        "giga_4b_s4d2b", 4, 2, k_use_s4d=False, v_use_s4d=True
+    ),
+    "giga_4b3b": ManifoldKVConfig("giga_4b3b", 4, 3),
+    "giga_4b4b": ManifoldKVConfig("giga_4b4b", 4, 4),
+    "giga_5b4b_fp16": ManifoldKVConfig("giga_5b4b_fp16", 5, 4),
+    "giga_5b5b": ManifoldKVConfig("giga_5b5b", 5, 5),
+    "giga_5b5b_fp16": ManifoldKVConfig("giga_5b5b_fp16", 5, 5),
     "manifold_1b1b": ManifoldKVConfig("manifold_1b1b", 1, 1),
     "manifold_2b1b": ManifoldKVConfig("manifold_2b1b", 2, 1),
     "manifold_2b2b": ManifoldKVConfig("manifold_2b2b", 2, 2),
