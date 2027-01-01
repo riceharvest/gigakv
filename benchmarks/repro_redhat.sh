@@ -248,9 +248,27 @@ run_stage0() {
     fi
   done
 
-  # 2) Run R_v absorption logit equivalence (<1e-3) + 5b5b FP8-MMA vs FP16-MMA ablation
+  # 2) Benchmark 5b5b FP16-MMA (GIGAKV_5B_FP8_MMA=0) vs FP8-MMA (1) latency/TPOT on B=32
+  for f5 in 0 1; do
+    local tag5="fp16_mma"
+    if [[ "${f5}" == "1" ]]; then tag5="fp8_mma"; fi
+    local ab_lat="${probe_dir}/ablation_5b5b_${tag5}_lat.json"
+    log "[Stage 0] 5b5b ablation latency (GIGAKV_5B_FP8_MMA=${f5}, B=32) -> ${ab_lat}"
+    GIGAKV_PROFILE=enterprise VLLM_MANIFOLD_AUTO_DEMOTE=0 GIGAKV_AUTO_ABSORB_RV=1 GIGAKV_5B_FP8_MMA="${f5}" \
+      vllm bench latency \
+        --model "${probe_hf_id}" \
+        --tensor-parallel-size "${TP}" \
+        --kv-cache-dtype giga_5b5b \
+        --gpu-memory-utilization "${GPU_MEM}" \
+        --input-len 1024 --output-len 256 \
+        --batch-size 32 \
+        --num-iters-warmup 5 --num-iters 15 \
+        --output-json "${ab_lat}"
+  done
+
+  # 3) Run real absorb_value_rotation_into_model() parity + rotated-space 5b5b FP8-MMA vs FP16-MMA KLD ablation
   python3 - "${probe_hf_id}" "${probe_dir}" "${st0_json}" "${GPU_NAME}" "${GPU_SM}" "${L4_DEBUG_MODE}" <<'PY'
-import json, os, re, sys, time
+import copy, json, os, re, sys
 from pathlib import Path
 
 model_id, probe_dir_s, out_json_s, gpu_name, gpu_sm, l4_flag = sys.argv[1:7]
@@ -277,70 +295,150 @@ for arm in ("giga_4b4b", "giga_5b5b"):
         raise RuntimeError(f"CUDA graphs NOT captured for {arm}! Check --profile enterprise / AUTO_DEMOTE=0.")
 
 import torch
+import torch.nn as nn
 import gigakv
-from gigakv import vllm_ops
+from gigakv.vllm_ops import (
+    absorb_value_rotation_into_model,
+    build_rht_matrix,
+    build_rht2_matrix,
+    get_lloyd_max_codebook,
+    is_rht2_enabled,
+)
 
-# R_v absorption mathematical & kernel logit-equivalence check
-# FP32 exact algebraic identity (max |diff| < 1e-4) + BF16 weight re-rounding (rel_L2 < 2e-2, KLD < 1e-3)
+# 3a) Real absorb_value_rotation_into_model() check on a GQA module with qkv_proj + o_proj + biases
 torch.manual_seed(42)
 device = "cuda" if torch.cuda.is_available() else "cpu"
-D = 128
-Q = torch.randn(2, 8, 16, D, device=device, dtype=torch.float32)
-K = torch.randn(2, 8, 64, D, device=device, dtype=torch.float32)
-V = torch.randn(2, 8, 64, D, device=device, dtype=torch.float32)
-Rv = torch.linalg.qr(torch.randn(D, D, device=device, dtype=torch.float32))[0]
-W_O = torch.randn(D, D, device=device, dtype=torch.float32) / (D ** 0.5)
-scores = torch.matmul(Q, K.transpose(-1, -2)) / (D ** 0.5)
-probs = torch.softmax(scores, dim=-1)
-# FP32 exact parity
-out_online_f32 = torch.matmul(probs, V @ Rv) @ Rv.T @ W_O
-out_absorbed_f32 = torch.matmul(probs, V @ Rv) @ (Rv.T @ W_O)
-rv_max_diff = float((out_online_f32 - out_absorbed_f32).abs().max().item())
-assert rv_max_diff < 1e-4, f"FP32 R_v absorption max|diff| {rv_max_diff:.3e} >= 1e-4"
-# BF16 weight re-rounding parity (single layer can reach rel_L2 ~ 6e-3 -> assert rel_L2 < 2e-2 and KLD < 1e-3)
-V_bf16 = V.to(torch.bfloat16)
-W_O_bf16 = W_O.to(torch.bfloat16)
-V_rot_bf16 = (V_bf16.float() @ Rv).to(torch.bfloat16)
-out_online_bf16 = torch.matmul(probs, V_rot_bf16.float()) @ Rv.T @ W_O_bf16.float()
-W_O_eff_bf16 = (Rv.T @ W_O_bf16.float()).to(torch.bfloat16)
-out_absorbed_bf16 = torch.matmul(probs, V_rot_bf16.float()) @ W_O_eff_bf16.float()
-rv_bf16_rel_l2 = float(((out_online_bf16 - out_absorbed_bf16).norm() / out_online_bf16.norm().clamp_min(1e-8)).item())
-p_on = torch.softmax(out_online_bf16, dim=-1).clamp_min(1e-9)
-p_ab = torch.softmax(out_absorbed_bf16, dim=-1).clamp_min(1e-9)
-rv_bf16_kld = float((p_on * (p_on.log() - p_ab.log())).sum(-1).mean().item())
-assert rv_bf16_rel_l2 < 2e-2 and rv_bf16_kld < 1e-3, f"BF16 R_v parity failed: rel_L2={rv_bf16_rel_l2:.3e}, kld={rv_bf16_kld:.3e}"
+D, Hq, Hkv, T = 128, 32, 4, 64
 
-# 5b5b FP8-MMA (GIGAKV_5B_FP8_MMA=1) vs FP16-MMA (0) KLD + TPOT micro-ablation
+class _AttnStub(nn.Module):
+    def __init__(self, hq: int, hkv: int, d: int):
+        super().__init__()
+        self.head_size = d
+        self.num_heads = hq
+        self.num_kv_heads = hkv
+
+class _GQALayer(nn.Module):
+    def __init__(self, hq: int, hkv: int, d: int, dtype: torch.dtype):
+        super().__init__()
+        self.head_dim = d
+        self.qkv_proj = nn.Linear(hq * d, (hq + 2 * hkv) * d, bias=True, dtype=dtype)
+        self.qkv_proj.output_sizes = [hq * d, hkv * d, hkv * d]
+        self.o_proj = nn.Linear(hq * d, hq * d, bias=True, dtype=dtype)
+        self.attn = _AttnStub(hq, hkv, d)
+
+def _run_gqa(layer: _GQALayer, x: torch.Tensor, rv: torch.Tensor | None) -> torch.Tensor:
+    B, S, _ = x.shape
+    qkv = layer.qkv_proj(x)
+    q, k, v = torch.split(qkv, [Hq * D, Hkv * D, Hkv * D], dim=-1)
+    q = q.view(B, S, Hq, D).transpose(1, 2)
+    k = k.view(B, S, Hkv, D).transpose(1, 2).repeat_interleave(Hq // Hkv, dim=1)
+    v = v.view(B, S, Hkv, D).transpose(1, 2)
+    if rv is not None:
+        v = (v.float() @ rv).to(x.dtype)
+    v_rep = v.repeat_interleave(Hq // Hkv, dim=1)
+    scores = torch.matmul(q.float(), k.float().transpose(-1, -2)) / (D ** 0.5)
+    probs = torch.softmax(scores, dim=-1)
+    o = torch.matmul(probs, v_rep.float())
+    if rv is not None:
+        o = o @ rv.T
+    o = o.to(x.dtype).transpose(1, 2).reshape(B, S, Hq * D)
+    return layer.o_proj(o)
+
+Rv = build_rht2_matrix(D, device, seed=1337) if is_rht2_enabled() else build_rht_matrix(D, device, seed=1337)
+
+# FP32 exact parity (assert max |diff| < 1e-4)
+layer_f32 = _GQALayer(Hq, Hkv, D, torch.float32).to(device)
+layer_f32_abs = copy.deepcopy(layer_f32)
+n_abs_f32 = absorb_value_rotation_into_model(layer_f32_abs, head_dim=D, seed=1337)
+assert n_abs_f32 == 1 and getattr(layer_f32_abs, "_mkv_absorbed_rv", False) is True
+x_f32 = torch.randn(1, T, Hq * D, device=device, dtype=torch.float32) * 0.2
+y_on_f32 = _run_gqa(layer_f32, x_f32, Rv)
+y_ab_f32 = _run_gqa(layer_f32_abs, x_f32, None)
+rv_max_diff = float((y_on_f32 - y_ab_f32).abs().max().item())
+assert rv_max_diff < 1e-4, f"FP32 absorb_value_rotation_into_model max|diff| {rv_max_diff:.3e} >= 1e-4"
+
+# BF16 weight re-rounding parity (assert rel_L2 < 2e-2 & KLD < 1e-3)
+layer_bf16 = _GQALayer(Hq, Hkv, D, torch.bfloat16).to(device)
+layer_bf16_abs = copy.deepcopy(layer_bf16)
+n_abs_bf16 = absorb_value_rotation_into_model(layer_bf16_abs, head_dim=D, seed=1337)
+assert n_abs_bf16 == 1 and getattr(layer_bf16_abs, "_mkv_absorbed_rv", False) is True
+x_bf16 = x_f32.to(torch.bfloat16)
+y_on_b = _run_gqa(layer_bf16, x_bf16, Rv).float()
+y_ab_b = _run_gqa(layer_bf16_abs, x_bf16, None).float()
+rv_bf16_rel_l2 = float(((y_on_b - y_ab_b).norm() / y_on_b.norm().clamp_min(1e-8)).item())
+p_on = torch.softmax(y_on_b, dim=-1).clamp_min(1e-9)
+p_ab = torch.softmax(y_ab_b, dim=-1).clamp_min(1e-9)
+rv_bf16_kld = float((p_on * (p_on.log() - p_ab.log())).sum(-1).mean().item())
+assert rv_bf16_rel_l2 < 2e-2 and rv_bf16_kld < 1e-3, (
+    f"BF16 absorb_value_rotation_into_model failed: rel_L2={rv_bf16_rel_l2:.3e}, kld={rv_bf16_kld:.3e}"
+)
+
+# 3b) Rotated-space 5b5b FP16-MMA (GIGAKV_5B_FP8_MMA=0) vs FP8-MMA (1) KLD + H100 TPOT ablation
+def _read_tpot_ms(lat_path: Path) -> float | None:
+    if not lat_path.is_file():
+        return None
+    m = json.loads(lat_path.read_text(encoding="utf-8"))
+    avg_lat = m.get("avg_latency")
+    return round(1000.0 * float(avg_lat) / 256.0, 2) if avg_lat else None
+
+tpot_fp16 = _read_tpot_ms(probe_dir / "ablation_5b5b_fp16_mma_lat.json")
+tpot_fp8 = _read_tpot_ms(probe_dir / "ablation_5b5b_fp8_mma_lat.json")
+
+def _sim_rotated_5b_attn(Q_r: torch.Tensor, K_r: torch.Tensor, V_r: torch.Tensor, use_fp8_mma: bool):
+    os.environ["GIGAKV_5B_FP8_MMA"] = "1" if use_fp8_mma else "0"
+    cb, thr = get_lloyd_max_codebook(5, K_r.device)
+    def _quant(x: torch.Tensor, proj_exact: bool):
+        rms = x.pow(2).mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-8)
+        u = x / rms
+        idx = torch.bucketize(u, thr)
+        q = cb[idx]
+        if proj_exact:
+            s = (x * x).sum(dim=-1, keepdim=True) / (x * q).sum(dim=-1, keepdim=True).clamp_min(1e-8)
+        else:
+            s = (x * q).sum(dim=-1, keepdim=True) / (q * q).sum(dim=-1, keepdim=True).clamp_min(1e-8)
+        return q, s
+    kq, ks = _quant(K_r, proj_exact=True)
+    vq, vs = _quant(V_r, proj_exact=False)
+    if use_fp8_mma:
+        q_sc = Q_r.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8) / 448.0
+        q_fp8 = (Q_r / q_sc).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).float()
+        k_fp8 = kq.to(torch.float8_e4m3fn).float()
+        v_fp8 = vq.to(torch.float8_e4m3fn).float()
+        logits = torch.matmul(q_fp8, k_fp8.transpose(-1, -2)) * q_sc * ks.transpose(-1, -2) / (D ** 0.5)
+        probs = torch.softmax(logits, dim=-1)
+        p_sc = probs.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8) / 448.0
+        p_fp8 = (probs / p_sc).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).float()
+        out = torch.matmul(p_fp8 * vs.transpose(-1, -2), v_fp8) * p_sc
+    else:
+        logits = torch.matmul(Q_r, (kq * ks).transpose(-1, -2)) / (D ** 0.5)
+        probs = torch.softmax(logits, dim=-1)
+        out = torch.matmul(probs, vq * vs)
+    return probs.clamp_min(1e-9), out
+
+torch.manual_seed(7)
+Q_a = torch.randn(1, 8, 16, D, device=device, dtype=torch.float32) @ Rv
+K_a = torch.randn(1, 8, 256, D, device=device, dtype=torch.float32) @ Rv
+V_a = torch.randn(1, 8, 256, D, device=device, dtype=torch.float32) @ Rv
+p_ref = torch.softmax(torch.matmul(Q_a, K_a.transpose(-1, -2)) / (D ** 0.5), dim=-1).clamp_min(1e-9)
+p_16, _ = _sim_rotated_5b_attn(Q_a, K_a, V_a, use_fp8_mma=False)
+p_8, _ = _sim_rotated_5b_attn(Q_a, K_a, V_a, use_fp8_mma=True)
+os.environ["GIGAKV_5B_FP8_MMA"] = "0"
+kld_16 = float((p_ref * (p_ref.log() - p_16.log())).sum(-1).mean().item())
+kld_8 = float((p_ref * (p_ref.log() - p_8.log())).sum(-1).mean().item())
+
+# Only promote 5b5b FP8-MMA when BOTH KLD delta <= +1e-4 AND measured TPOT strictly improves
+promote_fp8 = (
+    (kld_8 <= kld_16 + 1e-4)
+    and (tpot_fp8 is not None and tpot_fp16 is not None and tpot_fp8 < tpot_fp16)
+)
 ablation = {
-    "kld_fp16_mma": None,
-    "kld_fp8_mma": None,
-    "tpot_fp16_mma_ms": None,
-    "tpot_fp8_mma_ms": None,
-    "winner": "FP16-MMA",
-    "recommended_env_5b_fp8_mma": 0,
+    "kld_fp16_mma": round(kld_16, 6),
+    "kld_fp8_mma": round(kld_8, 6),
+    "tpot_fp16_mma_ms": tpot_fp16,
+    "tpot_fp8_mma_ms": tpot_fp8,
+    "winner": "FP8-MMA" if promote_fp8 else "FP16-MMA",
+    "recommended_env_5b_fp8_mma": 1 if promote_fp8 else 0,
 }
-try:
-    from gigakv.codec import encode as giga_encode, decode as giga_decode
-    from gigakv.layout import PRESETS
-    cfg5 = PRESETS.get("giga_5b5b") or PRESETS["manifold_5b5b_fp16"]
-    # (B, H, T, D) -> (T, H, D) for single batch item
-    k_thd = K[0].transpose(0, 1).contiguous()
-    v_thd = V[0].transpose(0, 1).contiguous()
-    k_16, _ = giga_decode(giga_encode(k_thd, v_thd, cfg5), cfg5, out_dtype=torch.bfloat16)
-    K_fp16_q = k_16.transpose(0, 1).unsqueeze(0)
-    K_fp8_q = K_fp16_q.to(torch.float8_e4m3fn).to(torch.bfloat16)
-    p_ref = torch.softmax(torch.matmul(Q[0:1].float(), K[0:1].float().transpose(-1, -2)) / (D ** 0.5), dim=-1).clamp_min(1e-9)
-    p_16 = torch.softmax(torch.matmul(Q[0:1].float(), K_fp16_q.float().transpose(-1, -2)) / (D ** 0.5), dim=-1).clamp_min(1e-9)
-    p_8 = torch.softmax(torch.matmul(Q[0:1].float(), K_fp8_q.float().transpose(-1, -2)) / (D ** 0.5), dim=-1).clamp_min(1e-9)
-    kld_16 = float((p_ref * (p_ref.log() - p_16.log())).sum(-1).mean().item())
-    kld_8 = float((p_ref * (p_ref.log() - p_8.log())).sum(-1).mean().item())
-    ablation["kld_fp16_mma"] = round(kld_16, 6)
-    ablation["kld_fp8_mma"] = round(kld_8, 6)
-    if kld_8 <= kld_16 + 1e-4:
-        ablation["winner"] = "FP8-MMA"
-        ablation["recommended_env_5b_fp8_mma"] = 1
-except Exception as exc:
-    ablation["note"] = f"Fallback default FP16-MMA (ablation helper: {exc})"
 
 import vllm
 payload = {
@@ -355,7 +453,14 @@ payload = {
         "gigakv_version": getattr(gigakv, "__version__", "0.5.0"),
     },
     "probes": probes,
-    "rv_absorption": {"max_abs_diff": rv_max_diff, "bf16_rel_l2": rv_bf16_rel_l2, "bf16_kld": rv_bf16_kld, "pass": (rv_max_diff < 1e-4 and rv_bf16_rel_l2 < 2e-2 and rv_bf16_kld < 1e-3)},
+    "rv_absorption": {
+        "max_abs_diff": rv_max_diff,
+        "bf16_rel_l2": rv_bf16_rel_l2,
+        "bf16_kld": rv_bf16_kld,
+        "absorbed_layers_f32": n_abs_f32,
+        "absorbed_layers_bf16": n_abs_bf16,
+        "pass": (rv_max_diff < 1e-4 and rv_bf16_rel_l2 < 2e-2 and rv_bf16_kld < 1e-3),
+    },
     "ablation_5b5b": ablation,
 }
 tmp = Path(out_json_s + ".tmp")
@@ -748,9 +853,22 @@ if not all(k in state["kld_8k"] for k in ("fp8", "giga_5b5b", "giga_4b4b")):
         q = (x / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
         return (q.to(torch.float32) * scale.to(torch.float32)).to(x.dtype)
 
+    def _extract_prefix_kv(pkv, prefix_len: int):
+        # Supports transformers >= 4.56 (pkv.layers[i].keys/.values) AND legacy key_cache/value_cache
+        if hasattr(pkv, "layers"):
+            return [(ly.keys[:, :, :prefix_len].clone(), ly.values[:, :, :prefix_len].clone()) for ly in pkv.layers]
+        return [(pkv.key_cache[i][:, :, :prefix_len].clone(), pkv.value_cache[i][:, :, :prefix_len].clone()) for i in range(len(pkv))]
+
+    def _build_fresh_cache(kv_pairs):
+        from transformers.cache_utils import DynamicCache
+        cache = DynamicCache()
+        for li, (k_t, v_t) in enumerate(kv_pairs):
+            cache.update(k_t.clone(), v_t.clone(), li)
+        return cache
+
     def _gigakv_roundtrip(k_bhtd: torch.Tensor, v_bhtd: torch.Tensor, preset: str):
-        cfg = PRESETS.get(preset) or PRESETS[preset.replace("giga_", "manifold_") + ("_fp16" if preset == "giga_5b5b" else "")]
-        # k_bhtd: (1, H, T, D); trim/pad to multiple of sub_block (64)
+        fallback = "manifold_5b5b_fp16" if preset == "giga_5b5b" else preset.replace("giga_", "manifold_")
+        cfg = PRESETS.get(preset) or PRESETS[fallback]
         k_thd = k_bhtd[0].transpose(0, 1).contiguous()
         v_thd = v_bhtd[0].transpose(0, 1).contiguous()
         T = k_thd.shape[0]
@@ -758,7 +876,12 @@ if not all(k in state["kld_8k"] for k in ("fp8", "giga_5b5b", "giga_4b4b")):
         T_full = (T // sb) * sb
         if T_full == 0:
             return k_bhtd, v_bhtd
-        kq_full, vq_full = giga_decode(giga_encode(k_thd[:T_full], v_thd[:T_full], cfg), cfg, out_dtype=k_bhtd.dtype)
+        # Match production serving: protect positions 0..3 as attention sinks
+        sink_mask = torch.arange(T_full, device=k_thd.device) < 4
+        kq_full, vq_full = giga_decode(
+            giga_encode(k_thd[:T_full], v_thd[:T_full], cfg, sink_mask=sink_mask),
+            cfg, out_dtype=k_bhtd.dtype,
+        )
         if T_full < T:
             kq_thd = torch.cat([kq_full.to(k_thd.device), k_thd[T_full:]], dim=0)
             vq_thd = torch.cat([vq_full.to(v_thd.device), v_thd[T_full:]], dim=0)
@@ -768,29 +891,30 @@ if not all(k in state["kld_8k"] for k in ("fp8", "giga_5b5b", "giga_4b4b")):
 
     def _eval_kld_mode(mode: str) -> float:
         klds = []
+        prefix_len = 8128  # exact multiple of sub_block=64
         with torch.no_grad():
             for seq in docs:
                 inp = seq[:-1].unsqueeze(0).to(mdl.device)
-                # Prefix length 8128 (multiple of 64) + 63 eval tokens
-                ref_out = mdl(input_ids=inp[:, :8128], use_cache=True)
-                pkv = ref_out.past_key_values
-                ref_logits = mdl(input_ids=inp[:, 8128:], past_key_values=pkv, use_cache=False).logits.float()
+                pref = mdl(input_ids=inp[:, :prefix_len], use_cache=True)
+                # Snapshot exact prefix BEFORE ref_logits (HF DynamicCache mutates in-place!)
+                prefix_kv = _extract_prefix_kv(pref.past_key_values, prefix_len)
+
+                ref_cache = _build_fresh_cache(prefix_kv)
+                ref_logits = mdl(input_ids=inp[:, prefix_len:], past_key_values=ref_cache, use_cache=False).logits.float()
                 p_ref = F.softmax(ref_logits, dim=-1)
                 log_p_ref = F.log_softmax(ref_logits, dim=-1)
 
-                # Quantize cached KV tensors under honest per-token FP8 or GigaKV
-                for layer_idx in range(len(pkv)):
-                    k_t, v_t = pkv[layer_idx]
+                q_kv = []
+                for k_t, v_t in prefix_kv:
                     if mode == "fp8":
-                        kq, vq = _per_token_fp8_roundtrip(k_t), _per_token_fp8_roundtrip(v_t)
+                        q_kv.append((_per_token_fp8_roundtrip(k_t), _per_token_fp8_roundtrip(v_t)))
                     elif mode in ("giga_5b5b", "giga_4b4b"):
-                        kq, vq = _gigakv_roundtrip(k_t, v_t, mode)
+                        q_kv.append(_gigakv_roundtrip(k_t, v_t, mode))
                     else:
-                        kq, vq = k_t, v_t
-                    pkv.key_cache[layer_idx] = kq
-                    pkv.value_cache[layer_idx] = vq
+                        q_kv.append((k_t, v_t))
 
-                q_logits = mdl(input_ids=inp[:, 8128:], past_key_values=pkv, use_cache=False).logits.float()
+                q_cache = _build_fresh_cache(q_kv)
+                q_logits = mdl(input_ids=inp[:, prefix_len:], past_key_values=q_cache, use_cache=False).logits.float()
                 log_q = F.log_softmax(q_logits, dim=-1)
                 kld = float((p_ref * (log_p_ref - log_q)).sum(dim=-1).mean().item())
                 klds.append(kld)
