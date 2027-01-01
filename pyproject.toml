@@ -3,9 +3,9 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "manifold-kv"
-version = "5.0.0"
-description = "ManifoldKV: training-free 2-5 bit paged KV-cache compression for stock vLLM V1 (manifold_4b_s4d2b, P=16 APC Causal Anchor-Pages, Dual-Band DC, Value-Coherence, physical 2-plane Auto-Demotion, and NoPE Erasure-Zeroing)"
+name = "gigakv"
+version = "0.5.0"
+description = "GigaKV: training-free 2-5 bit paged KV-cache compression for stock vLLM V1 (giga_4b4b, giga_5b5b, FP8-MMA decode, absorbed value rotation, and full manifold_kv compatibility)"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "Apache-2.0" }
@@ -15,6 +15,7 @@ keywords = [
   "quantization",
   "vllm",
   "llm-inference",
+  "triton",
   "memory-efficiency",
 ]
 classifiers = [
@@ -30,22 +31,28 @@ classifiers = [
 ]
 dependencies = ["torch>=2.3"]
 
+[project.urls]
+Homepage = "https://github.com/riceharvest/gigakv"
+Repository = "https://github.com/riceharvest/gigakv"
+Issues = "https://github.com/riceharvest/gigakv/issues"
+
 [project.optional-dependencies]
 # Portable Triton unpack/decode kernels; the pure-PyTorch reference path works without it.
 triton = ["triton>=3.0"]
 # Enough to run the out-of-tree plugin against stock vLLM (V1) with no fork.
-vllm = ["vllm>=0.10"]
+vllm = ["vllm>=0.20.2"]
 dev = ["pytest>=8"]
 
 [project.scripts]
-manifold-kv-serve = "manifold_kv.serve:main"
+gigakv-serve = "gigakv.serve:main"
+manifold-kv-serve = "gigakv.serve:main"
 
 # vLLM loads every entry point in this group at import time (vllm.plugins.load_general_plugins).
 [project.entry-points."vllm.general_plugins"]
-manifold_kv = "manifold_kv.plugin:register"
+gigakv = "gigakv.plugin:register"
 
 [tool.setuptools.packages.find]
-include = ["manifold_kv*"]
+include = ["gigakv*", "manifold_kv*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

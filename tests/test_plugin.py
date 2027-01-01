@@ -516,7 +516,8 @@ def test_pyproject_metadata():
         meta = tomllib.load(handle)
 
     project = meta["project"]
-    assert project["name"] == "manifold-kv"
+    assert project["name"] == "gigakv"
+    assert project["version"] == "0.5.0"
     license_field = project["license"]
     assert (license_field == "Apache-2.0") or (license_field.get("text") == "Apache-2.0")
     assert ">=3.10" in project["requires-python"]
@@ -524,16 +525,17 @@ def test_pyproject_metadata():
     extras = project["optional-dependencies"]
     assert any(dep.startswith("triton") for dep in extras["triton"])
     assert any(dep.startswith("vllm") for dep in extras["vllm"])
-    assert project["scripts"]["manifold-kv-serve"] == "manifold_kv.serve:main"
+    assert project["scripts"]["gigakv-serve"] == "gigakv.serve:main"
+    assert project["scripts"]["manifold-kv-serve"] == "gigakv.serve:main"
     entry_points = project["entry-points"]["vllm.general_plugins"]
-    assert entry_points["manifold_kv"] == "manifold_kv.plugin:register"
+    assert entry_points["gigakv"] == "gigakv.plugin:register"
     assert meta["build-system"]["build-backend"] == "setuptools.build_meta"
 
 
 def test_package_is_the_root_package():
     # Guards against the stale vllm_pr/ v1 prototype being imported by mistake.
     assert Path(manifold_kv.__file__).parent == REPO_ROOT / "manifold_kv"
-    assert manifold_kv.__version__ == "2.0.0"
+    assert manifold_kv.__version__ == "0.5.0"
     assert manifold_kv.DEFAULT_PRESET == HEADLINE
     assert manifold_kv.preset(HEADLINE) is PRESETS[HEADLINE]
     with pytest.raises(ValueError):
@@ -1259,8 +1261,9 @@ def test_align_heterogeneous_kv_block_size_hook_skip_layer0(monkeypatch):
     monkeypatch.setattr(plugin, "have_vllm", lambda: True)
     # Provide a fake MANIFOLD_BACKEND_CLASSES so this test runs with or without real vLLM
     fake_mkv_backend = type("FakeManifold4B4BBackend", (), {})
-    fake_vab = types.ModuleType("manifold_kv.vllm_attn_backend")
+    fake_vab = types.ModuleType("gigakv.vllm_attn_backend")
     fake_vab.MANIFOLD_BACKEND_CLASSES = {"manifold_4b4b": fake_mkv_backend}
+    monkeypatch.setitem(sys.modules, "gigakv.vllm_attn_backend", fake_vab)
     monkeypatch.setitem(sys.modules, "manifold_kv.vllm_attn_backend", fake_vab)
 
     res = plugin.register(force=True)
