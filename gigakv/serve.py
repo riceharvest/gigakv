@@ -1,9 +1,9 @@
-"""`manifold-kv-serve` -- pick a ManifoldKV KV-cache dtype and hand off to vLLM.
+"""`gigakv-serve` (compat alias `manifold-kv-serve`) -- pick a GigaKV KV-cache dtype and hand off to vLLM.
 
 Thirty seconds on stock vLLM::
 
-    pip install 'manifold-kv[vllm]'
-    manifold-kv-serve Qwen/Qwen3-4B-Instruct-2507 --kv-cache-dtype manifold_4b2b
+    pip install 'gigakv[vllm]'
+    gigakv-serve Qwen/Qwen3-30B-A3B-Instruct-2507 --kv-cache-dtype giga_4b4b --profile enterprise
 
 This launcher is deliberately thin: it validates `--kv-cache-dtype` against the
 presets that ship in :mod:`manifold_kv.layout`, exports `MANIFOLD_KV=<preset>`
@@ -277,7 +277,7 @@ def _launch(argv: List[str], dtype: str) -> int:
     except Exception as exc:  # noqa: BLE001 - never traceback at the user
         print("%s (%s)" % (INSTALL_HINT, exc), file=sys.stderr)
         print(
-            "hint: pip install 'manifold-kv[vllm]'  (or: uv pip install 'manifold-kv[vllm]')",
+            "hint: pip install 'gigakv[vllm]'  (or: uv pip install 'gigakv[vllm]')",
             file=sys.stderr,
         )
         return 2

@@ -47,6 +47,7 @@ def test_giga_primary_presets_and_manifold_alias_parity():
     assert gigakv.codec is manifold_kv.codec
     assert layout.DEFAULT_PRESET == "giga_4b4b"
     assert serve.DEFAULT_DTYPE == "giga_4b4b"
+    assert "pip install 'gigakv[vllm]'" in plugin.INSTALL_HINT
 
     pairs = [
         ("giga_4b4b", "manifold_4b4b", 140.0),

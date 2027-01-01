@@ -1,9 +1,9 @@
-"""vLLM V1 out-of-tree registration for ManifoldKV KV-cache dtypes.
+"""vLLM V1 out-of-tree registration for GigaKV (and compat ManifoldKV) KV-cache dtypes.
 
-Goal: on **stock** vLLM, `pip install 'manifold-kv[vllm]'` is enough to turn on a
-ManifoldKV KV cache -- no vLLM fork, no source patch, no rebuild::
+Goal: on **stock** vLLM, `pip install 'gigakv[vllm]'` is enough to turn on a
+GigaKV KV cache -- no vLLM fork, no source patch, no rebuild::
 
-    manifold-kv-serve Qwen/Qwen3-4B-Instruct-2507 --kv-cache-dtype manifold_4b2b
+    gigakv-serve Qwen/Qwen3-30B-A3B-Instruct-2507 --kv-cache-dtype giga_4b4b --profile enterprise
 
 How registration works
 ----------------------
@@ -323,8 +323,8 @@ _STR_DTYPE_MAP_PATHS: Tuple[str, ...] = (
 )
 
 INSTALL_HINT = (
-    "vLLM is not installed, so no ManifoldKV kv_cache_dtype was registered. "
-    "Install it with:  pip install 'manifold-kv[vllm]'"
+    "vLLM is not installed, so no GigaKV kv_cache_dtype was registered. "
+    "Install it with:  pip install 'gigakv[vllm]'"
 )
 
 
