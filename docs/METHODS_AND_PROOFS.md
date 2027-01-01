@@ -2,7 +2,7 @@
 
 This document holds the mathematical specification, decode kernel physics, Lean 4 formal verification scope, and earlier v2/v3 small-scale ablation tables moved out of the top-level [README.md](../README.md).
 
-> Note on naming: GigaKV (`gigakv==0.5.2`) was formerly developed under the working name ManifoldKV. It was renamed prior to public launch to avoid colliding with Datta et al., *"ManifoldKV: Training-Free KV Cache Compression via Euclidean Outlier Detection"* (`arXiv:2602.08343`, a KV-eviction method). The `manifold_kv` package shim and `manifold_*` dtype aliases remain 1:1 compatible.
+> Note on naming: GigaKV (`gigakv==0.5.3`) was formerly developed under the working name ManifoldKV. It was renamed prior to public launch to avoid colliding with Datta et al., *"ManifoldKV: Training-Free KV Cache Compression via Euclidean Outlier Detection"* (`arXiv:2602.08343`, a KV-eviction method). The `manifold_kv` package shim and `manifold_*` dtype aliases remain 1:1 compatible.
 
 ---
 
