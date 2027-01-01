@@ -30,6 +30,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 ALL_DTYPES = tuple(PRESETS)
 HEADLINE = "manifold_4b2b"
+DEFAULT_HEADLINE = "giga_4b4b"
 
 
 # ---------------------------------------------------------------------------
@@ -383,7 +384,7 @@ def test_bits_per_coordinate_mirrors_the_layout():
 def test_kv_cache_specs_need_vllm():
     if vllm_backend.HAVE_VLLM:  # pragma: no cover - only where vLLM is installed
         pytest.skip("vLLM present; the spec builder is exercised by the backend tests")
-    with pytest.raises(RuntimeError, match=r"pip install 'manifold-kv\[vllm\]'"):
+    with pytest.raises(RuntimeError, match=r"pip install 'gigakv\[vllm\]'"):
         vllm_backend.make_kv_cache_specs(8, HEADLINE)
 
 
@@ -433,7 +434,7 @@ def test_serve_defaults_to_headline_dtype(monkeypatch, capsys):
     assert serve.main(["--dry-run", "some/model"]) == 0
     out = capsys.readouterr().out
     assert ("MANIFOLD_KV=%s" % serve.DEFAULT_DTYPE) in out
-    assert serve.DEFAULT_DTYPE == HEADLINE
+    assert serve.DEFAULT_DTYPE == DEFAULT_HEADLINE
 
 
 def test_serve_rejects_unknown_dtype(monkeypatch, capsys):
@@ -451,7 +452,7 @@ def test_serve_without_vllm_prints_hint_not_traceback(monkeypatch, capsys):
     assert rc == 2
     err = capsys.readouterr().err
     assert "vLLM is not installed" in err
-    assert "pip install 'manifold-kv[vllm]'" in err
+    assert "pip install 'gigakv[vllm]'" in err
 
 
 def test_serve_launch_uses_vllm_cli(monkeypatch):
@@ -536,8 +537,9 @@ def test_package_is_the_root_package():
     # Guards against the stale vllm_pr/ v1 prototype being imported by mistake.
     assert Path(manifold_kv.__file__).parent == REPO_ROOT / "manifold_kv"
     assert manifold_kv.__version__ == "0.5.0"
-    assert manifold_kv.DEFAULT_PRESET == HEADLINE
+    assert manifold_kv.DEFAULT_PRESET == DEFAULT_HEADLINE
     assert manifold_kv.preset(HEADLINE) is PRESETS[HEADLINE]
+    assert manifold_kv.preset(DEFAULT_HEADLINE) is PRESETS[DEFAULT_HEADLINE]
     with pytest.raises(ValueError):
         manifold_kv.preset("manifold_9b9b")
     assert callable(manifold_kv.register)

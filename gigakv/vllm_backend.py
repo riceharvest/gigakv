@@ -987,7 +987,7 @@ else:
 
     def make_kv_cache_specs(*args: Any, **kwargs: Any) -> Any:  # noqa: D103
         raise RuntimeError(
-            "make_kv_cache_specs() needs vLLM installed: pip install 'manifold-kv[vllm]'"
+            "make_kv_cache_specs() needs vLLM installed: pip install 'gigakv[vllm]'"
         )
 
     ManifoldKVAttentionBackend = None  # type: ignore[assignment]

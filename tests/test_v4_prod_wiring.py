@@ -157,12 +157,20 @@ def _load_stubbed_vllm_attn_backend(monkeypatch):
     mods["vllm.v1.kv_cache_interface"].AttentionSpec = _FakeAttentionSpec
     mods["vllm.v1.kv_cache_interface"].KVCacheSpec = object
 
+    import gigakv as _gkv_pkg
+
     had_vab_attr = hasattr(manifold_kv, "vllm_attn_backend")
+    had_gkv_vab_attr = hasattr(_gkv_pkg, "vllm_attn_backend")
     for k, v in mods.items():
         monkeypatch.setitem(sys.modules, k, v)
+    monkeypatch.delitem(sys.modules, "gigakv.vllm_attn_backend", raising=False)
+    monkeypatch.setitem(sys.modules, "gigakv.vllm_attn_backend", None)
+    sys.modules.pop("gigakv.vllm_attn_backend", None)
     monkeypatch.delitem(sys.modules, "manifold_kv.vllm_attn_backend", raising=False)
     monkeypatch.setitem(sys.modules, "manifold_kv.vllm_attn_backend", None)
     sys.modules.pop("manifold_kv.vllm_attn_backend", None)
+    if not had_gkv_vab_attr:
+        monkeypatch.setattr(_gkv_pkg, "vllm_attn_backend", None, raising=False)
     if not had_vab_attr:
         monkeypatch.setattr(manifold_kv, "vllm_attn_backend", None, raising=False)
     vab = importlib.import_module("manifold_kv.vllm_attn_backend")

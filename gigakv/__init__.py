@@ -69,7 +69,15 @@ def __getattr__(name: str) -> Any:
         raise AttributeError("module %r has no attribute %r" % (__name__, name))
     import importlib
 
-    return importlib.import_module(target)
+    try:
+        return importlib.import_module(target)
+    except ImportError as exc:
+        if name == "vllm_attn_backend":
+            raise AttributeError(
+                "module %r has no attribute %r (optional dependency missing: %s)"
+                % (__name__, name, exc)
+            ) from exc
+        raise
 
 
 def preset(name: str = DEFAULT_PRESET) -> ManifoldKVConfig:

@@ -682,16 +682,23 @@ def test_kv_budget_sizing_conditional_local_tail_sinks_and_prewarm(monkeypatch):
     mods["vllm.v1.kv_cache_interface"].AttentionSpec = _FakeAttentionSpec
     mods["vllm.v1.kv_cache_interface"].KVCacheSpec = object
 
+    import gigakv as _gkv_pkg
     import manifold_kv as _mkv_pkg
 
     had_vab_attr = hasattr(_mkv_pkg, "vllm_attn_backend")
+    had_gkv_vab_attr = hasattr(_gkv_pkg, "vllm_attn_backend")
     for k, v in mods.items():
         monkeypatch.setitem(sys.modules, k, v)
+    monkeypatch.delitem(sys.modules, "gigakv.vllm_attn_backend", raising=False)
+    monkeypatch.setitem(sys.modules, "gigakv.vllm_attn_backend", None)
+    sys.modules.pop("gigakv.vllm_attn_backend", None)
     monkeypatch.delitem(sys.modules, "manifold_kv.vllm_attn_backend", raising=False)
     # Record `notset` BEFORE import_module so monkeypatch removes both sys.modules
     # entry and package attribute on teardown (no stub leakage into subsequent tests).
     monkeypatch.setitem(sys.modules, "manifold_kv.vllm_attn_backend", None)
     sys.modules.pop("manifold_kv.vllm_attn_backend", None)
+    if not had_gkv_vab_attr:
+        monkeypatch.setattr(_gkv_pkg, "vllm_attn_backend", None, raising=False)
     if not had_vab_attr:
         monkeypatch.setattr(_mkv_pkg, "vllm_attn_backend", None, raising=False)
     vab = importlib.import_module("manifold_kv.vllm_attn_backend")
@@ -1132,16 +1139,23 @@ def _load_stubbed_vab_for_ops(monkeypatch):
     mods["vllm.v1.kv_cache_interface"].AttentionSpec = _FakeAttentionSpec
     mods["vllm.v1.kv_cache_interface"].KVCacheSpec = object
 
+    import gigakv as _gkv_pkg
     import manifold_kv as _mkv_pkg
 
     had_vab_attr = hasattr(_mkv_pkg, "vllm_attn_backend")
+    had_gkv_vab_attr = hasattr(_gkv_pkg, "vllm_attn_backend")
     for k, v in mods.items():
         monkeypatch.setitem(sys.modules, k, v)
+    monkeypatch.delitem(sys.modules, "gigakv.vllm_attn_backend", raising=False)
+    monkeypatch.setitem(sys.modules, "gigakv.vllm_attn_backend", None)
+    sys.modules.pop("gigakv.vllm_attn_backend", None)
     monkeypatch.delitem(sys.modules, "manifold_kv.vllm_attn_backend", raising=False)
     # Record `notset` BEFORE import_module so monkeypatch removes both sys.modules
     # entry and package attribute on teardown (no stub leakage into subsequent tests).
     monkeypatch.setitem(sys.modules, "manifold_kv.vllm_attn_backend", None)
     sys.modules.pop("manifold_kv.vllm_attn_backend", None)
+    if not had_gkv_vab_attr:
+        monkeypatch.setattr(_gkv_pkg, "vllm_attn_backend", None, raising=False)
     if not had_vab_attr:
         monkeypatch.setattr(_mkv_pkg, "vllm_attn_backend", None, raising=False)
     vab = importlib.import_module("manifold_kv.vllm_attn_backend")

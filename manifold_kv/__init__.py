@@ -44,7 +44,15 @@ _SUBMODULES = frozenset(
 def __getattr__(name: str) -> Any:
     """Lazily resolve `manifold_kv.<submod>` shims and forward attributes to `gigakv`."""
     if name in _SUBMODULES:
-        return importlib.import_module(f"{__name__}.{name}")
+        try:
+            return importlib.import_module(f"{__name__}.{name}")
+        except ImportError as exc:
+            if name == "vllm_attn_backend":
+                raise AttributeError(
+                    f"module {__name__!r} has no attribute {name!r} "
+                    f"(optional dependency missing: {exc})"
+                ) from exc
+            raise
     return getattr(_gigakv, name)
 
 
