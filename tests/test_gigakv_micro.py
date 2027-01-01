@@ -892,9 +892,18 @@ def test_plugin_load_model_hook_auto_absorbs_enterprise_on_giga_4b4b(monkeypatch
 
     for k, v in mods.items():
         monkeypatch.setitem(sys.modules, k, v)
+    import os
+
+    tracked_env = (
+        "GIGAKV_DTYPE",
+        "MANIFOLD_KV",
+        "VLLM_MANIFOLD_AUTO_DEMOTE",
+        "GIGAKV_AUTO_ABSORB_RV",
+    )
+    saved_env = {k: os.environ.get(k) for k in tracked_env}
+    for k in tracked_env:
+        os.environ.pop(k, None)
     monkeypatch.setenv("GIGAKV_PROFILE", "enterprise")
-    monkeypatch.delenv("VLLM_MANIFOLD_AUTO_DEMOTE", raising=False)
-    monkeypatch.delenv("GIGAKV_AUTO_ABSORB_RV", raising=False)
     monkeypatch.setattr(plugin, "have_vllm", lambda: True)
     plugin.reset_registration()
     try:
@@ -919,3 +928,8 @@ def test_plugin_load_model_hook_auto_absorbs_enterprise_on_giga_4b4b(monkeypatch
         assert vllm_ops.is_absorbed_rv_enabled(model.fp8_layer.attn) is False
     finally:
         plugin.reset_registration()
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
