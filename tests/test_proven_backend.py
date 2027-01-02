@@ -3671,3 +3671,151 @@ def test_wave9_extensible_p16_zero_swa_bs1_cg_warmup_nsub_bf16_seq_keys(monkeypa
     assert len(seen_dec_meta) == 1
     assert seen_dec_meta[0].positions_cpu is not None and seen_dec_meta[0].positions_cpu.tolist() == [4]
     assert seen_dec_meta[0].seq_keys == ("dec-req",)
+    assert seen_dec_meta[0].live_seq_keys == ("dec-req", "pre-req")
+
+
+# ---------------------------------------------------------------------------
+# 22. Wave 10: ExtensibleKVCache P=16 ratio>1 narrow/recommit (#462/#463/#465 P0),
+#     unscaled spec_pad normalization after copy_with_new_block_size(16) (#465 P1-2),
+#     per-request tensor cam.causal NotImplementedError (#465 P0-3), & full-step
+#     live_seq_keys + prune_missing + None entry guard (#461/#462 P1)
+# ---------------------------------------------------------------------------
+def test_wave10_extensible_p16_ratio_unscaled_pad_tensor_causal_live_seq_keys_prune(monkeypatch):
+    dev = _need_cuda()
+    vab, fwd_ctx, cfg_box, Spec = _load_vab(monkeypatch, decoupled=True)
+    Hq, Hk, D, bs = 8, 2, 128, 64
+    scale = D**-0.5
+    ss4 = slot_size(D, "giga_4b4b", block_size=bs)
+
+    # (1) #465 P1-2 + #462/#463/#465 P0: LBNHC P=16 with ratio=2 (manager_bs=32, kernel_bs=16)
+    #     where copy_with_new_block_size(16) leaves unscaled spec_pad = 2 * per_16_pad!
+    #     (a) _try_alias_p16_anchor_dc_slab normalizes eff_page_pad to per_16_pad and aliases zero-copy;
+    #     (b) narrow_p16_aliased_anchor_dc_slabs handles list runner.kv_caches + layer.kv_cache
+    #         AND scales scalar commit/recommit num_committed_blocks by ratio=2 (never truncating to N)!
+    monkeypatch.setenv("VLLM_MANIFOLD_ANCHOR_PAGE_16", "1")
+    P = 16
+    s16 = vab.Giga4B4BBackend.customize_spec(
+        Spec(block_size=P, num_kv_heads=Hk, head_size=D, dtype=torch.uint8)
+    )
+    ss16 = int(s16.state_content_bytes)
+    per_16_pad = int(s16.page_size_padded)
+    unscaled_ratio2_pad = 2 * per_16_pad  # After copy_with_new_block_size(16)!
+    cap_mgr_blks = 8
+    cap_kern_blks = cap_mgr_blks * 2  # 16 kernel blocks
+    buf_r2 = torch.zeros((cap_kern_blks * per_16_pad,), device=dev, dtype=torch.uint8)
+    kv_r2_full = torch.as_strided(
+        buf_r2,
+        size=(cap_kern_blks, Hk, P, ss16),
+        stride=(per_16_pad, ss16, Hk * ss16, 1),
+        storage_offset=0,
+    )
+    # Must normalize unscaled_ratio2_pad -> per_16_pad and alias zero-copy!
+    adc_r2 = vab._try_alias_p16_anchor_dc_slab(
+        kv_r2_full, cap_kern_blks, Hk, D, spec_pad=unscaled_ratio2_pad
+    )
+    assert adc_r2 is not None
+    assert tuple(adc_r2.shape) == (cap_kern_blks, Hk, 2, D)
+    assert adc_r2.stride(0) == per_16_pad // 2
+    base_ptr_r2 = adc_r2.data_ptr()
+
+    lay_r2 = nn.Module()
+    lay_r2.layer_name = "r2_l0"
+    lay_r2._mkv_anchor_dc_slab = adc_r2
+    lay_r2._mkv_anchor_dc_is_alias = True
+    lay_r2._mkv_p16_is_extensible = True
+    lay_r2._mkv_cg_locked = True
+    # Simulate extend_kv_cache(num_blocks=5) binding 10 kernel blocks onto layer.kv_cache
+    # while runner.kv_caches is passed as a list (NOT a dict)!
+    kv_r2_committed_10 = kv_r2_full[:10]
+    lay_r2.kv_cache = kv_r2_committed_10
+    vab.narrow_p16_aliased_anchor_dc_slabs(
+        5, kv_caches=[kv_r2_committed_10], is_extensible=True, layers=[lay_r2]
+    )
+    assert lay_r2._mkv_anchor_dc_slab.shape[0] == 10, "Truncated ratio=2 P=16 slab to manager blocks (5)!"
+    assert lay_r2._mkv_anchor_dc_slab.data_ptr() == base_ptr_r2
+    assert lay_r2._mkv_p16_committed_blocks == 10
+    assert lay_r2._mkv_p16_kernel_ratio == 2
+    # Simulate subsequent wake_up() -> ExtensibleKVCache.commit/recommit(5, kv_caches=None):
+    # MUST scale 5 * ratio(2) == 10, NEVER shrinking slab back down to 5!
+    vab.narrow_p16_aliased_anchor_dc_slabs(5, kv_caches=None, is_extensible=True, layers=[lay_r2])
+    assert lay_r2._mkv_anchor_dc_slab.shape[0] == 10
+    assert lay_r2._mkv_anchor_dc_slab.data_ptr() == base_ptr_r2
+    assert lay_r2._mkv_p16_committed_blocks == 10
+    # Simulate shrink commit(2, kv_caches=None) -> 2 * ratio(2) == 4 kernel blocks!
+    vab.narrow_p16_aliased_anchor_dc_slabs(2, kv_caches=None, is_extensible=True, layers=[lay_r2])
+    assert lay_r2._mkv_anchor_dc_slab.shape[0] == 4
+    assert lay_r2._mkv_anchor_dc_slab.data_ptr() == base_ptr_r2
+    monkeypatch.delenv("VLLM_MANIFOLD_ANCHOR_PAGE_16", raising=False)
+
+    # (2) #465 P0-3: Per-request tensor cam.causal (diffusion LLMs) MUST raise NotImplementedError
+    #     in _make_metadata() instead of silently dropping to scalar causal=True!
+    s64 = vab.Giga4B4BBackend.customize_spec(
+        Spec(block_size=bs, num_kv_heads=Hk, head_size=D, dtype=torch.uint8)
+    )
+    vc_d = types.SimpleNamespace(
+        scheduler_config=types.SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=64),
+        cache_config=types.SimpleNamespace(cache_dtype="giga_4b4b"),
+        compilation_config=types.SimpleNamespace(static_forward_context={}),
+    )
+    b_d = vab.ManifoldAttentionMetadataBuilder(s64, [], vc_d, dev)
+    cam_tensor_causal = types.SimpleNamespace(
+        seq_lens=torch.tensor([8, 8], device=dev, dtype=torch.int32),
+        slot_mapping=torch.arange(16, device=dev, dtype=torch.int64),
+        block_table_tensor=torch.tensor([[0], [1]], device=dev, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 8, 16], device=dev, dtype=torch.int32),
+        num_actual_tokens=16, max_query_len=8, max_seq_len=8,
+        causal=torch.tensor([True, False], device=dev, dtype=torch.bool),
+    )
+    with pytest.raises(NotImplementedError, match="tensor causal"):
+        b_d.build(0, cam_tensor_causal)
+
+    # (3) #461/#462 P1: _maybe_auto_demote prunes finished reqs via prune_missing=True +
+    #     full-step live_seq_keys (never letting decode_meta prune prefill_meta in mixed step)
+    #     and guards None entries in seq_keys!
+    impl_p = vab.ManifoldAttentionImpl(Hq, D, scale, num_kv_heads=Hk, kv_cache_dtype="giga_4b4b")
+    lay_p = nn.Module()
+    ctrl_p = ManifoldNestedDemotionController(max_pages=16, device=dev, high_water_mark=0.0)
+    lay_p._mkv_nested_controller = ctrl_p
+    kv_p = _alloc_vllm_kv(16, Hk, bs, ss4, dev).transpose(1, 2)
+    # Step 1: 2 requests ("req-dead", "req-live")
+    m_s1 = vab.ManifoldMetadata(
+        seq_lens=torch.tensor([64, 64], device=dev, dtype=torch.int32),
+        slot_mapping=torch.arange(128, device=dev, dtype=torch.int64),
+        block_table=torch.tensor([[0], [1]], device=dev, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 64, 128], device=dev, dtype=torch.int32),
+        num_actual_tokens=128, max_query_len=64, max_seq_len=64, is_prefill=True,
+        seq_keys=("req-dead", "req-live"),
+    )
+    impl_p._maybe_auto_demote(lay_p, kv_p, m_s1)
+    k_dead = vab._stable_seq_key_int("req-dead")
+    k_live = vab._stable_seq_key_int("req-live")
+    assert k_dead in ctrl_p._active_seq_pages and k_live in ctrl_p._active_seq_pages
+    # Step 2: Mixed-step decode half sees seq_keys=("req-live",) with full-step
+    # live_seq_keys=("req-live", "req-sibling") -> MUST prune "req-dead" while preserving
+    # BOTH "req-live" and sibling (once tracked) without collapsing None entries!
+    m_s2_pre = vab.ManifoldMetadata(
+        seq_lens=torch.tensor([64], device=dev, dtype=torch.int32),
+        slot_mapping=torch.arange(128, 192, device=dev, dtype=torch.int64),
+        block_table=torch.tensor([[2]], device=dev, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 64], device=dev, dtype=torch.int32),
+        num_actual_tokens=64, max_query_len=64, max_seq_len=64, is_prefill=True,
+        seq_keys=("req-sibling",),
+        live_seq_keys=("req-live", "req-sibling"),
+    )
+    impl_p._maybe_auto_demote(lay_p, kv_p, m_s2_pre)
+    k_sib = vab._stable_seq_key_int("req-sibling")
+    assert k_dead not in ctrl_p._active_seq_pages, "Finished req-dead leaked in _active_seq_pages!"
+    assert k_live in ctrl_p._active_seq_pages and k_sib in ctrl_p._active_seq_pages, (
+        "Sibling half in mixed step was prematurely pruned!"
+    )
+    # Guard None entries in seq_keys (must not collapse two None rows onto one hash!)
+    m_none_keys = vab.ManifoldMetadata(
+        seq_lens=torch.tensor([64, 64], device=dev, dtype=torch.int32),
+        slot_mapping=torch.arange(256, 384, device=dev, dtype=torch.int64),
+        block_table=torch.tensor([[4], [5]], device=dev, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 64, 128], device=dev, dtype=torch.int32),
+        num_actual_tokens=128, max_query_len=64, max_seq_len=64, is_prefill=True,
+        seq_keys=(None, None),
+    )
+    impl_p._maybe_auto_demote(lay_p, kv_p, m_none_keys)
+    assert 4 in ctrl_p._active_seq_pages and 5 in ctrl_p._active_seq_pages
