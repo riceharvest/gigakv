@@ -2633,7 +2633,8 @@ def test_wave6_all_plugin_and_kernels_proofs(monkeypatch):
     # #369 P1-4: _mkv_qk_norm_rope_layout is in _MKV_LAYER_ATTRS
     assert "_mkv_qk_norm_rope_layout" in plugin._MKV_LAYER_ATTRS
 
-    # #370 P0-1: preserve_cg_ptrs=True keeps CG-locked GPU pointers intact on sleep(level=2)
+    # #370 P0-1 + #376 P0-1: preserve_cg_ptrs=True keeps CG-locked GPU pointers intact on sleep(level=2),
+    # AND sleep() -> wake_up() and reset_prefix_cache() NEVER call unlock_cudagraph_workspaces()!
     cg_lyr = types.SimpleNamespace(
         _mkv_cg_locked=True,
         _tq_cached=True,
@@ -2652,20 +2653,95 @@ def test_wave6_all_plugin_and_kernels_proofs(monkeypatch):
     )
     assert cg_lyr._tq_PiT is orig_pit and cg_lyr._mkv_anchor_dc_slab is orig_adc and cg_lyr._mkv_ready_sig is None
 
-    # #370 P1-5: copy_kv_cache_blocks_inplace & KVBlockZeroer forward virtual block_stride > 1
+    unlock_calls: list[int] = []
+    preserve_seen: list[bool] = []
+    fake_vab.unlock_cudagraph_workspaces = lambda: unlock_calls.append(1)
+    fake_vab.reset_sidecars_for_cache_reset = lambda layers=None, preserve_cg_ptrs=False, **kw: (
+        preserve_seen.append(bool(preserve_cg_ptrs)) or 1
+    )
     monkeypatch.setitem(sys.modules, "gigakv.vllm_attn_backend", fake_vab)
+    monkeypatch.setattr(_gigakv_pkg, "vllm_attn_backend", fake_vab, raising=False)
+    gw_mod = types.ModuleType("vllm.v1.worker.gpu_worker")
+    class _FakeWorkerW6:
+        def __init__(self):
+            self.model = types.SimpleNamespace(named_modules=lambda: [("l", cg_lyr)])
+        def sleep(self, level=1):
+            return None
+        def wake_up(self, tags=None):
+            return None
+        def reset_prefix_cache(self):
+            return True
+    gw_mod.Worker = _FakeWorkerW6
+    monkeypatch.setitem(sys.modules, "vllm.v1.worker.gpu_worker", gw_mod)
+    plugin._install_worker_lifecycle_hooks()
+    wk_w6 = _FakeWorkerW6()
+    wk_w6.sleep(level=2)
+    wk_w6.wake_up()
+    wk_w6.reset_prefix_cache()
+    assert unlock_calls == [], f"sleep/wake_up/reset_prefix_cache unlocked CG workspaces: {unlock_calls}"
+    assert preserve_seen == [True, True, True]
+
+    # #370 P1-5 + #376 P1-2: mixed-layer generator kv_caches & real-style KVBlockZeroer(device, attn_groups_iter=gen, ...)
     wu_mod = types.ModuleType("vllm.v1.worker.utils")
-    wu_mod.copy_kv_cache_blocks_inplace = lambda kv_caches, num_blocks, copies: None
-    class _ZeroerStride:
-        kernel_block_stride = 4
+    orig_copy_lens: list[int] = []
+    def _orig_copy_consumes_iter(kv_caches, num_blocks, kv_cache_block_copies):
+        # Consume iterable just like real vLLM copy_kv_cache_blocks_inplace
+        orig_copy_lens.append(len(list(kv_caches)))
+    wu_mod.copy_kv_cache_blocks_inplace = _orig_copy_consumes_iter
+
+    class _FakeMambaSpec:
+        block_size = 16
+    class _FakeAttentionSpec:
+        block_size = 64
+    class _RealLikeKVBlockZeroer:
+        def __init__(
+            self,
+            device,
+            attn_groups_iter,
+            kernel_block_sizes,
+            static_forward_context,
+            num_blocks,
+            runner_only_attn_layers=None,
+        ):
+            # Real vLLM stores ONLY self.device and self._meta, and consumes attn_groups_iter!
+            self.device = device
+            self._meta = len(list(attn_groups_iter))
         def zero_block_ids(self, block_ids):
             return None
-    wu_mod.KVBlockZeroer = _ZeroerStride
+
+    wu_mod.KVBlockZeroer = _RealLikeKVBlockZeroer
     monkeypatch.setitem(sys.modules, "vllm.v1.worker.utils", wu_mod)
     plugin._install_block_cow_and_zero_hooks()
-    wu_mod.copy_kv_cache_blocks_inplace([torch.zeros((16, 4))], 4, [(0, 1)])
-    _ZeroerStride().zero_block_ids([2])
+
+    # (a) Mixed-layer one-shot generator: Mamba/BF16 skip layer (ratio=1) BEFORE GigaKV uint8 layer (ratio=4)
+    mixed_caches = [
+        torch.zeros((4, 8), dtype=torch.bfloat16),   # ratio=1 skip layer first!
+        torch.zeros((16, 8), dtype=torch.uint8),     # ratio=4 GigaKV uint8 layer second!
+    ]
+    wu_mod.copy_kv_cache_blocks_inplace((t for t in mixed_caches), 4, [(0, 1)])
+    assert orig_copy_lens == [2], "one-shot generator must NOT be exhausted before orig_copy"
     assert cow_calls == [([(0, 1)], 4)]
+
+    # (b) Real-style KVBlockZeroer with one-shot generator attn_groups_iter, Mamba (uint8 ratio=8, skipped!) + BF16 (ratio=1) + uint8 (ratio=4)
+    sfc = {
+        "mamba0": types.SimpleNamespace(kv_cache=torch.zeros((32, 8), dtype=torch.uint8)),
+        "bf16_skip": types.SimpleNamespace(kv_cache=torch.zeros((4, 8), dtype=torch.bfloat16)),
+        "giga_attn": types.SimpleNamespace(kv_cache=torch.zeros((16, 8), dtype=torch.uint8)),
+    }
+    groups_src = [
+        types.SimpleNamespace(kv_cache_spec=_FakeMambaSpec(), kv_cache_group_id=0, layer_names=["mamba0"], kernel_block_stride=0),
+        types.SimpleNamespace(kv_cache_spec=_FakeAttentionSpec(), kv_cache_group_id=1, layer_names=["bf16_skip"], kernel_block_stride=0),
+        types.SimpleNamespace(kv_cache_spec=_FakeAttentionSpec(), kv_cache_group_id=2, layer_names=["giga_attn"], kernel_block_stride=0),
+    ]
+    z_real = _RealLikeKVBlockZeroer(
+        torch.device("cpu"),
+        attn_groups_iter=(g for g in groups_src),
+        kernel_block_sizes=[16, 64, 16],
+        static_forward_context=sfc,
+        num_blocks=4,
+    )
+    assert z_real._meta == 3, "attn_groups_iter generator must NOT be exhausted before orig __init__"
+    z_real.zero_block_ids([2])
     assert zero_calls == [([2], 4)]
 
     # #372 P1-3: kernels._DB_CARRIER_POW_CACHE invalidates on in-place omega_fast mutation & weakref GC

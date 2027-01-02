@@ -52,6 +52,7 @@ import sys
 import threading
 import types
 import weakref
+from collections.abc import Iterable as _AbcIterable, Iterator as _AbcIterator
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Mapping, MutableMapping, Optional, Sequence, Tuple
 
@@ -2701,30 +2702,141 @@ def _install_block_cow_and_zero_hooks() -> None:
     def _infer_block_stride(kv_caches: Any, num_blocks: Any) -> int:
         if not isinstance(num_blocks, int) or num_blocks <= 0 or kv_caches is None:
             return 1
-        seq = kv_caches.values() if isinstance(kv_caches, Mapping) else (kv_caches if isinstance(kv_caches, (list, tuple)) else (kv_caches,))
+        if isinstance(kv_caches, Mapping):
+            seq = kv_caches.values()
+        elif isinstance(kv_caches, torch.Tensor):
+            seq = (kv_caches,)
+        elif isinstance(kv_caches, _AbcIterable) and not isinstance(kv_caches, (str, bytes)):
+            seq = kv_caches
+        else:
+            seq = (kv_caches,)
+        u8_max = 0
+        any_max = 0
         for item in seq:
-            if isinstance(item, torch.Tensor) and item.dim() >= 1 and item.shape[0] >= num_blocks:
-                if (int(item.shape[0]) % num_blocks) == 0:
-                    return max(1, int(item.shape[0]) // num_blocks)
-        return 1
+            tensors = item if isinstance(item, (list, tuple)) else (item,)
+            for t in tensors:
+                if isinstance(t, torch.Tensor) and t.dim() >= 1 and t.shape[0] >= num_blocks:
+                    if (int(t.shape[0]) % num_blocks) == 0:
+                        stride_i = max(1, int(t.shape[0]) // num_blocks)
+                        if t.dtype == torch.uint8:
+                            if stride_i > u8_max:
+                                u8_max = stride_i
+                        if stride_i > any_max:
+                            any_max = stride_i
+        if u8_max > 0:
+            return u8_max
+        return any_max if any_max > 0 else 1
+
+    def _infer_zeroer_block_stride(
+        attn_groups: Any,
+        static_forward_context: Any,
+        num_blocks: Any,
+        kernel_block_sizes: Any = None,
+        runner_only_attn_layers: Any = None,
+    ) -> int:
+        if not isinstance(num_blocks, int) or num_blocks <= 0 or attn_groups is None:
+            return 1
+        skip_layers = set(runner_only_attn_layers) if runner_only_attn_layers is not None else set()
+        try:
+            _kci = sys.modules.get("vllm.v1.kv_cache_interface")
+            attn_spec_cls = getattr(_kci, "AttentionSpec", None) if _kci is not None else None
+        except Exception:  # noqa: BLE001
+            attn_spec_cls = None
+        u8_max = 0
+        any_max = 0
+        spec_max = 0
+        for group in attn_groups:
+            spec = getattr(group, "kv_cache_spec", None)
+            if spec is not None:
+                if attn_spec_cls is not None and isinstance(spec, attn_spec_cls):
+                    pass
+                elif "Mamba" in type(spec).__name__ or (
+                    attn_spec_cls is not None and "Attention" not in type(spec).__name__
+                ):
+                    continue
+            gid = getattr(group, "kv_cache_group_id", None)
+            if (
+                spec is not None
+                and isinstance(gid, int)
+                and isinstance(kernel_block_sizes, (list, tuple))
+                and 0 <= gid < len(kernel_block_sizes)
+            ):
+                kbs = kernel_block_sizes[gid]
+                sbs = getattr(spec, "block_size", None)
+                if isinstance(sbs, int) and isinstance(kbs, int) and kbs > 0 and (sbs % kbs) == 0:
+                    spec_max = max(spec_max, max(1, sbs // kbs))
+            g_kstride = getattr(group, "kernel_block_stride", None)
+            g_kstride_i = int(g_kstride) if isinstance(g_kstride, int) and g_kstride > 1 else 0
+            layer_names = getattr(group, "layer_names", None) or ()
+            if isinstance(static_forward_context, Mapping):
+                for lname in layer_names:
+                    if lname in skip_layers:
+                        continue
+                    ctx_obj = static_forward_context.get(lname)
+                    kv = getattr(ctx_obj, "kv_cache", None) if ctx_obj is not None else None
+                    tensors = kv if isinstance(kv, (list, tuple)) else (kv,)
+                    for t in tensors:
+                        if not isinstance(t, torch.Tensor) or t.dim() < 1:
+                            continue
+                        stride_i = 0
+                        if t.shape[0] >= num_blocks and (int(t.shape[0]) % num_blocks) == 0:
+                            stride_i = max(1, int(t.shape[0]) // num_blocks)
+                        if g_kstride_i > stride_i:
+                            stride_i = g_kstride_i
+                        if stride_i > 0:
+                            if t.dtype == torch.uint8:
+                                if stride_i > u8_max:
+                                    u8_max = stride_i
+                            if stride_i > any_max:
+                                any_max = stride_i
+        if u8_max > 0:
+            return u8_max
+        if any_max > 0:
+            return any_max
+        return spec_max if spec_max > 0 else 1
 
     if wu_mod is not None:
         orig_copy = getattr(wu_mod, "copy_kv_cache_blocks_inplace", None)
         if callable(orig_copy) and not getattr(orig_copy, "_mkv_cow_patched", False):
             def _mkv_copy_kv_cache_blocks_inplace(*args, **kwargs):
-                res = orig_copy(*args, **kwargs)
+                # Materialize one-shot generator/iterator kv_caches BEFORE orig_copy exhausts it (#376 P1-2a).
                 # Real vLLM V1 signature: (kv_caches, num_blocks, kv_cache_block_copies)
                 # Keep 1-arg (src_to_dsts,) compatibility for unit tests (#335 P0-4, #370 P1-5).
-                kv_caches_arg = kwargs.get("kv_caches", args[0] if len(args) >= 3 else None)
-                num_blocks_arg = kwargs.get("num_blocks", args[1] if len(args) >= 3 else None)
-                if "kv_cache_block_copies" in kwargs:
-                    copies_arg = kwargs["kv_cache_block_copies"]
-                elif len(args) >= 3:
-                    copies_arg = args[2]
-                elif "src_to_dsts" in kwargs:
-                    copies_arg = kwargs["src_to_dsts"]
-                elif len(args) == 1:
-                    copies_arg = args[0]
+                call_args = args
+                call_kwargs = kwargs
+                if "kv_caches" in kwargs:
+                    kv_caches_arg = kwargs["kv_caches"]
+                    if isinstance(kv_caches_arg, _AbcIterator):
+                        kv_caches_arg = list(kv_caches_arg)
+                        call_kwargs = dict(kwargs)
+                        call_kwargs["kv_caches"] = kv_caches_arg
+                elif len(args) >= 3 or (
+                    len(args) >= 1 and ("kv_cache_block_copies" in kwargs or "num_blocks" in kwargs)
+                ):
+                    kv_caches_arg = args[0]
+                    if isinstance(kv_caches_arg, _AbcIterator):
+                        kv_caches_arg = list(kv_caches_arg)
+                        call_args = (kv_caches_arg, *args[1:])
+                else:
+                    kv_caches_arg = None
+
+                res = orig_copy(*call_args, **call_kwargs)
+                if "num_blocks" in call_kwargs:
+                    num_blocks_arg = call_kwargs["num_blocks"]
+                elif "kv_caches" not in call_kwargs and len(call_args) >= 2 and (
+                    len(call_args) >= 3 or "kv_cache_block_copies" in call_kwargs
+                ):
+                    num_blocks_arg = call_args[1]
+                else:
+                    num_blocks_arg = None
+                if "kv_cache_block_copies" in call_kwargs:
+                    copies_arg = call_kwargs["kv_cache_block_copies"]
+                elif len(call_args) >= 3:
+                    copies_arg = call_args[2]
+                elif "src_to_dsts" in call_kwargs:
+                    copies_arg = call_kwargs["src_to_dsts"]
+                elif len(call_args) == 1:
+                    copies_arg = call_args[0]
                 else:
                     copies_arg = None
                 if copies_arg is not None:
@@ -2783,7 +2895,7 @@ def _install_block_cow_and_zero_hooks() -> None:
             def _mkv_zero_block_ids(self, block_ids, *args, **kwargs):
                 res = _orig(self, block_ids, *args, **kwargs)
                 b_stride = 1
-                for _s_attr in ("kernel_block_stride", "block_ratio", "ratio"):
+                for _s_attr in ("_mkv_block_stride", "kernel_block_stride", "block_ratio", "ratio"):
                     _sv = getattr(self, _s_attr, None)
                     if isinstance(_sv, int) and _sv > 1:
                         b_stride = _sv
@@ -2812,7 +2924,92 @@ def _install_block_cow_and_zero_hooks() -> None:
 
             return _mkv_zero_block_ids
 
+        def _make_zeroer_init_wrap(_orig_init):
+            try:
+                _init_sig = inspect.signature(_orig_init)
+            except (ValueError, TypeError):
+                _init_sig = None
+
+            def _mkv_zeroer_init(self, *args, **kwargs):
+                call_args = args
+                call_kwargs = kwargs
+                groups_list = None
+                static_fc = None
+                num_blocks = None
+                kernel_block_sizes = None
+                runner_only = None
+
+                bound_ok = False
+                if _init_sig is not None and (args or kwargs):
+                    try:
+                        ba = _init_sig.bind_partial(self, *args, **kwargs)
+                        if any(
+                            k in ba.arguments
+                            for k in ("attn_groups_iter", "static_forward_context", "num_blocks")
+                        ):
+                            bound_ok = True
+                            ag = ba.arguments.get("attn_groups_iter")
+                            if isinstance(ag, _AbcIterator):
+                                groups_list = list(ag)
+                                ba.arguments["attn_groups_iter"] = groups_list
+                            elif isinstance(ag, _AbcIterable) and not isinstance(ag, (str, bytes)):
+                                groups_list = list(ag)
+                            static_fc = ba.arguments.get("static_forward_context")
+                            num_blocks = ba.arguments.get("num_blocks")
+                            kernel_block_sizes = ba.arguments.get("kernel_block_sizes")
+                            runner_only = ba.arguments.get("runner_only_attn_layers")
+                            call_args = ba.args[1:]
+                            call_kwargs = ba.kwargs
+                    except TypeError:
+                        bound_ok = False
+
+                if not bound_ok and (args or kwargs):
+                    if "attn_groups_iter" in kwargs:
+                        ag = kwargs["attn_groups_iter"]
+                        if isinstance(ag, _AbcIterator):
+                            groups_list = list(ag)
+                            call_kwargs = dict(kwargs)
+                            call_kwargs["attn_groups_iter"] = groups_list
+                        elif isinstance(ag, _AbcIterable) and not isinstance(ag, (str, bytes)):
+                            groups_list = list(ag)
+                    elif len(args) >= 2:
+                        ag = args[1]
+                        if isinstance(ag, _AbcIterator):
+                            groups_list = list(ag)
+                            call_args = (args[0], groups_list, *args[2:])
+                        elif isinstance(ag, _AbcIterable) and not isinstance(ag, (str, bytes)):
+                            groups_list = list(ag)
+                    kernel_block_sizes = call_kwargs.get(
+                        "kernel_block_sizes", call_args[2] if len(call_args) >= 3 else None
+                    )
+                    static_fc = call_kwargs.get(
+                        "static_forward_context", call_args[3] if len(call_args) >= 4 else None
+                    )
+                    num_blocks = call_kwargs.get(
+                        "num_blocks", call_args[4] if len(call_args) >= 5 else None
+                    )
+                    runner_only = call_kwargs.get(
+                        "runner_only_attn_layers", call_args[5] if len(call_args) >= 6 else None
+                    )
+
+                _orig_init(self, *call_args, **call_kwargs)
+                inferred = _infer_zeroer_block_stride(
+                    groups_list,
+                    static_fc,
+                    num_blocks,
+                    kernel_block_sizes=kernel_block_sizes,
+                    runner_only_attn_layers=runner_only,
+                )
+                if inferred > 1 or not hasattr(self, "_mkv_block_stride"):
+                    self._mkv_block_stride = inferred
+
+            _mkv_zeroer_init._mkv_zeroer_init_patched = True  # type: ignore[attr-defined]
+            return _mkv_zeroer_init
+
         try:
+            orig_init = getattr(zcls, "__init__", None)
+            if callable(orig_init) and not getattr(orig_init, "_mkv_zeroer_init_patched", False):
+                zcls.__init__ = _make_zeroer_init_wrap(orig_init)
             zcls.zero_block_ids = _make_zero_wrap(orig_zero)
             zcls._mkv_zeroer_patched = True
         except Exception:  # noqa: BLE001
@@ -2943,6 +3140,7 @@ def _install_worker_lifecycle_hooks() -> None:
                             clear_demote=True,
                             zero_gpu_tensors=bool(kv_woken),
                             drop_p16_alias=False,
+                            preserve_cg_ptrs=True,
                         )
                     else:  # reset_prefix_cache
                         cleanup_gigakv_runtime_state(
@@ -2952,6 +3150,7 @@ def _install_worker_lifecycle_hooks() -> None:
                             clear_demote=True,
                             zero_gpu_tensors=True,
                             drop_p16_alias=False,
+                            preserve_cg_ptrs=True,
                         )
                     return res
 
