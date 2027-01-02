@@ -4,7 +4,7 @@
 # Target runtime: ~74 min (1.23 hr) | Est. CloudRift cost: ~$4.91
 #
 # Runs natively on CloudRift bare Ubuntu VMs (`riftuser`, managed uv Python 3.12 with Python.h)
-# OR inside a prebuilt `vllm/vllm-openai:v0.36.0-x86_64` container. Zero Vast.ai assumptions.
+# OR inside a prebuilt `vllm/vllm-openai:v0.36.0` (x86_64/arm64) container. Zero Vast.ai assumptions.
 #
 # Usage:
 #   bash benchmarks/boxes/run_box2_pro6000_70b.sh [OUT_DIR]
@@ -112,6 +112,7 @@ from gigakv.vllm_ops import (
 )
 
 assert torch.cuda.device_count() >= 2, f"Expected 2 GPUs for TP=2, got {torch.cuda.device_count()}"
+assert getattr(torch.version, "hip", None) is None, f"Expected NVIDIA Blackwell CUDA GPUs, got AMD ROCm HIP {torch.version.hip}"
 dev = torch.device("cuda:0")
 maj, min_ = torch.cuda.get_device_capability(0)
 print(f"GPUs={torch.cuda.device_count()}x {torch.cuda.get_device_name(0)} sm_{maj}{min_} vllm={vllm.__version__}")
@@ -208,8 +209,14 @@ docs = [ids[i * 8192 : (i + 1) * 8192] for i in range(min(10, len(ids) // 8192))
 mdl = AutoModelForCausalLM.from_pretrained(model_id, torch_dtype=torch.bfloat16, device_map="auto").eval()
 
 def _fp8(x):
-    sc = x.abs().amax(-1, keepdim=True).clamp_min(1e-8) / 448.0
-    return ((x / sc).clamp(-448, 448).to(torch.float8_e4m3fn).float() * sc.float()).to(x.dtype)
+    fp8_dt = (
+        torch.float8_e4m3fnuz
+        if (getattr(torch.version, "hip", None) is not None and "gfx94" in getattr(torch.cuda.get_device_properties(0), "gcnArchName", "") and hasattr(torch, "float8_e4m3fnuz"))
+        else torch.float8_e4m3fn
+    )
+    fp8_max = float(torch.finfo(fp8_dt).max)
+    sc = x.abs().amax(-1, keepdim=True).clamp_min(1e-8) / fp8_max
+    return ((x / sc).clamp(-fp8_max, fp8_max).to(fp8_dt).float() * sc.float()).to(x.dtype)
 
 def _extract(pkv, n):
     if hasattr(pkv, "layers"):

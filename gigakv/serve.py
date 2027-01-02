@@ -22,10 +22,11 @@ import difflib
 import json
 import math
 import os
+import platform
 import shutil
 import sys
 from pathlib import Path
-from typing import Any, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from . import __version__
 from .plugin import (
@@ -90,46 +91,53 @@ _KNOWN_VLLM_MULTI_VAL_FLAGS = frozenset(
 
 _KNOWN_GIGAKV_ENV_VARS = frozenset(
     {
+        "GIGAKV_2B_CODEBOOK",
+        "GIGAKV_4B_CODEBOOK",
+        "GIGAKV_5B_FP8_MMA",
+        "GIGAKV_ABSORBED_RV",
+        "GIGAKV_AUTO_ABSORB_RV",
+        "GIGAKV_DISABLE_FP8_MMA",
         "GIGAKV_DTYPE",
+        "GIGAKV_FP8_MMA",
+        "GIGAKV_NON_CAUSAL_NATIVE",
+        "GIGAKV_PROFILE",
+        "GIGAKV_RHT2",
+        "GIGAKV_V_PROJ_EXACT",
         "GIGA_KV",
         "MANIFOLD_KV",
-        "GIGAKV_PROFILE",
-        "MANIFOLD_KV_PROFILE",
-        "GIGAKV_AUTO_ABSORB_RV",
-        "VLLM_MANIFOLD_AUTO_ABSORB_RV",
-        "GIGAKV_ABSORBED_RV",
         "MANIFOLD_KV_ABSORBED_RV",
-        "GIGAKV_FP8_MMA",
-        "VLLM_MANIFOLD_FP8_MMA",
-        "GIGAKV_DISABLE_FP8_MMA",
-        "VLLM_MANIFOLD_DISABLE_FP8_MMA",
-        "GIGAKV_5B_FP8_MMA",
-        "GIGAKV_4B_CODEBOOK",
-        "GIGAKV_2B_CODEBOOK",
-        "GIGAKV_NON_CAUSAL_NATIVE",
-        "VLLM_MANIFOLD_ANCHOR_PAGE_16",
-        "VLLM_MANIFOLD_ANCHOR_MACRO_PERIOD",
         "MANIFOLD_KV_PAGE_SIZE",
+        "MANIFOLD_KV_PROFILE",
+        "MANIFOLD_KV_SKIP_L0_FORCE_HYBRID",
         "MANIFOLD_KV_SKIP_L0_KEYS",
-        "VLLM_MANIFOLD_VALUE_COHERENCE",
-        "VLLM_MANIFOLD_DUAL_BAND_DC",
-        "VLLM_MANIFOLD_DUAL_BAND_MIN_FREQ",
-        "VLLM_MANIFOLD_AUTO_DEMOTE",
-        "VLLM_MANIFOLD_DEMOTE_HIGH_WATER",
-        "VLLM_MANIFOLD_DEMOTE_CRITICAL_WATER",
-        "VLLM_MANIFOLD_MAX_DEMOTE_TIER",
         "VLLM_MANIFOLD_ALLOW_K2_DEMOTE",
-        "VLLM_MANIFOLD_PROTECTED_RECENT_TURNS",
-        "VLLM_MANIFOLD_PROTECTED_RECENT_PAGES",
-        "VLLM_MANIFOLD_ROTATION",
-        "VLLM_MANIFOLD_USE_RHT2",
-        "VLLM_MANIFOLD_USE_SCRATCH_PREFILL",
-        "VLLM_MANIFOLD_DEQUANT_SLAB_MIB",
-        "VLLM_MANIFOLD_LOCAL_TAIL",
+        "VLLM_MANIFOLD_ALLOW_PREABSORBED_TENSORIZER",
+        "VLLM_MANIFOLD_ANCHOR_PAGE_16",
+        "VLLM_MANIFOLD_AUTO_ABSORB_RV",
+        "VLLM_MANIFOLD_AUTO_DEMOTE",
         "VLLM_MANIFOLD_BP_TAIL",
-        "VLLM_MANIFOLD_LOCAL_TAIL_MAX_SLOTS",
-        "VLLM_MANIFOLD_FORCE_PYTORCH",
-        "VLLM_MANIFOLD_OUTLIER_THRESHOLD",
+        "VLLM_MANIFOLD_CUDAGRAPH_NEVER",
+        "VLLM_MANIFOLD_DEMOTE_CRITICAL_WATER",
+        "VLLM_MANIFOLD_DEMOTE_HIGH_WATER",
+        "VLLM_MANIFOLD_DEQUANT_SLAB_MIB",
+        "VLLM_MANIFOLD_DEQUANT_SLAB_TOKENS",
+        "VLLM_MANIFOLD_DISABLE_FP8_MMA",
+        "VLLM_MANIFOLD_DUAL_BAND_DC",
+        "VLLM_MANIFOLD_FP8_MMA",
+        "VLLM_MANIFOLD_LOCAL_TAIL",
+        "VLLM_MANIFOLD_LOCAL_TAIL_SLOTS",
+        "VLLM_MANIFOLD_MAX_DEMOTE_TIER",
+        "VLLM_MANIFOLD_PROTECTED_RECENT_PAGES",
+        "VLLM_MANIFOLD_PROTECTED_RECENT_TURNS",
+        "VLLM_MANIFOLD_RHT2",
+        "VLLM_MANIFOLD_ROTATION",
+        "VLLM_MANIFOLD_SINK_MAP_CAP",
+        "VLLM_MANIFOLD_SINK_SLOTS",
+        "VLLM_MANIFOLD_SKIP_L0_KEYS",
+        "VLLM_MANIFOLD_TAIL_DTYPE",
+        "VLLM_MANIFOLD_USE_SCRATCH_PREFILL",
+        "VLLM_MANIFOLD_VALUE_COHERENCE",
+        "VLLM_MANIFOLD_VALUE_SCALE",
     }
 )
 
@@ -447,47 +455,317 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _probe_model_kv_geometry(model: str) -> Tuple[int, int, int]:
-    """Best-effort local `config.json` probe returning `(num_layers, num_kv_heads, head_dim)`."""
+_DRM_ROOT = Path("/sys/class/drm")
+_PROC_MEMINFO = Path("/proc/meminfo")
+
+_NON_KV_LAYER_TOKENS: Tuple[str, ...] = (
+    "linear",
+    "mamba",
+    "gdn",
+    "delta",
+    "ssm",
+    "recurrent",
+    "conv",
+    "rwkv",
+    "gla",
+    "noop",
+    "no_op",
+    "mlp",
+)
+_SWA_LAYER_TOKENS: Tuple[str, ...] = ("sliding", "local", "swa", "chunk")
+
+
+def _coerce_pos_int(val: Any, default: int) -> int:
+    """Coerce an int or list-of-ints HF config field to a positive int."""
+    if isinstance(val, bool) or val is None:
+        return default
+    if isinstance(val, (int, float)):
+        v = int(val)
+        return v if v > 0 else default
+    if isinstance(val, (list, tuple)):
+        nums = [int(x) for x in val if isinstance(x, (int, float)) and not isinstance(x, bool) and int(x) > 0]
+        if nums:
+            return max(1, round(sum(nums) / len(nums)))
+    return default
+
+
+def _probe_model_kv_geometry_detail(model: str) -> Dict[str, Any]:
+    """Best-effort local `config.json` probe distinguishing full/global, SWA, and
+    non-KV (GDN/Mamba/linear-attention) layers plus Gemma-4 `global_head_dim` /
+    `num_global_key_value_heads`.
+    """
+    default_detail: Dict[str, Any] = {
+        "num_hidden_layers": 32,
+        "num_full_attn_layers": 32,
+        "num_swa_layers": 0,
+        "num_non_kv_layers": 0,
+        "global_kv_heads": 8,
+        "global_head_dim": 128,
+        "swa_kv_heads": 8,
+        "swa_head_dim": 128,
+        "sliding_window": None,
+        "effective_layers": 32,
+        "effective_kv_heads": 8,
+        "effective_head_dim": 128,
+    }
     cfg_path: Optional[Path] = None
     p = Path(model)
     if p.is_dir() and (p / "config.json").is_file():
         cfg_path = p / "config.json"
     elif p.is_file() and p.name == "config.json":
         cfg_path = p
-    if cfg_path is not None:
+    if cfg_path is None:
+        return default_detail
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        text_cfg = (
+            cfg.get("text_config")
+            or cfg.get("llm_config")
+            or cfg.get("language_config")
+        )
+        src = text_cfg if isinstance(text_cfg, dict) else cfg
+
+        def _pick(*keys: str, default: Any = None) -> Any:
+            for k in keys:
+                if src.get(k) is not None:
+                    return src[k]
+            for k in keys:
+                if cfg.get(k) is not None:
+                    return cfg[k]
+            return default
+
+        n_layers = _coerce_pos_int(_pick("num_hidden_layers", "n_layer"), 32)
+        n_heads = _coerce_pos_int(_pick("num_attention_heads", "n_head"), 32)
+        n_kv = _coerce_pos_int(_pick("num_key_value_heads"), n_heads)
+        hidden = _coerce_pos_int(_pick("hidden_size", "n_embd"), 4096)
+        head_dim = _coerce_pos_int(_pick("head_dim"), max(1, hidden // max(1, n_heads)))
+
+        raw_global_nkv = _pick("num_global_key_value_heads")
+        raw_global_hd = _pick("global_head_dim", "full_attention_head_dim")
+        raw_swa_hd = _pick("sliding_window_head_dim")
+        raw_sw = _pick("sliding_window")
+        sliding_window = (
+            int(raw_sw)
+            if isinstance(raw_sw, (int, float)) and not isinstance(raw_sw, bool) and int(raw_sw) > 0
+            else None
+        )
+
+        global_nkv = _coerce_pos_int(raw_global_nkv, n_kv)
+        global_hd = _coerce_pos_int(raw_global_hd, head_dim)
+        swa_nkv = n_kv
+        swa_hd = _coerce_pos_int(raw_swa_hd, head_dim)
+
+        n_full = n_layers
+        n_swa = 0
+        n_non_kv = 0
+
+        layer_types = _pick("layer_types")
+        hybrid_pat = _pick("hybrid_override_pattern")
+        sw_pattern = _pick("sliding_window_pattern")
+
+        if isinstance(layer_types, list) and layer_types:
+            c_full = 0
+            c_swa = 0
+            c_non_kv = 0
+            for lt in layer_types:
+                s = str(lt).strip().lower()
+                if any(tok in s for tok in _NON_KV_LAYER_TOKENS):
+                    c_non_kv += 1
+                elif any(tok in s for tok in _SWA_LAYER_TOKENS):
+                    c_swa += 1
+                else:
+                    c_full += 1
+            if c_full + c_swa > 0:
+                n_full, n_swa, n_non_kv = c_full, c_swa, c_non_kv
+        elif isinstance(hybrid_pat, str) and "*" in hybrid_pat:
+            c_full = hybrid_pat.count("*")
+            c_non_kv = max(0, len(hybrid_pat) - c_full)
+            n_full, n_swa, n_non_kv = c_full, 0, c_non_kv
+        elif isinstance(sw_pattern, int) and not isinstance(sw_pattern, bool) and sw_pattern > 1:
+            n_full = max(1, n_layers // sw_pattern)
+            n_swa = max(0, n_layers - n_full)
+
+        # Effective asymptotic KV geometry for long-context capacity estimation:
+        # - Non-KV recurrent/GDN/Mamba layers do not consume paged attention KV cache.
+        # - When both full/global and sliding-window layers exist (e.g. Gemma-4/Gemma-3),
+        #   SWA layers are window-capped while global layers drive long-context KV growth.
+        if n_full > 0:
+            eff_layers = n_full
+            eff_nkv = global_nkv
+            eff_hd = global_hd
+        elif n_swa > 0:
+            eff_layers = n_swa
+            eff_nkv = swa_nkv
+            eff_hd = swa_hd
+        else:
+            eff_layers = n_layers
+            eff_nkv = n_kv
+            eff_hd = head_dim
+
+        return {
+            "num_hidden_layers": n_layers,
+            "num_full_attn_layers": n_full,
+            "num_swa_layers": n_swa,
+            "num_non_kv_layers": n_non_kv,
+            "global_kv_heads": global_nkv,
+            "global_head_dim": global_hd,
+            "swa_kv_heads": swa_nkv,
+            "swa_head_dim": swa_hd,
+            "sliding_window": sliding_window,
+            "effective_layers": eff_layers,
+            "effective_kv_heads": eff_nkv,
+            "effective_head_dim": eff_hd,
+        }
+    except Exception:
+        return default_detail
+
+
+def _probe_model_kv_geometry(model: str) -> Tuple[int, int, int]:
+    """Best-effort local `config.json` probe returning `(num_layers, num_kv_heads, head_dim)`."""
+    detail = _probe_model_kv_geometry_detail(model)
+    return (
+        int(detail["effective_layers"]),
+        int(detail["effective_kv_heads"]),
+        int(detail["effective_head_dim"]),
+    )
+
+
+def _first_visible_device_index(*env_vars: str) -> int:
+    for var in env_vars:
+        raw = os.environ.get(var, "").strip()
+        if not raw:
+            continue
+        for tok in raw.split(","):
+            t = tok.strip()
+            if not t:
+                continue
+            head = t.split(".")[0].strip()
+            if head.isdigit():
+                return int(head)
+            return 0
+    return 0
+
+
+def _probe_rocm_vram_gib() -> Optional[float]:
+    """Best-effort AMD ROCm VRAM probe (`amdsmi` first, then Linux DRM sysfs `0x1002`)
+    without initializing a PyTorch HIP/CUDA context in process 0.
+    """
+    dev_idx = _first_visible_device_index(
+        "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"
+    )
+    try:
+        import amdsmi  # type: ignore[import-untyped]
+
+        amdsmi.amdsmi_init()
         try:
-            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-            text_cfg = (
-                cfg.get("text_config")
-                or cfg.get("llm_config")
-                or cfg.get("language_config")
-            )
-            src = text_cfg if isinstance(text_cfg, dict) else cfg
+            handles = amdsmi.amdsmi_get_processor_handles()
+            if handles:
+                handle = handles[dev_idx] if 0 <= dev_idx < len(handles) else handles[0]
+                mem_enum = getattr(amdsmi, "AmdSmiMemoryType", None)
+                vram_type = getattr(mem_enum, "VRAM", None) if mem_enum is not None else None
+                if vram_type is not None:
+                    total_bytes = int(amdsmi.amdsmi_get_gpu_memory_total(handle, vram_type))
+                else:
+                    total_bytes = int(amdsmi.amdsmi_get_gpu_memory_total(handle))
+                used_bytes = 0
+                get_usage = getattr(amdsmi, "amdsmi_get_gpu_memory_usage", None)
+                if callable(get_usage):
+                    try:
+                        used_bytes = int(
+                            get_usage(handle, vram_type)
+                            if vram_type is not None
+                            else get_usage(handle)
+                        )
+                    except Exception:
+                        used_bytes = 0
+                avail_bytes = (
+                    total_bytes - used_bytes
+                    if 0 <= used_bytes < total_bytes
+                    else total_bytes
+                )
+                if avail_bytes > 0:
+                    return max(1.0, round(0.75 * float(avail_bytes) / (1024.0 ** 3), 2))
+        finally:
+            amdsmi.amdsmi_shut_down()
+    except Exception:
+        pass
 
-            def _pick(*keys: str, default: Any = None) -> Any:
-                for k in keys:
-                    if src.get(k) is not None:
-                        return src[k]
-                for k in keys:
-                    if cfg.get(k) is not None:
-                        return cfg[k]
-                return default
+    drm_root = _DRM_ROOT
+    if not drm_root.is_dir():
+        return None
+    amd_cards: List[Path] = []
+    for card in sorted(drm_root.glob("card[0-9]*")):
+        if "-" in card.name:
+            continue
+        vendor_p = card / "device" / "vendor"
+        try:
+            if vendor_p.is_file() and vendor_p.read_text(encoding="utf-8").strip().lower() == "0x1002":
+                amd_cards.append(card)
+        except OSError:
+            continue
+    if not amd_cards:
+        return None
+    card = amd_cards[dev_idx] if 0 <= dev_idx < len(amd_cards) else amd_cards[0]
+    total_p = card / "device" / "mem_info_vram_total"
+    used_p = card / "device" / "mem_info_vram_used"
+    try:
+        if total_p.is_file():
+            total_bytes = int(total_p.read_text(encoding="utf-8").strip())
+            if total_bytes > 0:
+                used_bytes = 0
+                if used_p.is_file():
+                    try:
+                        used_bytes = int(used_p.read_text(encoding="utf-8").strip())
+                    except (OSError, ValueError):
+                        used_bytes = 0
+                avail_bytes = (
+                    total_bytes - used_bytes
+                    if 0 <= used_bytes < total_bytes
+                    else total_bytes
+                )
+                return max(1.0, round(0.75 * float(avail_bytes) / (1024.0 ** 3), 2))
+    except (OSError, ValueError):
+        pass
+    return None
 
-            n_layers = int(_pick("num_hidden_layers", "n_layer", default=32))
-            n_heads = int(_pick("num_attention_heads", "n_head", default=32))
-            n_kv = int(_pick("num_key_value_heads", default=n_heads))
-            hidden = int(_pick("hidden_size", "n_embd", default=4096))
-            head_dim = int(_pick("head_dim", default=hidden // max(1, n_heads)))
-            return n_layers, n_kv, head_dim
-        except Exception:
+
+def _probe_unified_mem_gib() -> Optional[float]:
+    """Stateless unified-memory fallback for integrated NVIDIA SoCs (ARM64
+    Grace-Blackwell GB10 / DGX Spark `sm_121`, Jetson Thor `sm_110`) where
+    `nvmlDeviceGetMemoryInfo` raises `NVMLError_NotSupported`.
+    """
+    try:
+        from vllm.utils.platform_utils import cuda_get_device_properties
+
+        props = cuda_get_device_properties(0, ("total_memory",))
+        if props and int(props[0]) > 0:
+            return max(1.0, round(0.75 * float(int(props[0])) / (1024.0 ** 3), 2))
+    except Exception:
+        pass
+    if platform.machine().lower() in ("aarch64", "arm64") and _PROC_MEMINFO.is_file():
+        try:
+            avail_kb: Optional[int] = None
+            total_kb: Optional[int] = None
+            for line in _PROC_MEMINFO.read_text(encoding="utf-8").splitlines():
+                if line.startswith("MemAvailable:"):
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        avail_kb = int(parts[1])
+                elif line.startswith("MemTotal:"):
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        total_kb = int(parts[1])
+            chosen_kb = avail_kb if (avail_kb is not None and avail_kb > 0) else total_kb
+            if chosen_kb is not None and chosen_kb > 0:
+                return max(1.0, round(0.75 * float(chosen_kb) / (1024.0 ** 2), 2))
+        except OSError:
             pass
-    return 32, 8, 128
+    return None
 
 
 def _probe_xpu_vram_gib() -> Optional[float]:
     """Best-effort Intel XPU VRAM probe via Linux DRM sysfs without initializing a GPU context."""
-    drm_root = Path("/sys/class/drm")
+    drm_root = _DRM_ROOT
     if not drm_root.is_dir():
         return None
     intel_cards: List[Path] = []
@@ -502,12 +780,7 @@ def _probe_xpu_vram_gib() -> Optional[float]:
             continue
     if not intel_cards:
         return None
-    dev_idx = 0
-    ze_mask = os.environ.get("ZE_AFFINITY_MASK", "").strip()
-    if ze_mask:
-        first = ze_mask.split(",")[0].split(".")[0].strip()
-        if first.isdigit():
-            dev_idx = int(first)
+    dev_idx = _first_visible_device_index("ZE_AFFINITY_MASK")
     card = intel_cards[dev_idx] if 0 <= dev_idx < len(intel_cards) else intel_cards[0]
     for rel in ("device/mem_info_vram_total", "lmem_total_bytes"):
         p = card / rel
@@ -522,11 +795,12 @@ def _probe_xpu_vram_gib() -> Optional[float]:
 
 
 def _default_kv_budget_gib(explicit_gib: Optional[float]) -> float:
-    """Query free GPU VRAM without initializing a PyTorch CUDA/XPU context in process 0
+    """Query free GPU VRAM without initializing a PyTorch CUDA/ROCm/XPU context in process 0
     (which would force `spawn` multiprocessing and waste ~300-500 MB VRAM).
     """
     if explicit_gib is not None and explicit_gib > 0:
         return float(explicit_gib)
+    nvml_handle_ok = False
     try:
         import pynvml  # type: ignore[import-untyped]
 
@@ -548,12 +822,19 @@ def _default_kv_budget_gib(explicit_gib: Optional[float]) -> float:
             else:
                 dev_idx = int(first) if first.isdigit() else 0
                 handle = pynvml.nvmlDeviceGetHandleByIndex(dev_idx)
+            nvml_handle_ok = True
             mem = pynvml.nvmlDeviceGetMemoryInfo(handle)
             return max(1.0, round(0.75 * float(mem.free) / (1024.0 ** 3), 2))
         finally:
             pynvml.nvmlShutdown()
     except Exception:
-        pass
+        if nvml_handle_ok:
+            unified_gib = _probe_unified_mem_gib()
+            if unified_gib is not None:
+                return unified_gib
+    rocm_gib = _probe_rocm_vram_gib()
+    if rocm_gib is not None:
+        return rocm_gib
     xpu_gib = _probe_xpu_vram_gib()
     if xpu_gib is not None:
         return xpu_gib
@@ -605,6 +886,16 @@ def _print_dtype_table() -> int:
     return 0
 
 
+def _is_missing_target_module(exc: ModuleNotFoundError, target: str) -> bool:
+    """True when `ModuleNotFoundError` indicates `target` (or a parent pkg) is absent,
+    False when a transitive dependency inside an installed `vllm` failed to import.
+    """
+    missing = getattr(exc, "name", None)
+    if not missing:
+        return True
+    return target == missing or target.startswith(missing + ".")
+
+
 def _launch(argv: List[str], dtype: str) -> int:
     """Run vLLM's CLI with `argv`; returns a process exit status, never tracebacks."""
     os.environ["GIGAKV_DTYPE"] = dtype
@@ -620,7 +911,9 @@ def _launch(argv: List[str], dtype: str) -> int:
             import inspect
 
             cli = importlib.import_module(mod_path)
-        except Exception:  # noqa: BLE001 - fall through to the console script
+        except ModuleNotFoundError as exc:
+            if not _is_missing_target_module(exc, mod_path):
+                raise
             continue
         entry = getattr(cli, "main", None)
         if callable(entry):
@@ -671,7 +964,9 @@ def _launch(argv: List[str], dtype: str) -> int:
     # 3. Last resort: the module form.
     try:
         import vllm.entrypoints.cli.main  # noqa: F401
-    except Exception as exc:  # noqa: BLE001 - never traceback at the user
+    except ModuleNotFoundError as exc:
+        if not _is_missing_target_module(exc, "vllm.entrypoints.cli.main"):
+            raise
         print("%s (%s)" % (INSTALL_HINT, exc), file=sys.stderr)
         print(
             "hint: pip install 'gigakv[vllm]'  (or: uv pip install 'gigakv[vllm]')",

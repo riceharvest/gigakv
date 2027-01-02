@@ -4,7 +4,7 @@
 # Target runtime: ~58 min (0.97 hr) | Est. CloudRift cost: ~$0.63
 #
 # Runs natively on CloudRift bare Ubuntu VMs (`riftuser`, managed uv Python 3.12 with Python.h)
-# OR inside a prebuilt `vllm/vllm-openai:v0.36.0-x86_64` container. Zero Vast.ai assumptions.
+# OR inside a prebuilt `vllm/vllm-openai:v0.36.0` (x86_64/arm64) container. Zero Vast.ai assumptions.
 #
 # Usage:
 #   bash benchmarks/boxes/run_box4_l40s_yeasah.sh [OUT_DIR]

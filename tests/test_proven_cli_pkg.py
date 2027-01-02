@@ -885,3 +885,414 @@ def test_serve_ray_env_prefixes_tp_pp_scaling_and_dockerfile(monkeypatch, capsys
     assert '-v "$PWD/results:/opt/gigakv/results"' in df
     assert "ENV GIGAKV_PROFILE=enterprise" not in df
 
+
+# ---------------------------------------------------------------------------
+# 9. `#269` P1-5 (AST env zero-drift), `#264` P1-2 (ROCm + ARM64 GB10 VRAM),
+#    `#279` P2-1 (GDN/Mamba + Gemma-4 geometry), `#257` P2-1 (_launch error),
+#    `#264` P1-3 (ROCm/ARM64 benchmarks, Dockerfile TARGETARCH, pyproject extras)
+# ---------------------------------------------------------------------------
+
+
+def test_serve_known_env_vars_ast_zero_drift(monkeypatch, capsys):
+    prefixes = ("GIGAKV_", "VLLM_MANIFOLD_", "MANIFOLD_KV_")
+    exact_special = {"GIGA_KV", "MANIFOLD_KV"}
+    env_pat = re.compile(r"^[A-Z0-9_]+$")
+
+    def _is_env_lit(s: str) -> bool:
+        return (s.startswith(prefixes) or s in exact_special) and bool(env_pat.fullmatch(s)) and not s.endswith("_")
+
+    discovered: set[str] = set()
+    for py_path in sorted((REPO_ROOT / "gigakv").glob("*.py")):
+        tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+        doc_ids: set[int] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if (
+                    node.body
+                    and isinstance(node.body[0], ast.Expr)
+                    and isinstance(node.body[0].value, ast.Constant)
+                    and isinstance(node.body[0].value.value, str)
+                ):
+                    doc_ids.add(id(node.body[0].value))
+
+        def _walk(n: ast.AST) -> None:
+            if isinstance(n, (ast.Assign, ast.AnnAssign)):
+                targets = n.targets if isinstance(n, ast.Assign) else [n.target]
+                if any(
+                    isinstance(t, ast.Name) and t.id in ("_KNOWN_GIGAKV_ENV_VARS", "KNOWN_ENV_VARS")
+                    for t in targets
+                ):
+                    return
+            if id(n) in doc_ids:
+                return
+            if isinstance(n, ast.Constant) and isinstance(n.value, str) and _is_env_lit(n.value):
+                discovered.add(n.value)
+            for child in ast.iter_child_nodes(n):
+                _walk(child)
+
+        _walk(tree)
+
+    known = set(serve._KNOWN_GIGAKV_ENV_VARS)
+    missing = sorted(discovered - known)
+    phantoms = sorted(known - discovered)
+    assert missing == [], f"Real gigakv/*.py env vars missing from serve._KNOWN_GIGAKV_ENV_VARS: {missing}"
+    assert phantoms == [], f"Unread phantom env vars in serve._KNOWN_GIGAKV_ENV_VARS: {phantoms}"
+
+    # Verify the 8 real vars emit zero warnings and the old typo suggests the real var
+    real_eight = {
+        "VLLM_MANIFOLD_LOCAL_TAIL_SLOTS": "64",
+        "VLLM_MANIFOLD_VALUE_SCALE": "auto",
+        "VLLM_MANIFOLD_TAIL_DTYPE": "bf16",
+        "VLLM_MANIFOLD_DEQUANT_SLAB_TOKENS": "2048",
+        "VLLM_MANIFOLD_CUDAGRAPH_NEVER": "0",
+        "MANIFOLD_KV_SKIP_L0_FORCE_HYBRID": "1",
+        "VLLM_MANIFOLD_SINK_SLOTS": "32",
+        "VLLM_MANIFOLD_SINK_MAP_CAP": "64",
+    }
+    serve._warn_unknown_env_vars(real_eight)
+    assert capsys.readouterr().err == ""
+
+    serve._warn_unknown_env_vars({"VLLM_MANIFOLD_LOCAL_TAIL_MAX_SLOTS": "64"})
+    err = capsys.readouterr().err
+    assert "VLLM_MANIFOLD_LOCAL_TAIL_MAX_SLOTS" in err
+    assert "VLLM_MANIFOLD_LOCAL_TAIL_SLOTS" in err
+
+
+def test_serve_rocm_amdsmi_drm_and_arm64_unified_mem_vram_probe(monkeypatch, tmp_path):
+    # (a) AMD ROCm DRM sysfs fallback (pynvml & amdsmi absent, 0x1002 vendor, 192 GiB & 288 GiB)
+    monkeypatch.setitem(sys.modules, "pynvml", None)
+    monkeypatch.setitem(sys.modules, "amdsmi", None)
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.delenv("HIP_VISIBLE_DEVICES", raising=False)
+    monkeypatch.delenv("ROCR_VISIBLE_DEVICES", raising=False)
+
+    fake_drm = tmp_path / "drm"
+    # Non-AMD card0 (Intel) must be ignored by ROCm probe
+    (fake_drm / "card0" / "device").mkdir(parents=True)
+    (fake_drm / "card0" / "device" / "vendor").write_text("0x8086\n", encoding="utf-8")
+    (fake_drm / "card0" / "device" / "mem_info_vram_total").write_text(str(24 * 1024**3), encoding="utf-8")
+    # AMD card1: 192 GiB MI300X (no mem_info_vram_used file)
+    (fake_drm / "card1" / "device").mkdir(parents=True)
+    (fake_drm / "card1" / "device" / "vendor").write_text("0x1002\n", encoding="utf-8")
+    (fake_drm / "card1" / "device" / "mem_info_vram_total").write_text(str(192 * 1024**3), encoding="utf-8")
+    # AMD card2: 288 GiB MI355X with 32 GiB used -> 256 GiB avail
+    (fake_drm / "card2" / "device").mkdir(parents=True)
+    (fake_drm / "card2" / "device" / "vendor").write_text("0x1002\n", encoding="utf-8")
+    (fake_drm / "card2" / "device" / "mem_info_vram_total").write_text(str(288 * 1024**3), encoding="utf-8")
+    (fake_drm / "card2" / "device" / "mem_info_vram_used").write_text(str(32 * 1024**3), encoding="utf-8")
+    # Connector symlink-like dir with '-' must be ignored
+    (fake_drm / "card1-DP-1").mkdir()
+
+    monkeypatch.setattr(serve, "_DRM_ROOT", fake_drm)
+    assert serve._default_kv_budget_gib(None) == 144.0
+
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "1")
+    assert serve._default_kv_budget_gib(None) == 192.0
+    monkeypatch.delenv("HIP_VISIBLE_DEVICES")
+
+    monkeypatch.setenv("ROCR_VISIBLE_DEVICES", "1,0")
+    assert serve._default_kv_budget_gib(None) == 192.0
+    monkeypatch.delenv("ROCR_VISIBLE_DEVICES")
+
+    # Corrupted used > total falls back to total safely
+    (fake_drm / "card2" / "device" / "mem_info_vram_used").write_text(str(999 * 1024**3), encoding="utf-8")
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "1")
+    assert serve._default_kv_budget_gib(None) == 216.0
+    monkeypatch.delenv("HIP_VISIBLE_DEVICES")
+
+    # (b) amdsmi path preferred over sysfs and cleanly shuts down
+    amdsmi_events: list[str] = []
+
+    class _FakeAmdSmi:
+        class AmdSmiMemoryType:
+            VRAM = 0
+
+        @staticmethod
+        def amdsmi_init():
+            amdsmi_events.append("init")
+
+        @staticmethod
+        def amdsmi_shut_down():
+            amdsmi_events.append("shutdown")
+
+        @staticmethod
+        def amdsmi_get_processor_handles():
+            return ["h0", "h1"]
+
+        @staticmethod
+        def amdsmi_get_gpu_memory_total(handle, mem_type):
+            return (256 if handle == "h1" else 192) * (1024**3)
+
+        @staticmethod
+        def amdsmi_get_gpu_memory_usage(handle, mem_type):
+            return 64 * (1024**3) if handle == "h1" else 0
+
+    monkeypatch.setitem(sys.modules, "amdsmi", _FakeAmdSmi)
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "1")
+    assert serve._default_kv_budget_gib(None) == 144.0  # 0.75 * (256 - 64)
+    assert amdsmi_events == ["init", "shutdown"]
+    monkeypatch.setitem(sys.modules, "amdsmi", None)
+    monkeypatch.delenv("HIP_VISIBLE_DEVICES")
+
+    # (c) ARM64 Grace-Blackwell GB10 / DGX Spark unified memory: nvmlDeviceGetMemoryInfo raises NVMLError
+    nvml_events: list[str] = []
+
+    class _FakeNVMLError(Exception):
+        pass
+
+    class _FakeGB10NVML:
+        NVMLError = _FakeNVMLError
+
+        @staticmethod
+        def nvmlInit():
+            nvml_events.append("init")
+
+        @staticmethod
+        def nvmlShutdown():
+            nvml_events.append("shutdown")
+
+        @staticmethod
+        def nvmlDeviceGetHandleByIndex(idx):
+            return ("gb10", idx)
+
+        @staticmethod
+        def nvmlDeviceGetMemoryInfo(handle):
+            raise _FakeNVMLError("Not Supported")
+
+    monkeypatch.setitem(sys.modules, "pynvml", _FakeGB10NVML)
+    monkeypatch.setattr(serve, "_DRM_ROOT", tmp_path / "no_drm")
+
+    fake_vllm = types.ModuleType("vllm")
+    fake_vllm.__path__ = []
+    fake_vllm_utils = types.ModuleType("vllm.utils")
+    fake_vllm_utils.__path__ = []
+    fake_plat_utils = types.ModuleType("vllm.utils.platform_utils")
+    fake_plat_utils.cuda_get_device_properties = lambda dev_id, attrs: (128 * (1024**3),)
+    monkeypatch.setitem(sys.modules, "vllm", fake_vllm)
+    monkeypatch.setitem(sys.modules, "vllm.utils", fake_vllm_utils)
+    monkeypatch.setitem(sys.modules, "vllm.utils.platform_utils", fake_plat_utils)
+
+    assert serve._default_kv_budget_gib(None) == 96.0
+    assert nvml_events == ["init", "shutdown"]
+
+    # (d) Fallback to /proc/meminfo on aarch64 when vllm.utils.platform_utils is absent
+    monkeypatch.setitem(sys.modules, "vllm.utils.platform_utils", None)
+    fake_meminfo = tmp_path / "meminfo"
+    fake_meminfo.write_text(
+        "MemTotal:       134217728 kB\nMemFree:         1000000 kB\nMemAvailable:   134217728 kB\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(serve, "_PROC_MEMINFO", fake_meminfo)
+    monkeypatch.setattr(serve.platform, "machine", lambda: "aarch64")
+    assert serve._default_kv_budget_gib(None) == 96.0
+
+    # (e) Adversarial: x86_64 must NOT read host /proc/meminfo on discrete NVML error
+    monkeypatch.setattr(serve.platform, "machine", lambda: "x86_64")
+    assert serve._default_kv_budget_gib(None) == 16.0
+
+
+def test_serve_model_kv_geometry_hybrid_gdn_mamba_and_gemma4(tmp_path):
+    # Qwen3.5-35B-A3B: 30 GDN linear_attention + 10 full_attention
+    q35_dir = tmp_path / "qwen35_35b_a3b"
+    q35_dir.mkdir()
+    (q35_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "qwen3_5_moe",
+                "num_hidden_layers": 40,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 2,
+                "head_dim": 256,
+                "layer_types": (["linear_attention", "linear_attention", "linear_attention", "full_attention"] * 10),
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert serve._probe_model_kv_geometry(str(q35_dir)) == (10, 2, 256)
+    d_q35 = serve._probe_model_kv_geometry_detail(str(q35_dir))
+    assert d_q35["num_non_kv_layers"] == 30
+    assert d_q35["num_full_attn_layers"] == 10
+    assert d_q35["num_swa_layers"] == 0
+
+    # Gemma-4-31B: 50 SWA (Hk=16, D=256) + 10 Global (Hk=4, D=512)
+    g4_dir = tmp_path / "gemma4_31b"
+    g4_dir.mkdir()
+    (g4_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "gemma4",
+                "text_config": {
+                    "num_hidden_layers": 60,
+                    "num_attention_heads": 32,
+                    "num_key_value_heads": 16,
+                    "head_dim": 256,
+                    "num_global_key_value_heads": 4,
+                    "global_head_dim": 512,
+                    "sliding_window": 1024,
+                    "layer_types": (["sliding_attention"] * 5 + ["full_attention"]) * 10,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert serve._probe_model_kv_geometry(str(g4_dir)) == (10, 4, 512)
+    d_g4 = serve._probe_model_kv_geometry_detail(str(g4_dir))
+    assert d_g4["num_full_attn_layers"] == 10
+    assert d_g4["num_swa_layers"] == 50
+    assert d_g4["global_kv_heads"] == 4 and d_g4["global_head_dim"] == 512
+    assert d_g4["swa_kv_heads"] == 16 and d_g4["swa_head_dim"] == 256
+
+    # Nemotron-H hybrid_override_pattern
+    nem_dir = tmp_path / "nemotron_h"
+    nem_dir.mkdir()
+    (nem_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "num_hidden_layers": 12,
+                "num_attention_heads": 32,
+                "num_key_value_heads": 8,
+                "head_dim": 128,
+                "hybrid_override_pattern": "M-M-M*-M-M-M*-",
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert serve._probe_model_kv_geometry(str(nem_dir)) == (2, 8, 128)
+
+    # Adversarial: all-mamba degenerate layer_types & list-valued num_key_value_heads never crash or return 0
+    deg_dir = tmp_path / "deg_mamba"
+    deg_dir.mkdir()
+    (deg_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "num_hidden_layers": 8,
+                "num_attention_heads": 16,
+                "num_key_value_heads": [8, 4, 4, 2],
+                "head_dim": 128,
+                "layer_types": ["mamba"] * 8,
+            }
+        ),
+        encoding="utf-8",
+    )
+    n_l, n_k, hd = serve._probe_model_kv_geometry(str(deg_dir))
+    assert n_l == 8 and n_k > 0 and hd == 128
+
+
+def test_serve_launch_narrows_import_exception_to_modulenotfounderror(monkeypatch, capsys):
+    _clean_gigakv_env(monkeypatch)
+    import importlib
+
+    real_import_module = importlib.import_module
+
+    # (a) Broken installed vLLM raising ImportError (e.g. missing CUDA .so) MUST surface loudly
+    def _broken_so_import(name, *a, **kw):
+        if name == "vllm.entrypoints.cli.main":
+            raise ImportError("libcuda.so.1: cannot open shared object file")
+        return real_import_module(name, *a, **kw)
+
+    monkeypatch.setattr(importlib, "import_module", _broken_so_import)
+    monkeypatch.setattr(serve.shutil, "which", lambda _cmd: None)
+    with pytest.raises(ImportError, match="libcuda.so.1"):
+        serve._launch(["serve", "Qwen/Qwen3-8B", "--kv-cache-dtype", "giga_5b5b"], "giga_5b5b")
+
+    # (b) Transitive missing dependency inside installed vLLM MUST surface loudly
+    def _broken_dep_import(name, *a, **kw):
+        if name == "vllm.entrypoints.cli.main":
+            raise ModuleNotFoundError("No module named 'broken_plugin_dep'", name="broken_plugin_dep")
+        return real_import_module(name, *a, **kw)
+
+    monkeypatch.setattr(importlib, "import_module", _broken_dep_import)
+    with pytest.raises(ModuleNotFoundError, match="broken_plugin_dep"):
+        serve._launch(["serve", "Qwen/Qwen3-8B", "--kv-cache-dtype", "giga_5b5b"], "giga_5b5b")
+
+    # (c) Missing vLLM itself prints INSTALL_HINT and exits 2 cleanly
+    def _missing_vllm_import(name, *a, **kw):
+        if name == "vllm.entrypoints.cli.main":
+            raise ModuleNotFoundError("No module named 'vllm'", name="vllm")
+        return real_import_module(name, *a, **kw)
+
+    monkeypatch.setattr(importlib, "import_module", _missing_vllm_import)
+    monkeypatch.setitem(sys.modules, "vllm", None)
+    monkeypatch.setitem(sys.modules, "vllm.entrypoints", None)
+    monkeypatch.setitem(sys.modules, "vllm.entrypoints.cli", None)
+    monkeypatch.setitem(sys.modules, "vllm.entrypoints.cli.main", None)
+    rc = serve._launch(["serve", "Qwen/Qwen3-8B", "--kv-cache-dtype", "giga_5b5b"], "giga_5b5b")
+    assert rc == 2
+    assert "pip install" in capsys.readouterr().err
+
+
+def test_rocm_arm64_portability_benchmarks_dockerfile_pyproject():
+    import tomllib
+
+    # (a) repro_redhat.sh backend regex matches FA2/FA3/FA4/ROCM_AITER_FA/ROCM_AITER_UNIFIED_ATTN/ROCM_ATTN
+    rh_txt = (BENCH_DIR / "repro_redhat.sh").read_text(encoding="utf-8")
+    m_re = re.search(r'be\s*=\s*re\.search\(r"([^"]+)"', rh_txt)
+    assert m_re is not None, "backend regex not found in repro_redhat.sh"
+    be_pat = re.compile(m_re.group(1))
+    for backend_name in (
+        "FLASH_ATTN",
+        "FA2",
+        "FA3",
+        "FA4",
+        "FLASHINFER",
+        "TRITON_ATTN",
+        "ROCM_AITER_FA",
+        "ROCM_AITER_UNIFIED_ATTN",
+        "ROCM_ATTN",
+    ):
+        assert be_pat.search(f"Using {backend_name} backend") is not None, backend_name
+
+    # (b) repro_redhat.sh GPU probe checks torch.version.hip BEFORE sm_89/sm_90 (MI250X gfx90a != sm_90)
+    assert 'getattr(torch.version, "hip", None)' in rh_txt
+    probe_m = re.search(r"read -r GPU_COUNT GPU_SM GPU_IS_ROCM GPU_ARCH GPU_NAME < <\(python3 - <<'PY'\n(.*?)\nPY", rh_txt, re.S)
+    assert probe_m is not None
+    # Simulate AMD MI250X (gfx90a, capability (9, 0)) against repro_redhat.sh probe code
+    sim_code = (
+        "import sys, types\n"
+        "fake_torch = types.ModuleType('torch')\n"
+        "fake_torch.version = types.SimpleNamespace(hip='6.3.42131')\n"
+        "fake_torch.cuda = types.SimpleNamespace(\n"
+        "    is_available=lambda: True,\n"
+        "    device_count=lambda: 1,\n"
+        "    get_device_capability=lambda i: (9, 0),\n"
+        "    get_device_name=lambda i: 'AMD Instinct MI250X',\n"
+        "    get_device_properties=lambda i: types.SimpleNamespace(gcnArchName='gfx90a:sramecc+:xnack-'),\n"
+        ")\n"
+        "sys.modules['torch'] = fake_torch\n"
+        + probe_m.group(1)
+    )
+    p_sim = subprocess.run([sys.executable, "-c", sim_code], capture_output=True, text=True)
+    assert p_sim.returncode == 0, p_sim.stderr
+    parts = p_sim.stdout.strip().split()
+    assert parts[:4] == ["1", "0", "1", "gfx90a"], f"MI250X misclassified: {parts}"
+
+    # (c) run_box1_h100.sh rejects torch.version.hip != None even when capability is (9, 0)
+    b1_txt = (BOXES_DIR / "run_box1_h100.sh").read_text(encoding="utf-8")
+    assert 'assert getattr(torch.version, "hip", None) is None' in b1_txt
+    assert b1_txt.index('getattr(torch.version, "hip", None)') < b1_txt.index("assert (maj, min_) >= (8, 9)")
+
+    # (d) Dynamic platform FP8 max via torch.finfo(fp8_dt).max in repro_redhat + boxes 1-3
+    for sh_path in (
+        BENCH_DIR / "repro_redhat.sh",
+        BOXES_DIR / "run_box1_h100.sh",
+        BOXES_DIR / "run_box2_pro6000_70b.sh",
+        BOXES_DIR / "run_box3_pro6000_acc.sh",
+    ):
+        txt = sh_path.read_text(encoding="utf-8")
+        assert "torch.finfo(fp8_dt).max" in txt, f"{sh_path.name} missing dynamic finfo(fp8_dt).max"
+        assert "448.0" not in txt and "clamp(-448, 448)" not in txt, f"{sh_path.name} still hardcodes 448"
+
+    # (e) Dockerfile guards arm64/aarch64 and ROCm on INSTALL_VLLM_COMMIT=1 with ARG TARGETARCH
+    df = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
+    assert "ARG TARGETARCH" in df
+    assert '"${ARCH}" = "arm64"' in df and '"${ARCH}" = "aarch64"' in df
+    assert "/opt/rocm" in df and "vllm/vllm-openai-rocm" in df
+
+    # (f) pyproject.toml scopes nvidia-ml-py out of vendor-neutral [bench] into platform-marked [nvidia]
+    pp = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    opt_deps = pp["project"]["optional-dependencies"]
+    assert not any("nvidia-ml-py" in d for d in opt_deps["bench"]), opt_deps["bench"]
+    assert any("nvidia-ml-py" in d and "sys_platform" in d for d in opt_deps["nvidia"]), opt_deps["nvidia"]
+    assert any("amdsmi" in d and "sys_platform" in d for d in opt_deps["rocm"]), opt_deps["rocm"]
+
+

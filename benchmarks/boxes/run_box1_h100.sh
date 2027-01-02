@@ -104,6 +104,9 @@ log "Verifying Hopper sm_90 GPU..."
 "${PY_RH}" - <<'PY'
 import torch, gigakv, vllm
 assert torch.cuda.is_available(), "No CUDA GPU!"
+assert getattr(torch.version, "hip", None) is None, (
+    f"Expected NVIDIA CUDA GPU (Hopper sm_90), got AMD ROCm HIP {torch.version.hip} ({torch.cuda.get_device_name(0)})"
+)
 maj, min_ = torch.cuda.get_device_capability(0)
 name = torch.cuda.get_device_name(0)
 print(f"GPU={name} sm_{maj}{min_} torch={torch.__version__} vllm={vllm.__version__} gigakv={gigakv.__version__}")
@@ -224,9 +227,15 @@ def _kld5(use_fp8):
         return q, s
     kq, ks = _q(Ka, True)
     if use_fp8:
-        qsc = Qa.abs().amax(-1, keepdim=True).clamp_min(1e-8) / 448.0
-        q8 = (Qa / qsc).clamp(-448, 448).to(torch.float8_e4m3fn).float()
-        logits = (q8 @ kq.to(torch.float8_e4m3fn).float().transpose(-1, -2)) * qsc * ks.transpose(-1, -2) / math.sqrt(D)
+        fp8_dt = (
+            torch.float8_e4m3fnuz
+            if (getattr(torch.version, "hip", None) is not None and "gfx94" in getattr(torch.cuda.get_device_properties(0), "gcnArchName", "") and hasattr(torch, "float8_e4m3fnuz"))
+            else torch.float8_e4m3fn
+        )
+        fp8_max = float(torch.finfo(fp8_dt).max)
+        qsc = Qa.abs().amax(-1, keepdim=True).clamp_min(1e-8) / fp8_max
+        q8 = (Qa / qsc).clamp(-fp8_max, fp8_max).to(fp8_dt).float()
+        logits = (q8 @ kq.clamp(-fp8_max, fp8_max).to(fp8_dt).float().transpose(-1, -2)) * qsc * ks.transpose(-1, -2) / math.sqrt(D)
     else:
         logits = (Qa @ (kq * ks).transpose(-1, -2)) / math.sqrt(D)
     p = torch.softmax(logits, dim=-1).clamp_min(1e-9)
@@ -482,8 +491,14 @@ docs = [ids[i * 8192 : (i + 1) * 8192] for i in range(min(5, len(ids) // 8192))]
 mdl = AutoModelForCausalLM.from_pretrained(model_id, torch_dtype=torch.bfloat16, device_map="auto").eval()
 
 def _fp8(x):
-    sc = x.abs().amax(-1, keepdim=True).clamp_min(1e-8) / 448.0
-    return ((x / sc).clamp(-448, 448).to(torch.float8_e4m3fn).float() * sc.float()).to(x.dtype)
+    fp8_dt = (
+        torch.float8_e4m3fnuz
+        if (getattr(torch.version, "hip", None) is not None and "gfx94" in getattr(torch.cuda.get_device_properties(0), "gcnArchName", "") and hasattr(torch, "float8_e4m3fnuz"))
+        else torch.float8_e4m3fn
+    )
+    fp8_max = float(torch.finfo(fp8_dt).max)
+    sc = x.abs().amax(-1, keepdim=True).clamp_min(1e-8) / fp8_max
+    return ((x / sc).clamp(-fp8_max, fp8_max).to(fp8_dt).float() * sc.float()).to(x.dtype)
 
 def _extract(pkv, n):
     if hasattr(pkv, "layers"):

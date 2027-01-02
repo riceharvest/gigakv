@@ -258,8 +258,14 @@ docs = [ids[i * 8192 : (i + 1) * 8192] for i in range(min(10, len(ids) // 8192))
 mdl = AutoModelForCausalLM.from_pretrained(model_id, torch_dtype=torch.bfloat16, device_map="auto").eval()
 
 def _fp8(x):
-    sc = x.abs().amax(-1, keepdim=True).clamp_min(1e-8) / 448.0
-    return ((x / sc).clamp(-448, 448).to(torch.float8_e4m3fn).float() * sc.float()).to(x.dtype)
+    fp8_dt = (
+        torch.float8_e4m3fnuz
+        if (getattr(torch.version, "hip", None) is not None and "gfx94" in getattr(torch.cuda.get_device_properties(0), "gcnArchName", "") and hasattr(torch, "float8_e4m3fnuz"))
+        else torch.float8_e4m3fn
+    )
+    fp8_max = float(torch.finfo(fp8_dt).max)
+    sc = x.abs().amax(-1, keepdim=True).clamp_min(1e-8) / fp8_max
+    return ((x / sc).clamp(-fp8_max, fp8_max).to(fp8_dt).float() * sc.float()).to(x.dtype)
 
 def _extract(pkv, n):
     if hasattr(pkv, "layers"):

@@ -125,21 +125,29 @@ detect_hardware() {
     GPU_COUNT="${TP_OVERRIDE:-1}"
     GPU_NAME="DRY_RUN_H100_80GB"
     GPU_SM="90"
+    GPU_IS_ROCM="0"
+    GPU_ARCH="sm_90"
     return
   fi
-  read -r GPU_COUNT GPU_SM GPU_NAME < <(python3 - <<'PY'
+  read -r GPU_COUNT GPU_SM GPU_IS_ROCM GPU_ARCH GPU_NAME < <(python3 - <<'PY'
 import sys
 try:
     import torch
     if not torch.cuda.is_available():
-        print("0 0 NO_CUDA")
+        print("0 0 0 NO_CUDA NO_CUDA")
         sys.exit(0)
     n = torch.cuda.device_count()
+    is_rocm = getattr(torch.version, "hip", None) is not None
     maj, min_ = torch.cuda.get_device_capability(0)
     name = torch.cuda.get_device_name(0).replace(" ", "_")
-    print(f"{n} {maj}{min_} {name}")
+    if is_rocm:
+        props = torch.cuda.get_device_properties(0)
+        gcn = (getattr(props, "gcnArchName", "") or f"gfx{maj}{min_}").split(":")[0]
+        print(f"{n} 0 1 {gcn} {name}")
+    else:
+        print(f"{n} {maj}{min_} 0 sm_{maj}{min_} {name}")
 except Exception as exc:
-    print(f"0 0 ERR_{type(exc).__name__}")
+    print(f"0 0 0 ERR ERR_{type(exc).__name__}")
 PY
   )
   GPU_NAME="${GPU_NAME//_/ }"
@@ -191,18 +199,30 @@ cleanup_active_server() {
 }
 trap cleanup_active_server EXIT
 
-log "Hardware: ${GPU_COUNT}x ${GPU_NAME} (sm_${GPU_SM}) | TP=${TP} | gpu_mem=${GPU_MEM}"
+log "Hardware: ${GPU_COUNT}x ${GPU_NAME} (${GPU_ARCH}) | TP=${TP} | gpu_mem=${GPU_MEM}"
 log "Track: ${VLLM_TAG} | Models: ${MODELS[*]} | Arms: ${ARMS[*]} | Out: ${OUT_DIR}"
 
-if [[ "${DRY_RUN}" != "1" && "${GPU_SM}" != "90" ]]; then
-  if (( GPU_SM < 89 )); then
-    log "ERROR: Detected sm_${GPU_SM} (${GPU_NAME}) which LACKS native FP8 Tensor Cores (T4/A100 cannot run native FP8-MMA!)."
-    if [[ "${ALLOW_NON_SM90}" != "1" ]]; then
-      log "Aborting to protect benchmark integrity. Pick an H100 (sm_90) or pass --allow-non-sm90 / --l4-debug."
-      exit 1
+if [[ "${DRY_RUN}" != "1" ]]; then
+  if [[ "${GPU_IS_ROCM}" == "1" ]]; then
+    if [[ "${GPU_ARCH}" == gfx94* || "${GPU_ARCH}" == gfx95* ]]; then
+      log "NOTICE: Detected AMD ROCm ${GPU_ARCH} (${GPU_NAME}) instead of NVIDIA Hopper sm_90 (native FP8 supported via ROCm)."
+    else
+      log "ERROR: Detected AMD ROCm ${GPU_ARCH} (${GPU_NAME}) which LACKS native FP8 Matrix Cores (MI250X gfx90a cannot run native FP8-MMA!)."
+      if [[ "${ALLOW_NON_SM90}" != "1" ]]; then
+        log "Aborting to protect benchmark integrity. Pick an H100 (sm_90) / CDNA3+ GPU or pass --allow-non-sm90."
+        exit 1
+      fi
     fi
-  else
-    log "NOTICE: Detected sm_${GPU_SM} (${GPU_NAME}) instead of Hopper sm_90 (native FP8 supported, non-H100 architecture)."
+  elif [[ "${GPU_SM}" != "90" ]]; then
+    if (( GPU_SM < 89 )); then
+      log "ERROR: Detected sm_${GPU_SM} (${GPU_NAME}) which LACKS native FP8 Tensor Cores (T4/A100 cannot run native FP8-MMA!)."
+      if [[ "${ALLOW_NON_SM90}" != "1" ]]; then
+        log "Aborting to protect benchmark integrity. Pick an H100 (sm_90) or pass --allow-non-sm90 / --l4-debug."
+        exit 1
+      fi
+    else
+      log "NOTICE: Detected sm_${GPU_SM} (${GPU_NAME}) instead of Hopper sm_90 (native FP8 supported, non-H100 architecture)."
+    fi
   fi
 fi
 
@@ -282,11 +302,11 @@ run_stage0() {
   done
 
   # 3) Run real absorb_value_rotation_into_model() parity + rotated-space 5b5b FP8-MMA vs FP16-MMA KLD ablation
-  python3 - "${probe_hf_id}" "${probe_dir}" "${st0_json}" "${GPU_NAME}" "${GPU_SM}" "${L4_DEBUG_MODE}" <<'PY'
+  python3 - "${probe_hf_id}" "${probe_dir}" "${st0_json}" "${GPU_NAME}" "${GPU_ARCH}" "${L4_DEBUG_MODE}" <<'PY'
 import copy, json, os, re, sys
 from pathlib import Path
 
-model_id, probe_dir_s, out_json_s, gpu_name, gpu_sm, l4_flag = sys.argv[1:7]
+model_id, probe_dir_s, out_json_s, gpu_name, gpu_arch, l4_flag = sys.argv[1:7]
 probe_dir = Path(probe_dir_s)
 
 def parse_startup(log_path: Path) -> dict:
@@ -295,7 +315,7 @@ def parse_startup(log_path: Path) -> dict:
     toks = re.search(r"GPU KV cache size:\s*([\d,]+)\s*tokens", txt)
     conc = re.search(r"Maximum concurrency[^:]*:\s*([\d.]+)x", txt)
     cg = bool(re.search(r"Capturing CUDA graphs|Graph capturing finished", txt, re.I))
-    be = re.search(r"(FLASH_ATTN|FA3|FLASHINFER|TRITON_ATTN)", txt)
+    be = re.search(r"(FLASH_ATTN|FA[234]|FLASHINFER|TRITON_ATTN|ROCM_AITER_UNIFIED_ATTN|ROCM_AITER_FA|ROCM_ATTN)", txt)
     return {
         "gpu_blocks": int(blocks.group(1).replace(",", "")) if blocks else None,
         "kv_capacity_tokens": int(toks.group(1).replace(",", "")) if toks else None,
@@ -399,6 +419,13 @@ def _read_tpot_ms(lat_path: Path) -> float | None:
 tpot_fp16 = _read_tpot_ms(probe_dir / "ablation_5b5b_fp16_mma_lat.json")
 tpot_fp8 = _read_tpot_ms(probe_dir / "ablation_5b5b_fp8_mma_lat.json")
 
+def _platform_fp8_dtype():
+    if getattr(torch.version, "hip", None) is not None and torch.cuda.is_available():
+        gcn = getattr(torch.cuda.get_device_properties(0), "gcnArchName", "")
+        if "gfx94" in gcn and hasattr(torch, "float8_e4m3fnuz"):
+            return torch.float8_e4m3fnuz
+    return torch.float8_e4m3fn
+
 def _sim_rotated_5b_attn(Q_r: torch.Tensor, K_r: torch.Tensor, V_r: torch.Tensor, use_fp8_mma: bool):
     os.environ["GIGAKV_5B_FP8_MMA"] = "1" if use_fp8_mma else "0"
     cb, thr = get_lloyd_max_codebook(5, K_r.device)
@@ -415,14 +442,16 @@ def _sim_rotated_5b_attn(Q_r: torch.Tensor, K_r: torch.Tensor, V_r: torch.Tensor
     kq, ks = _quant(K_r, proj_exact=True)
     vq, vs = _quant(V_r, proj_exact=False)
     if use_fp8_mma:
-        q_sc = Q_r.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8) / 448.0
-        q_fp8 = (Q_r / q_sc).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).float()
-        k_fp8 = kq.to(torch.float8_e4m3fn).float()
-        v_fp8 = vq.to(torch.float8_e4m3fn).float()
+        fp8_dt = _platform_fp8_dtype()
+        fp8_max = float(torch.finfo(fp8_dt).max)
+        q_sc = Q_r.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8) / fp8_max
+        q_fp8 = (Q_r / q_sc).clamp(-fp8_max, fp8_max).to(fp8_dt).float()
+        k_fp8 = kq.clamp(-fp8_max, fp8_max).to(fp8_dt).float()
+        v_fp8 = vq.clamp(-fp8_max, fp8_max).to(fp8_dt).float()
         logits = torch.matmul(q_fp8, k_fp8.transpose(-1, -2)) * q_sc * ks.transpose(-1, -2) / (D ** 0.5)
         probs = torch.softmax(logits, dim=-1)
-        p_sc = probs.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8) / 448.0
-        p_fp8 = (probs / p_sc).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).float()
+        p_sc = probs.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8) / fp8_max
+        p_fp8 = (probs / p_sc).clamp(-fp8_max, fp8_max).to(fp8_dt).float()
         out = torch.matmul(p_fp8 * vs.transpose(-1, -2), v_fp8) * p_sc
     else:
         logits = torch.matmul(Q_r, (kq * ks).transpose(-1, -2)) / (D ** 0.5)
@@ -461,7 +490,7 @@ payload = {
     "l4_debug_mode": l4_flag == "1",
     "meta": {
         "gpu_model": gpu_name,
-        "gpu_sm": f"sm_{gpu_sm}",
+        "gpu_sm": gpu_arch,
         "vllm_version_redhat": getattr(vllm, "__version__", "unknown"),
         "fp8_attn_backend": probes["fp8"]["attn_backend"],
         "cuda_graphs_status": "ON (verified in startup logs)",
@@ -931,11 +960,20 @@ if overwrite or not all(k in state["kld_8k"] for k in ("fp8", "giga_5b5b", "giga
     mdl = AutoModelForCausalLM.from_pretrained(kld_model_id, torch_dtype=torch.bfloat16, device_map="auto")
     mdl.eval()
 
+    def _platform_fp8_dtype():
+        if getattr(torch.version, "hip", None) is not None and torch.cuda.is_available():
+            gcn = getattr(torch.cuda.get_device_properties(0), "gcnArchName", "")
+            if "gfx94" in gcn and hasattr(torch, "float8_e4m3fnuz"):
+                return torch.float8_e4m3fnuz
+        return torch.float8_e4m3fn
+
     def _per_token_fp8_roundtrip(x: torch.Tensor) -> torch.Tensor:
-        # Honest dynamic per-token, per-head E4M3FN scaling (max_abs / 448.0)
+        # Honest dynamic per-token, per-head platform FP8 scaling (max_abs / finfo(fp8_dt).max)
+        fp8_dt = _platform_fp8_dtype()
+        fp8_max = float(torch.finfo(fp8_dt).max)
         amax = x.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8)
-        scale = amax / 448.0
-        q = (x / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+        scale = amax / fp8_max
+        q = (x / scale).clamp(-fp8_max, fp8_max).to(fp8_dt)
         return (q.to(torch.float32) * scale.to(torch.float32)).to(x.dtype)
 
     def _extract_prefix_kv(pkv, prefix_len: int):
