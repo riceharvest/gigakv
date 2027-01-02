@@ -1873,7 +1873,10 @@ def test_wave4_inference_mode_noncontig_blk0_dbo_split_write_and_contracts(monke
         num_actual_tokens=4, max_query_len=4, max_seq_len=4, is_prefill=True,
         positions=torch.tensor([0, 0, 1, 2], device=dev, dtype=torch.int64),
     )
-    assert impl._resolve_dual_band_carrier(lay_db, meta=m_bad_pos, require_meta_contiguous=True) is None
+    # #282 P0-5 + #371 P1-6: once a layer has stored stripped KV (`_mkv_stored_stripped=True`),
+    # a mixed contiguous+non-contiguous batch keeps Dual-Band add-back active (never returning
+    # None and corrupting stripped history) and never sets `_mkv_dual_band_tainted`.
+    assert impl._resolve_dual_band_carrier(lay_db, meta=m_bad_pos, require_meta_contiguous=True) is not None
     assert not getattr(lay_db, "_mkv_dual_band_tainted", False)
     m_good_dec = vab.ManifoldMetadata(
         seq_lens=torch.tensor([65], device=dev, dtype=torch.int32),
@@ -1884,6 +1887,12 @@ def test_wave4_inference_mode_noncontig_blk0_dbo_split_write_and_contracts(monke
         positions=torch.tensor([64], device=dev, dtype=torch.int64),
     )
     assert impl._resolve_dual_band_carrier(lay_db, meta=m_good_dec, require_meta_contiguous=True) is not None
+    # Before any stripped KV is stored (`_mkv_stored_stripped=False`), non-contiguous positions
+    # still fail-closed and taint the layer cleanly.
+    lay_db_un = nn.Module()
+    impl.attach_dual_band_carrier(lay_db_un, c_db)
+    assert impl._resolve_dual_band_carrier(lay_db_un, meta=m_bad_pos, require_meta_contiguous=True) is None
+    assert getattr(lay_db_un, "_mkv_dual_band_tainted", False) is True
 
     # #265 P0-1: sync_sidecars_on_block_copy & invalidate_sidecars_on_block_zero
     lay_cow = nn.Module()
@@ -2406,3 +2415,221 @@ def test_wave5_split_write_bp_and_local_tail_inline_sink_cow_and_overlap_alias(m
     ref_out = impl_ov.forward(lay_ov, q_ov_copy, k16, v16, kv_ov, m_ov)
     got_out = impl_ov.forward(lay_ov, q_ov, k16, v16, kv_ov, m_ov, output=out_ov)
     assert float((got_out - ref_out).abs().max().item()) == 0.0, "Partial-storage-overlap output corrupted query!"
+
+
+# ---------------------------------------------------------------------------
+# 18. Wave 6: BP-tail chunked-prefill causality (#367/#369/#371 P0), split-write
+#     uniform continuation cross-tenant leak (#371 P0-2), sleep/discard CG pointer
+#     stability (#370 P0-1), _tq_cached truthiness + CG in-place QK-norm + rope_layout
+#     (#367-#371), FP16 sink overflow clamp (#371 P1-4), CoW/zero block_stride +
+#     tracked-only nested controller eviction (#370/#371 P1-5)
+# ---------------------------------------------------------------------------
+def test_wave6_bp_chunked_causality_uniform_split_cg_sleep_qk_layout_fp16_sink_cow(monkeypatch):
+    dev = _need_cuda()
+    vab, fwd_ctx, cfg_box, Spec = _load_vab(monkeypatch, decoupled=True)
+    Hq, Hk, D, bs = 8, 2, 128, 64
+    scale = D**-0.5
+    ss4 = slot_size(D, "giga_4b4b", block_size=bs)
+
+    # (a) #367/#369/#371 P0: use_bp_tail=True chunked prefill crossing sub-block boundary
+    #     (cached=80, q_len=100 -> kv_len=180) with HOSTILE +500/-500 future tokens [128..180)
+    #     MUST NOT leak future tokens into historical [64..80) on FA2 OR compressed prefill!
+    torch.manual_seed(601)
+    k_all = torch.randn((180, Hk, D), device=dev, dtype=torch.bfloat16) * 0.25
+    v_all = torch.randn((180, Hk, D), device=dev, dtype=torch.bfloat16) * 0.25
+    q_all = torch.randn((180, Hq, D), device=dev, dtype=torch.bfloat16) * 0.25
+    k_all[128:] = 500.0
+    v_all[128:] = -500.0
+    ref_pos80 = _fp64_attn(q_all[80:81], k_all[:81], v_all[:81], scale=scale)
+    for scratch_env in ("1", "0"):
+        monkeypatch.setenv("VLLM_MANIFOLD_USE_SCRATCH_PREFILL", scratch_env)
+        impl_bp = vab.ManifoldAttentionImpl(Hq, D, scale, num_kv_heads=Hk, kv_cache_dtype="giga_4b4b")
+        lay_bp = nn.Module()
+        kv_bp = _alloc_vllm_kv(8, Hk, bs, ss4, dev)
+        tbt_bp = torch.tensor([[4, 5, 6, 7]], device=dev, dtype=torch.int32)
+        m1 = vab.ManifoldMetadata(
+            seq_lens=torch.tensor([80], device=dev, dtype=torch.int32),
+            slot_mapping=torch.arange(80, device=dev, dtype=torch.int64),
+            block_table=torch.tensor([[0, 1, 2]], device=dev, dtype=torch.int32),
+            query_start_loc=torch.tensor([0, 80], device=dev, dtype=torch.int32),
+            num_actual_tokens=80, max_query_len=80, max_seq_len=80, is_prefill=True,
+            query_start_loc_cpu=torch.tensor([0, 80], dtype=torch.int32),
+            seq_lens_cpu=torch.tensor([80], dtype=torch.int32),
+            tail_blk_table=tbt_bp, use_local_tail=False,
+        )
+        fwd_ctx.attn_metadata = m1
+        impl_bp.do_kv_cache_update(lay_bp, k_all[:80].reshape(80, -1), v_all[:80].reshape(80, -1), kv_bp, m1.slot_mapping)
+        _ = impl_bp.forward(lay_bp, q_all[:80].reshape(80, -1), k_all[:80].reshape(80, -1), v_all[:80].reshape(80, -1), kv_bp, m1)
+        m2 = vab.ManifoldMetadata(
+            seq_lens=torch.tensor([180], device=dev, dtype=torch.int32),
+            slot_mapping=torch.arange(80, 180, device=dev, dtype=torch.int64),
+            block_table=torch.tensor([[0, 1, 2]], device=dev, dtype=torch.int32),
+            query_start_loc=torch.tensor([0, 100], device=dev, dtype=torch.int32),
+            num_actual_tokens=100, max_query_len=100, max_seq_len=180, is_prefill=True,
+            query_start_loc_cpu=torch.tensor([0, 100], dtype=torch.int32),
+            seq_lens_cpu=torch.tensor([180], dtype=torch.int32),
+            tail_blk_table=tbt_bp, use_local_tail=False,
+        )
+        fwd_ctx.attn_metadata = m2
+        impl_bp.do_kv_cache_update(lay_bp, k_all[80:].reshape(100, -1), v_all[80:].reshape(100, -1), kv_bp, m2.slot_mapping)
+        out2 = impl_bp.forward(lay_bp, q_all[80:].reshape(100, -1), k_all[80:].reshape(100, -1), v_all[80:].reshape(100, -1), kv_bp, m2)
+        fwd_ctx.attn_metadata = None
+        assert _cos_sim(out2[:1].view(1, Hq, D), ref_pos80) > 0.99, (
+            f"BP-tail chunked prefill (scratch={scratch_env}) leaked future +500/-500 tokens into history!"
+        )
+    monkeypatch.delenv("VLLM_MANIFOLD_USE_SCRATCH_PREFILL", raising=False)
+
+    # (b) #371 P0-2: Split-write uniform continuation prefill (u_qlen=4, has_spec_decode=False,
+    #     use_local_tail=True) with recycled Tenant A poison (+500) in slot 1 MUST NOT leak!
+    torch.manual_seed(602)
+    k_u = torch.randn((69, Hk, D), device=dev, dtype=torch.bfloat16) * 0.25
+    v_u = torch.randn((69, Hk, D), device=dev, dtype=torch.bfloat16) * 0.25
+    q_u = torch.randn((69, Hq, D), device=dev, dtype=torch.bfloat16) * 0.25
+    impl_u = vab.ManifoldAttentionImpl(Hq, D, scale, num_kv_heads=Hk, kv_cache_dtype="giga_4b4b")
+    lay_u = nn.Module()
+    kv_u = _alloc_vllm_kv(4, Hk, bs, ss4, dev)
+    impl_u._ensure_on_device(lay_u, dev, num_blocks=4, use_local_tail=True, local_tail_cap=4, active_dtype=torch.bfloat16)
+    manifold_store(k_u[:64], v_u[:64], kv_u.transpose(1, 2), torch.arange(64, device=dev, dtype=torch.int64), lay_u._tq_PiT, impl_u.preset)
+    lay_u._mkv_local_tail_kv[1].fill_(500.0)  # Stale Tenant A poison in recycled slot 1!
+    m_u = vab.ManifoldMetadata(
+        seq_lens=torch.tensor([68], device=dev, dtype=torch.int32),
+        slot_mapping=torch.arange(64, 68, device=dev, dtype=torch.int64),
+        block_table=torch.tensor([[0, 1]], device=dev, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 4], device=dev, dtype=torch.int32),
+        num_actual_tokens=4, max_query_len=4, max_seq_len=68, is_prefill=True,
+        query_start_loc_cpu=torch.tensor([0, 4], dtype=torch.int32),
+        seq_lens_cpu=torch.tensor([68], dtype=torch.int32),
+        uniform_query_len=4, has_spec_decode=False,
+        tail_blk_table=torch.tensor([[1, 0]], device=dev, dtype=torch.int32),
+        use_local_tail=True, local_tail_cap=4,
+    )
+    fwd_ctx.attn_metadata = m_u
+    impl_u.do_kv_cache_update(lay_u, k_u[64:68].reshape(4, -1), v_u[64:68].reshape(4, -1), kv_u, m_u.slot_mapping)
+    out_u = impl_u.forward(lay_u, q_u[64:68].reshape(4, -1), None, None, kv_u, m_u)
+    assert _cos_sim(out_u.view(4, Hq, D), _fp64_attn(q_u[64:68], k_u[:68], v_u[:68], scale=scale)) > 0.99
+    # Follow-up decode step (seq_len=69) MUST also read Tenant B's fresh slot 1, zero Tenant A leak!
+    m_u2 = vab.ManifoldMetadata(
+        seq_lens=torch.tensor([69], device=dev, dtype=torch.int32),
+        slot_mapping=torch.tensor([68], device=dev, dtype=torch.int64),
+        block_table=torch.tensor([[0, 1]], device=dev, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 1], device=dev, dtype=torch.int32),
+        num_actual_tokens=1, max_query_len=1, max_seq_len=69, is_prefill=False,
+        num_decodes=1, num_decode_tokens=1,
+        tail_blk_table=torch.tensor([[1, 0]], device=dev, dtype=torch.int32),
+        use_local_tail=True, local_tail_cap=4,
+    )
+    fwd_ctx.attn_metadata = m_u2
+    impl_u.do_kv_cache_update(lay_u, k_u[68:69].reshape(1, -1), v_u[68:69].reshape(1, -1), kv_u, m_u2.slot_mapping)
+    out_u2 = impl_u.forward(lay_u, q_u[68:69].reshape(1, -1), None, None, kv_u, m_u2)
+    fwd_ctx.attn_metadata = None
+    assert _cos_sim(out_u2.view(1, Hq, D), _fp64_attn(q_u[68:69], k_u[:69], v_u[:69], scale=scale)) > 0.99
+    # Owning layer calling forward(q, None, None) WITHOUT do_kv_cache_update MUST NOT read poisoned slot 1!
+    lay_u._mkv_local_tail_kv[1].fill_(500.0)
+    m_u_nod = vab.ManifoldMetadata(
+        seq_lens=torch.tensor([68], device=dev, dtype=torch.int32),
+        slot_mapping=torch.arange(64, 68, device=dev, dtype=torch.int64),
+        block_table=torch.tensor([[0, 1]], device=dev, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 4], device=dev, dtype=torch.int32),
+        num_actual_tokens=4, max_query_len=4, max_seq_len=68, is_prefill=True,
+        query_start_loc_cpu=torch.tensor([0, 4], dtype=torch.int32),
+        seq_lens_cpu=torch.tensor([68], dtype=torch.int32),
+        uniform_query_len=4, has_spec_decode=False,
+        tail_blk_table=torch.tensor([[1, 0]], device=dev, dtype=torch.int32),
+        use_local_tail=True, local_tail_cap=4,
+    )
+    out_u_nod = impl_u.forward(lay_u, q_u[64:68].reshape(4, -1), None, None, kv_u, m_u_nod)
+    assert _cos_sim(out_u_nod.view(4, Hq, D), _fp64_attn(q_u[64:68], k_u[:68], v_u[:68], scale=scale)) > 0.99
+
+    # (c) #370 P0-1 + #367-#371 P0/P1: sleep/discard preserve_cg_ptrs=True keeps standalone GPU
+    #     pointers intact, _tq_cached=False triggers rebuild (in-place when cg_locked!), and
+    #     _mkv_qk_norm_rope_layout=(active_pairs, rope_dim_offset) is forwarded to compute_postrope_cs_precond!
+    impl_qk = vab.ManifoldAttentionImpl(Hq, D, scale, num_kv_heads=Hk, kv_cache_dtype="giga_4b4b")
+    lay_qk = nn.Module()
+    kw1 = torch.linspace(0.5, 2.5, D, device=dev, dtype=torch.float32)
+    qw1 = torch.linspace(2.5, 0.5, D, device=dev, dtype=torch.float32)
+    lay_qk._mkv_qk_norm = (kw1, qw1, D, True)
+    lay_qk._mkv_qk_norm_rope_layout = (16, 32)
+    impl_qk._ensure_on_device(lay_qk, dev, num_blocks=8, use_anchor_page_16=True, active_dtype=torch.bfloat16)
+    d_q_exp, d_k_exp = vllm_ops.compute_postrope_cs_precond(
+        kw1, qw1, D, is_neox_style=True, active_pairs=16, rope_dim_offset=32
+    )
+    d_q_def, d_k_def = vllm_ops.compute_postrope_cs_precond(kw1, qw1, D, is_neox_style=True)
+    assert not torch.allclose(d_k_exp, d_k_def)
+    assert torch.allclose(lay_qk._mkv_R_k, d_k_exp.unsqueeze(1) * lay_qk._tq_PiT, atol=1e-5)
+    # Lock live FULL CG pointers and verify BOTH sleep(level=2) preserve_cg_ptrs AND RLHF _tq_cached=False!
+    lay_qk._mkv_cg_locked = True
+    lay_qk._mkv_anchor_dc_slab[0].fill_(7.5)
+    ptrs_before = (
+        lay_qk._mkv_anchor_dc_slab.data_ptr(),
+        lay_qk._tq_PiT.data_ptr(),
+        lay_qk._mkv_R_k.data_ptr(),
+        lay_qk._mkv_R_q.data_ptr(),
+        lay_qk._mkv_R_k_bf16.data_ptr(),
+        lay_qk._mkv_sink_k.data_ptr(),
+        lay_qk._mkv_blk_to_sink.data_ptr(),
+    )
+    vab.reset_sidecars_for_cache_reset(
+        [lay_qk], zero_gpu_tensors=True, drop_p16_alias=True, clear_device_caches_flag=True, preserve_cg_ptrs=True
+    )
+    assert lay_qk._mkv_anchor_dc_slab is not None and lay_qk._mkv_anchor_dc_slab.data_ptr() == ptrs_before[0]
+    assert float(lay_qk._mkv_anchor_dc_slab[0].abs().max().item()) == 0.0
+    # RLHF updates QK-norm weights and sets _tq_cached = False (truthiness check!)
+    kw2 = torch.linspace(3.0, 0.25, D, device=dev, dtype=torch.float32)
+    qw2 = torch.linspace(0.25, 3.0, D, device=dev, dtype=torch.float32)
+    lay_qk._mkv_qk_norm = (kw2, qw2, D, True)
+    lay_qk._tq_cached = False
+    lay_qk._mkv_ready_sig = None
+    impl_qk._ensure_on_device(lay_qk, dev, num_blocks=8, use_anchor_page_16=True, active_dtype=torch.bfloat16)
+    d_q2, d_k2 = vllm_ops.compute_postrope_cs_precond(
+        kw2, qw2, D, is_neox_style=True, active_pairs=16, rope_dim_offset=32
+    )
+    assert torch.allclose(lay_qk._mkv_R_k, d_k2.unsqueeze(1) * lay_qk._tq_PiT, atol=1e-5), "RLHF _tq_cached=False left stale _mkv_R_k!"
+    assert (
+        lay_qk._mkv_anchor_dc_slab.data_ptr(),
+        lay_qk._tq_PiT.data_ptr(),
+        lay_qk._mkv_R_k.data_ptr(),
+        lay_qk._mkv_R_q.data_ptr(),
+        lay_qk._mkv_R_k_bf16.data_ptr(),
+        lay_qk._mkv_sink_k.data_ptr(),
+        lay_qk._mkv_blk_to_sink.data_ptr(),
+    ) == ptrs_before, "Live FULL CG tensor pointers reallocated (GPU UAF hazard)!"
+
+    # (d) #371 P1-4: _save_exact_sinks_batch clamps FP16 overflow (>65504) & NaN/Inf cleanly
+    lay_fp16 = nn.Module()
+    impl_fp16 = vab.ManifoldAttentionImpl(Hq, D, scale, num_kv_heads=Hk, kv_cache_dtype="giga_4b4b")
+    impl_fp16._ensure_on_device(lay_fp16, dev, num_blocks=4, active_dtype=torch.float16)
+    k_ext = torch.full((4, Hk, D), 50000.0, device=dev, dtype=torch.float16)
+    v_ext = torch.full((4, Hk, D), -50000.0, device=dev, dtype=torch.float16)
+    k_ext[1, 0, 0] = float("nan")
+    v_ext[2, 0, 0] = float("inf")
+    impl_fp16._save_exact_sinks_batch(lay_fp16, [(0, 0, 4, 0)], k_ext, v_ext, num_blocks=4)
+    assert torch.isfinite(lay_fp16._mkv_sink_k).all() and torch.isfinite(lay_fp16._mkv_sink_v).all()
+    assert float(lay_fp16._mkv_sink_k.abs().max().item()) <= 65504.0
+    assert float(lay_fp16._mkv_sink_v.abs().max().item()) <= 65504.0
+
+    # (e) #371 P1-5 + #370 P1-5: CoW & block-zero honor block_stride=2 AND evict tracked-only
+    #     ManifoldNestedDemotionController demoted tiers (even when not in ctrl._pages)!
+    lay_st = nn.Module()
+    lay_st.impl = impl_u
+    impl_u._ensure_on_device(lay_st, dev, num_blocks=16, use_anchor_page_16=True, active_dtype=torch.bfloat16)
+    ctrl_st = ManifoldNestedDemotionController(max_pages=16, device=dev)
+    lay_st._mkv_nested_controller = ctrl_st
+    ctrl_st.track_batch(
+        torch.tensor([[0, 1, 2, 3, 4, 5]], device=dev, dtype=torch.int32),
+        torch.tensor([6 * bs], device=dev, dtype=torch.int32),
+        bs,
+        num_blocks=16,
+    )
+    ctrl_st.demote_pages([2, 3, 4, 5], TIER_K2V2)
+    assert 4 not in ctrl_st._pages and ctrl_st.get_tier(4) == TIER_K2V2 and ctrl_st.num_demoted_pages == 4
+    lay_st._mkv_anchor_dc_slab[0].fill_(2.5)
+    lay_st._mkv_anchor_dc_slab[1].fill_(3.5)
+    # Manager block 0 -> 1 with block_stride=2 expands to kernel blocks (0->2, 1->3)
+    vab.sync_sidecars_on_block_copy([(0, 1)], layers=[lay_st], block_stride=2)
+    assert float((lay_st._mkv_anchor_dc_slab[2] - 2.5).abs().max().item()) < 1e-3
+    assert float((lay_st._mkv_anchor_dc_slab[3] - 3.5).abs().max().item()) < 1e-3
+    assert ctrl_st.get_tier(2) == TIER_K4V4 and ctrl_st.get_tier(3) == TIER_K4V4
+    # Manager block 2 with block_stride=2 expands to kernel blocks (4, 5)
+    vab.invalidate_sidecars_on_block_zero([2], layers=[lay_st], block_stride=2)
+    assert ctrl_st.get_tier(4) == TIER_K4V4 and ctrl_st.get_tier(5) == TIER_K4V4
+    assert ctrl_st.num_demoted_pages == 0
