@@ -2936,13 +2936,14 @@ def _install_worker_lifecycle_hooks() -> None:
             pass
 
     # Hook CudaGraphManager.release_graphs & (Breakable)CUDAGraphWrapper.clear_all_graphs
-    # so profile_cudagraph_memory() & Elastic EP unlock _mkv_cg_locked (#335 P0-2).
+    # so profile_cudagraph_memory() & Elastic EP unlock _mkv_cg_locked (#335 P0-2, #345).
     for cg_mod_path, cg_cls_name, cg_meth in (
         ("vllm.v1.worker.gpu.cudagraph_utils", "CudaGraphManager", "release_graphs"),
         ("vllm.v1.worker.gpu.cudagraph_utils", "CUDAGraphWrapper", "clear_all_graphs"),
         ("vllm.v1.worker.gpu.cudagraph_utils", "BreakableCUDAGraphWrapper", "clear_all_graphs"),
         ("vllm.compilation.cuda_graph", "CUDAGraphWrapper", "clear_all_graphs"),
         ("vllm.compilation.cuda_graph", "BreakableCUDAGraphWrapper", "clear_all_graphs"),
+        ("vllm.compilation.breakable_cudagraph", "BreakableCUDAGraphWrapper", "clear_all_graphs"),
     ):
         try:
             cg_mod = importlib.import_module(cg_mod_path)
@@ -2951,14 +2952,14 @@ def _install_worker_lifecycle_hooks() -> None:
             continue
         if cg_cls is None or cg_cls.__dict__.get("_mkv_cg_unlock_patched", False):
             continue
-        orig_cg_m = getattr(cg_cls, cg_meth, None)
-        if not callable(orig_cg_m):
+        raw_attr = inspect.getattr_static(cg_cls, cg_meth, None)
+        if raw_attr is None:
             continue
 
-        def _make_cg_unlock(_orig):
+        def _make_cg_unlock_fn(_fn):
             def _wrapped_cg(*args, **kwargs):
                 try:
-                    return _orig(*args, **kwargs)
+                    return _fn(*args, **kwargs)
                 finally:
                     try:
                         _vab = _get_vllm_attn_backend()
@@ -2970,8 +2971,17 @@ def _install_worker_lifecycle_hooks() -> None:
 
             return _wrapped_cg
 
+        if isinstance(raw_attr, classmethod):
+            wrapped_desc: Any = classmethod(_make_cg_unlock_fn(raw_attr.__func__))
+        elif isinstance(raw_attr, staticmethod):
+            wrapped_desc = staticmethod(_make_cg_unlock_fn(raw_attr.__func__))
+        elif callable(raw_attr):
+            wrapped_desc = _make_cg_unlock_fn(raw_attr)
+        else:
+            continue
+
         try:
-            setattr(cg_cls, cg_meth, _make_cg_unlock(orig_cg_m))
+            setattr(cg_cls, cg_meth, wrapped_desc)
             cg_cls._mkv_cg_unlock_patched = True
         except Exception:  # noqa: BLE001
             pass
@@ -3801,11 +3811,16 @@ def _install_vllm_backend_and_hooks() -> List[str]:
             if n_rv_absorbed > 0:
                 # Persistent marker never cleared by _mkv_invalidating_load_weights so
                 # reload_weights() -> on_target_weights_replaced() always re-absorbs
-                # even after load_weights() clears absorbed_manifold_rv (#340 P0-1).
+                # even after load_weights() clears absorbed_manifold_rv (#340 P0-1, #345).
                 try:
                     model._mkv_rv_absorbed_ever = True
                 except Exception:  # noqa: BLE001
                     pass
+                if target_model is not model:
+                    try:
+                        target_model._mkv_rv_absorbed_ever = True
+                    except Exception:  # noqa: BLE001
+                        pass
                 for _, m_sub in target_model.named_modules():
                     if getattr(m_sub, "_mkv_absorbed_rv", None) is True:
                         try:

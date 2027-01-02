@@ -2332,24 +2332,33 @@ def test_wave5_all_plugin_codec_hopper_proofs(monkeypatch):
     assert bld._local_tail_free == [4, 3, 2, 1]
     assert bld._local_tail_dec_cache_r == 0 and bld._bp_tail_high_water == 0
 
-    # 5. #335 P0-2: CudaGraphManager.release_graphs, (Breakable)CUDAGraphWrapper.clear_all_graphs,
+    # 5. #335 P0-2 & #345: CudaGraphManager.release_graphs, (Breakable)CUDAGraphWrapper.clear_all_graphs
+    #    (preserving @classmethod descriptor on class/subclass/instance calls + vllm.compilation.breakable_cudagraph),
     #    and GPUModelRunner.profile_cudagraph_memory unlock CG workspaces
     cg_mod = types.ModuleType("vllm.v1.worker.gpu.cudagraph_utils")
+    seen_cls: list = []
     class _FakeCGMgr:
         def release_graphs(self):
             return "released"
     class _FakeCGWrap:
         @classmethod
         def clear_all_graphs(cls):
+            seen_cls.append(cls)
             return "cleared"
+    class _SubCGWrap(_FakeCGWrap):
+        pass
+    cg_mod.CudaGraphManager = _FakeCGMgr
+    cg_mod.CUDAGraphWrapper = _FakeCGWrap
+    monkeypatch.setitem(sys.modules, "vllm.v1.worker.gpu.cudagraph_utils", cg_mod)
+
+    bcg_mod = types.ModuleType("vllm.compilation.breakable_cudagraph")
     class _FakeBCGWrap:
         @classmethod
         def clear_all_graphs(cls):
+            seen_cls.append(cls)
             return "bcleared"
-    cg_mod.CudaGraphManager = _FakeCGMgr
-    cg_mod.CUDAGraphWrapper = _FakeCGWrap
-    cg_mod.BreakableCUDAGraphWrapper = _FakeBCGWrap
-    monkeypatch.setitem(sys.modules, "vllm.v1.worker.gpu.cudagraph_utils", cg_mod)
+    bcg_mod.BreakableCUDAGraphWrapper = _FakeBCGWrap
+    monkeypatch.setitem(sys.modules, "vllm.compilation.breakable_cudagraph", bcg_mod)
 
     mr_mod = types.ModuleType("vllm.v1.worker.gpu.model_runner")
     reabsorb_calls: list[int] = []
@@ -2379,10 +2388,14 @@ def test_wave5_all_plugin_codec_hopper_proofs(monkeypatch):
     unlock_hits.clear()
     _FakeCGMgr().release_graphs()
     _FakeCGWrap.clear_all_graphs()
+    _FakeCGWrap().clear_all_graphs()  # instance call on @classmethod!
+    _SubCGWrap.clear_all_graphs()     # subclass cls binding!
     _FakeBCGWrap.clear_all_graphs()
+    _FakeBCGWrap().clear_all_graphs()
     _FakeMR().profile_cudagraph_memory()
     _FakeMR()._teardown_profiling_state()
-    assert len(unlock_hits) == 5
+    assert len(unlock_hits) == 8
+    assert seen_cls == [_FakeCGWrap, _FakeCGWrap, _SubCGWrap, _FakeBCGWrap, _FakeBCGWrap]
 
     # 3-arg real vLLM V1 call via mr_mod by-value binding forwards arg 2 (copies), NOT kv_caches
     fake_copies = [(0, 5), (1, 6)]
