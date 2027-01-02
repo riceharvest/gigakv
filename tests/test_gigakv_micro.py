@@ -1952,8 +1952,9 @@ def test_class_c_d_e_kv_sharing_positional_fallback_and_gemma4_page_size(monkeyp
     class _FakePlatform:
         @classmethod
         def _align_heterogeneous_kv_block_size(cls, vllm_config, backend_cls):
-            probe = SimpleNamespace(num_head_slots=8, state_content_bytes=None, page_size_padded=None)
-            seen_hetero_bytes.append(int(backend_cls.customize_spec(probe).state_content_bytes))
+            assert backend_cls is _FakeGiga4B4B
+            probe = _FakeSpec(block_size=1, num_kv_heads=8, head_size=256)
+            seen_hetero_bytes.append(int(backend_cls.customize_spec(probe).page_size_bytes))
             return 64
 
     class _FakeAttentionGroup:
