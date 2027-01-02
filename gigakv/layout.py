@@ -71,6 +71,7 @@ Code packing
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import math
 from typing import Dict, Optional, Tuple
 
 import torch
@@ -715,8 +716,8 @@ class NestedLayoutConfig:
     def __post_init__(self) -> None:
         if self.head_dim < 8 or (self.head_dim & (self.head_dim - 1)) != 0:
             raise ValueError(f"head_dim must be a power of two >= 8, got {self.head_dim}")
-        if self.sub_block < 1 or (self.sub_block & (self.sub_block - 1)) != 0:
-            raise ValueError(f"sub_block must be a power of two, got {self.sub_block}")
+        if self.sub_block < 1:
+            raise ValueError(f"sub_block must be >= 1, got {self.sub_block}")
 
     @property
     def s4d_row_bytes(self) -> int:
@@ -913,13 +914,37 @@ def detect_nope_high_gain_sensitivity(
     """Compute the ManifoldKV v5 NoPE / High-Gain Erasure-Zeroing policy for a layer.
 
     ``gain_index = gamma^2 * (gqa_ratio / 8.0) * (128.0 / head_dim)``.
+    Non-finite inputs fail closed (``is_high_gain=True``) so NaN/Inf cannot silently
+    disable high-gain key protection.
     """
-    hd = max(1.0, float(head_dim))
+    raw_hd = float(head_dim)
     gamma = float(qk_scale_factor)
-    gqa = max(1.0, float(gqa_ratio))
-    is_nope = rope_theta is not None and float(rope_theta) == 0.0
-    gain_index = (gamma * gamma) * (gqa / 8.0) * (128.0 / hd)
-    is_high_gain = gain_index > float(high_gain_threshold)
+    raw_gqa = float(gqa_ratio)
+    thresh = float(high_gain_threshold)
+    rope_finite = (rope_theta is None) or math.isfinite(float(rope_theta))
+    is_nope = (
+        rope_theta is not None
+        and rope_finite
+        and float(rope_theta) == 0.0
+    )
+    inputs_finite = (
+        rope_finite
+        and math.isfinite(raw_hd)
+        and raw_hd > 0.0
+        and math.isfinite(gamma)
+        and gamma > 0.0
+        and math.isfinite(raw_gqa)
+        and raw_gqa > 0.0
+        and math.isfinite(thresh)
+    )
+    if not inputs_finite:
+        gain_index = float("inf")
+        is_high_gain = True
+    else:
+        hd = max(1.0, raw_hd)
+        gqa = max(1.0, raw_gqa)
+        gain_index = (gamma * gamma) * (gqa / 8.0) * (128.0 / hd)
+        is_high_gain = (not math.isfinite(gain_index)) or (gain_index > thresh)
     protect_keys = is_nope or is_high_gain
     return NoPEHighGainPolicy(
         is_nope=is_nope,

@@ -53,12 +53,22 @@ from typing import Any, Callable, Dict, List, Mapping, MutableMapping, Optional,
 import torch
 
 from .layout import PRESETS, ManifoldKVConfig
-from .vllm_backend import (
-    HAVE_VLLM,
-    ManifoldKVDTypeHandler,
-    handler_for,
-    page_geometry,
-)
+
+try:
+    HAVE_VLLM: bool = importlib.util.find_spec("vllm") is not None
+except (ImportError, ValueError):
+    HAVE_VLLM = False
+
+
+def _vllm_backend_mod() -> Any:
+    """Lazily import `.vllm_backend` so importing `gigakv.plugin` never eagerly imports vLLM."""
+    return importlib.import_module(f"{__package__}.vllm_backend")
+
+
+def __getattr__(name: str) -> Any:
+    if name in ("ManifoldKVDTypeHandler", "handler_for", "page_geometry"):
+        return getattr(_vllm_backend_mod(), name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 _LOG = logging.getLogger("manifold_kv")
 
@@ -130,6 +140,35 @@ def available_profiles() -> Tuple[str, ...]:
     return tuple(PROFILES)
 
 
+#: Env-var alias groups checked when `apply_profile(..., overwrite=False)` runs so
+#: profile defaults never override a user-supplied legacy alias (`MANIFOLD_KV`, etc.).
+_ENV_ALIAS_GROUPS: Tuple[Tuple[str, ...], ...] = (
+    ("GIGAKV_DTYPE", "GIGA_KV", "MANIFOLD_KV"),
+    ("GIGAKV_AUTO_ABSORB_RV", "VLLM_MANIFOLD_AUTO_ABSORB_RV"),
+    ("GIGAKV_PROFILE", "MANIFOLD_KV_PROFILE"),
+)
+
+_ALL_PROFILE_ENV_KEYS: frozenset[str] = frozenset(
+    k for _spec in PROFILES.values() for k in _spec["env"].keys()
+)
+
+
+def _alias_group_has_value(
+    env: Mapping[str, str], key: str
+) -> Optional[Tuple[str, str]]:
+    for grp in _ENV_ALIAS_GROUPS:
+        if key in grp:
+            for alias in grp:
+                val = env.get(alias)
+                if val is not None and str(val).strip() != "":
+                    return alias, str(val)
+            return None
+    val = env.get(key)
+    if val is not None and str(val).strip() != "":
+        return key, str(val)
+    return None
+
+
 def apply_profile(
     profile_name: str,
     *,
@@ -151,17 +190,33 @@ def apply_profile(
     spec = PROFILES[key]
     target_env: MutableMapping[str, str] = os.environ if environ is None else environ
     applied: Dict[str, str] = {}
+    if overwrite:
+        # Clear knobs belonging only to OTHER profiles so switching profiles
+        # (e.g. agent-parallel-longctx -> enterprise) leaves no stale flags behind.
+        for stale_k in _ALL_PROFILE_ENV_KEYS:
+            if stale_k not in spec["env"] and stale_k in target_env:
+                del target_env[stale_k]
+        target_env.pop("GIGA_KV", None)
+        target_env["GIGAKV_PROFILE"] = key
+        if "MANIFOLD_KV_PROFILE" in target_env:
+            target_env["MANIFOLD_KV_PROFILE"] = key
     for k, v in spec["env"].items():
-        if overwrite or k not in target_env:
+        if overwrite:
             target_env[k] = str(v)
             applied[k] = str(v)
         else:
-            applied[k] = str(target_env[k])
+            existing = _alias_group_has_value(target_env, k)
+            if existing is None:
+                target_env[k] = str(v)
+                applied[k] = str(v)
+            else:
+                applied[k] = existing[1]
     dtype = str(spec["kv_cache_dtype"])
     if kv_cache_dtype_override is not None:
         dtype = preset_name_for_dtype(kv_cache_dtype_override)
         target_env[DTYPE_ENV_VAR] = dtype
         applied[DTYPE_ENV_VAR] = dtype
+        target_env.pop("GIGA_KV", None)
         if "GIGAKV_DTYPE" in spec["env"] or "GIGAKV_DTYPE" in target_env:
             target_env["GIGAKV_DTYPE"] = dtype
             applied["GIGAKV_DTYPE"] = dtype
@@ -319,6 +374,7 @@ _HOOK_PROBE_PATHS: Tuple[str, ...] = (
 
 #: Modules that may hold `STR_DTYPE_TO_TORCH_DTYPE` for the fallback path.
 _STR_DTYPE_MAP_PATHS: Tuple[str, ...] = (
+    "vllm.utils.torch_utils",
     "vllm.utils",
     "vllm.config.cache",
 )
@@ -368,8 +424,13 @@ def is_manifold_dtype(dtype: str) -> bool:
 
 
 def supported_dtypes() -> Tuple[str, ...]:
-    """Every `kv_cache_dtype` string this package registers, in preset order."""
+    """Every `kv_cache_dtype` string this package declares, in preset order."""
     return tuple(PRESETS)
+
+
+def servable_dtypes() -> Tuple[str, ...]:
+    """Every `kv_cache_dtype` backed by a live out-of-tree vLLM attention backend."""
+    return tuple(_BACKEND_ENUM_MAP)
 
 
 def config_for_dtype(dtype: str) -> ManifoldKVConfig:
@@ -389,18 +450,19 @@ def preset_name_for_dtype(dtype: str) -> str:
     return normalize_dtype(dtype)
 
 
-def handler_for_dtype(dtype: str) -> ManifoldKVDTypeHandler:
+def handler_for_dtype(dtype: str) -> Any:
     """Handler object for `dtype`; usable with no vLLM installed."""
-    return handler_for(normalize_dtype(dtype))
+    return _vllm_backend_mod().handler_for(normalize_dtype(dtype))
 
 
-def handlers() -> Dict[str, ManifoldKVDTypeHandler]:
+def handlers() -> Dict[str, Any]:
     """The local registry: one handler per preset, keyed by canonical dtype string.
 
     This is what the plugin would hand to vLLM.  It is populated regardless of
     whether vLLM is importable, so byte accounting stays testable on a laptop.
     """
-    return {name: ManifoldKVDTypeHandler(dtype=name, cfg=cfg) for name, cfg in PRESETS.items()}
+    handler_cls = _vllm_backend_mod().ManifoldKVDTypeHandler
+    return {name: handler_cls(dtype=name, cfg=cfg) for name, cfg in PRESETS.items()}
 
 
 def describe_dtypes(num_kv_heads: int = 0) -> List[Dict[str, Any]]:
@@ -1027,7 +1089,7 @@ def _install_non_causal_drafter_hooks() -> None:
             if (
                 spec_cls is not None
                 and hasattr(spec_cls, "load_draft_model")
-                and not getattr(spec_cls, "_mkv_dflash_patched", False)
+                and not spec_cls.__dict__.get("_mkv_dflash_patched", False)
             ):
                 orig_load_draft = spec_cls.load_draft_model
 
@@ -1064,168 +1126,238 @@ _install_dflash_non_causal_hook = _install_non_causal_drafter_hooks
 
 
 def _install_attention_layer_fallback_hook() -> None:
-    """Universal safety net on `Attention.__init__` and `MLAAttention.__init__`: if a
-    layer inherits a GigaKV/ManifoldKV `cache_dtype` but uses a feature GigaKV declines
-    (MLA, encoder/cross-attention, `logits_soft_cap`, `alibi_slopes`, unsupported
-    `head_size`, `use_mm_prefix`, `use_adaptive_verification`, or non-causal when
-    `GIGAKV_NON_CAUSAL_NATIVE=0`), cleanly downgrade that layer's `cache_dtype` to
-    `"auto"` before `get_attn_backend()` runs.
+    """Universal safety net on vLLM attention classes (`Attention`, `MLAAttention`,
+    `ChunkedLocalAttention`, `EncoderOnlyAttention`, `CrossAttention`,
+    `MMEncoderAttention` across both `vllm.attention.layer` and
+    `vllm.model_executor.layers.attention.*`): if a layer inherits a GigaKV/ManifoldKV
+    `cache_dtype` (explicitly or via `get_current_vllm_config()` when
+    `cache_config=None`) and uses a feature GigaKV declines, cleanly downgrade that
+    layer's `cache_dtype` to `"auto"` before `get_attn_backend()` runs.
     """
-    def _patch_mla_cls(mla_cls: Any) -> None:
-        if mla_cls is None or getattr(mla_cls, "_mkv_layer_fallback_patched", False):
-            return
-        orig_mla_init = mla_cls.__init__
-        try:
-            mla_sig: Optional[inspect.Signature] = inspect.signature(orig_mla_init)
-        except (ValueError, TypeError):
-            mla_sig = None
 
-        def _mkv_mla_attention_init(self, *args, **kwargs):
-            bound = None
-            if mla_sig is not None:
-                try:
-                    bound = mla_sig.bind_partial(self, *args, **kwargs)
-                except TypeError:
-                    bound = None
-            arg_map: Dict[str, Any] = dict(kwargs)
-            if bound is not None:
-                for k_b, v_b in bound.arguments.items():
-                    if k_b == "self":
-                        continue
-                    if (
-                        mla_sig is not None
-                        and k_b in mla_sig.parameters
-                        and mla_sig.parameters[k_b].kind == inspect.Parameter.VAR_KEYWORD
-                        and isinstance(v_b, dict)
-                    ):
-                        arg_map.update(v_b)
-                    else:
-                        arg_map[k_b] = v_b
+    def _current_vllm_cfg() -> Any:
+        try:
+            cfg_mod = importlib.import_module("vllm.config")
+            getter = getattr(cfg_mod, "get_current_vllm_config", None)
+            if callable(getter):
+                return getter()
+        except Exception:  # noqa: BLE001
+            pass
+        return None
+
+    def _extract_args(sig: Optional[inspect.Signature], self_obj: Any, args: Any, kwargs: Any):
+        bound = None
+        var_kw_name: Optional[str] = None
+        if sig is not None:
+            for p_name, param in sig.parameters.items():
+                if param.kind == inspect.Parameter.VAR_KEYWORD:
+                    var_kw_name = p_name
+                    break
+            try:
+                bound = sig.bind_partial(self_obj, *args, **kwargs)
+            except TypeError:
+                bound = None
+        arg_map: Dict[str, Any] = dict(kwargs)
+        if bound is not None:
+            for k_b, v_b in bound.arguments.items():
+                if k_b == "self":
+                    continue
+                if k_b == var_kw_name and isinstance(v_b, dict):
+                    arg_map.update(v_b)
+                else:
+                    arg_map[k_b] = v_b
+        return bound, var_kw_name, arg_map
+
+    def _inject_arg(
+        sig: Optional[inspect.Signature],
+        bound: Any,
+        var_kw_name: Optional[str],
+        kwargs: Dict[str, Any],
+        key: str,
+        value: Any,
+    ) -> bool:
+        """Mutate `bound` (or `kwargs`) cleanly, including `VAR_KEYWORD` dicts."""
+        if bound is not None and sig is not None:
+            if key in sig.parameters and sig.parameters[key].kind != inspect.Parameter.VAR_KEYWORD:
+                bound.arguments[key] = value
+                return True
+            if var_kw_name is not None:
+                kw_dict = dict(bound.arguments.get(var_kw_name) or {})
+                kw_dict[key] = value
+                bound.arguments[var_kw_name] = kw_dict
+                return True
+        kwargs[key] = value
+        return False
+
+    def _patch_always_fallback_cls(cls_obj: Any, label: str) -> None:
+        if cls_obj is None or cls_obj.__dict__.get("_mkv_layer_fallback_patched", False):
+            return
+        orig_cls_init = cls_obj.__init__
+        try:
+            cls_sig: Optional[inspect.Signature] = inspect.signature(orig_cls_init)
+        except (ValueError, TypeError):
+            cls_sig = None
+
+        def _mkv_always_fallback_init(self, *args, **kwargs):
+            bound, var_kw_name, arg_map = _extract_args(cls_sig, self, args, kwargs)
             cache_cfg = arg_map.get("cache_config", None)
+            if cache_cfg is None:
+                cur_vc = _current_vllm_cfg()
+                cache_cfg = getattr(cur_vc, "cache_config", None) if cur_vc is not None else None
             kv_dtype = (
                 getattr(cache_cfg, "cache_dtype", None) if cache_cfg is not None else None
             )
             direct_kv_dtype = arg_map.get("kv_cache_dtype", None)
-            downgraded = False
+            use_bound = False
             if isinstance(kv_dtype, str) and kv_dtype in _ALL_BACKEND_ENUM_MAP:
                 cache_copy = copy.copy(cache_cfg)
                 cache_copy.cache_dtype = "auto"
                 _LOG.warning(
-                    "GigaKV: MLAAttention does not support compressed kv_cache_dtype=%r; "
+                    "GigaKV: %s does not support compressed kv_cache_dtype=%r; "
                     "falling back to kv_cache_dtype='auto'.",
+                    label,
                     kv_dtype,
                 )
-                if bound is not None and "cache_config" in bound.arguments:
-                    bound.arguments["cache_config"] = cache_copy
-                    downgraded = True
-                else:
-                    kwargs["cache_config"] = cache_copy
+                if _inject_arg(cls_sig, bound, var_kw_name, kwargs, "cache_config", cache_copy):
+                    use_bound = True
             if isinstance(direct_kv_dtype, str) and direct_kv_dtype in _ALL_BACKEND_ENUM_MAP:
-                if bound is not None and "kv_cache_dtype" in bound.arguments:
-                    bound.arguments["kv_cache_dtype"] = "auto"
-                    downgraded = True
-                else:
-                    kwargs["kv_cache_dtype"] = "auto"
-            if downgraded and bound is not None:
-                return orig_mla_init(*bound.args, **bound.kwargs)
-            return orig_mla_init(self, *args, **kwargs)
+                if _inject_arg(cls_sig, bound, var_kw_name, kwargs, "kv_cache_dtype", "auto"):
+                    use_bound = True
+            if use_bound and bound is not None:
+                return orig_cls_init(*bound.args, **bound.kwargs)
+            return orig_cls_init(self, *args, **kwargs)
 
-        mla_cls.__init__ = _mkv_mla_attention_init
-        mla_cls._mkv_layer_fallback_patched = True
+        cls_obj.__init__ = _mkv_always_fallback_init
+        cls_obj._mkv_layer_fallback_patched = True
 
-    attn_mod = None
-    try:
-        attn_mod = importlib.import_module("vllm.attention.layer")
-    except Exception:  # noqa: BLE001
-        attn_mod = None
-    if attn_mod is not None:
-        attn_cls = getattr(attn_mod, "Attention", None)
-        if attn_cls is not None and not getattr(attn_cls, "_mkv_layer_fallback_patched", False):
-            orig_init = attn_cls.__init__
-            try:
-                orig_sig: Optional[inspect.Signature] = inspect.signature(orig_init)
-            except (ValueError, TypeError):
-                orig_sig = None
+    def _patch_decoder_attn_cls(attn_cls: Any) -> None:
+        if attn_cls is None or attn_cls.__dict__.get("_mkv_layer_fallback_patched", False):
+            return
+        orig_init = attn_cls.__init__
+        try:
+            orig_sig: Optional[inspect.Signature] = inspect.signature(orig_init)
+        except (ValueError, TypeError):
+            orig_sig = None
 
-            def _mkv_attention_init(self, *args, **kwargs):
-                bound = None
-                if orig_sig is not None:
+        def _mkv_attention_init(self, *args, **kwargs):
+            bound, var_kw_name, arg_map = _extract_args(orig_sig, self, args, kwargs)
+            cur_vc = None
+            cache_cfg = arg_map.get("cache_config", None)
+            if cache_cfg is None:
+                cur_vc = _current_vllm_cfg()
+                cache_cfg = getattr(cur_vc, "cache_config", None) if cur_vc is not None else None
+            kv_dtype = getattr(cache_cfg, "cache_dtype", None) if cache_cfg is not None else None
+            is_non_causal = (
+                bool(arg_map.get("use_non_causal", False))
+                or (arg_map.get("causal", True) is False)
+                or (arg_map.get("is_causal", True) is False)
+            )
+            if isinstance(kv_dtype, str) and kv_dtype in _ALL_BACKEND_ENUM_MAP:
+                head_size = arg_map.get("head_size", args[1] if len(args) > 1 else None)
+                head_size_v = arg_map.get("head_size_v", arg_map.get("v_head_dim", None))
+                attn_type = arg_map.get("attn_type", None)
+                atype_u = (
+                    str(getattr(attn_type, "value", attn_type)).upper()
+                    if attn_type is not None
+                    else ""
+                )
+                logits_soft_cap = arg_map.get("logits_soft_cap", None)
+                alibi_slopes = arg_map.get("alibi_slopes", None)
+                use_mla = bool(arg_map.get("use_mla", False))
+                use_mm_prefix = bool(arg_map.get("use_mm_prefix", False))
+                if not use_mm_prefix:
+                    if cur_vc is None:
+                        cur_vc = _current_vllm_cfg()
+                    cur_mc = getattr(cur_vc, "model_config", None) if cur_vc is not None else None
+                    if cur_mc is not None and bool(getattr(cur_mc, "is_mm_prefix_lm", False)):
+                        use_mm_prefix = True
+                use_adaptive = bool(arg_map.get("use_adaptive_verification", False))
+                use_sparse = bool(arg_map.get("use_sparse", False))
+                attn_chunk_sz = arg_map.get("attention_chunk_size", None)
+                use_chunked_local = bool(arg_map.get("use_chunked_local_attention", False)) or (
+                    attn_chunk_sz is not None
+                )
+                bad_head = isinstance(head_size, int) and head_size not in (64, 128, 256, 512)
+                asym_head_v = (
+                    isinstance(head_size_v, int)
+                    and isinstance(head_size, int)
+                    and head_size_v != head_size
+                )
+                should_downgrade = (
+                    use_mla
+                    or "ENCODER" in atype_u
+                    or "CROSS" in atype_u
+                    or logits_soft_cap is not None
+                    or alibi_slopes is not None
+                    or bad_head
+                    or asym_head_v
+                    or use_mm_prefix
+                    or use_adaptive
+                    or use_sparse
+                    or use_chunked_local
+                    or (is_non_causal and not _is_non_causal_native_enabled())
+                )
+                if should_downgrade:
+                    cache_copy = copy.copy(cache_cfg)
+                    cache_copy.cache_dtype = "auto"
+                    _LOG.info(
+                        "GigaKV: layer fallback to kv_cache_dtype='auto' (attn_type=%s, head_size=%s, "
+                        "head_size_v=%s, use_mla=%s, soft_cap=%s, alibi=%s, mm_prefix=%s, "
+                        "chunked_local=%s, sparse=%s, non_causal=%s).",
+                        atype_u or "DECODER",
+                        head_size,
+                        head_size_v,
+                        use_mla,
+                        logits_soft_cap is not None,
+                        alibi_slopes is not None,
+                        use_mm_prefix,
+                        use_chunked_local,
+                        use_sparse,
+                        is_non_causal,
+                    )
+                    if _inject_arg(orig_sig, bound, var_kw_name, kwargs, "cache_config", cache_copy):
+                        return orig_init(*bound.args, **bound.kwargs)
+                    return orig_init(self, *args, **kwargs)
+            res = orig_init(self, *args, **kwargs)
+            if is_non_causal and _is_non_causal_native_enabled():
+                if not hasattr(self, "use_non_causal"):
                     try:
-                        bound = orig_sig.bind_partial(self, *args, **kwargs)
-                    except TypeError:
-                        bound = None
-                arg_map: Dict[str, Any] = dict(kwargs)
-                if bound is not None:
-                    for k_b, v_b in bound.arguments.items():
-                        if k_b == "self":
-                            continue
-                        if (
-                            orig_sig is not None
-                            and k_b in orig_sig.parameters
-                            and orig_sig.parameters[k_b].kind == inspect.Parameter.VAR_KEYWORD
-                            and isinstance(v_b, dict)
-                        ):
-                            arg_map.update(v_b)
-                        else:
-                            arg_map[k_b] = v_b
-                cache_cfg = arg_map.get("cache_config", None)
-                kv_dtype = getattr(cache_cfg, "cache_dtype", None) if cache_cfg is not None else None
-                if isinstance(kv_dtype, str) and kv_dtype in _ALL_BACKEND_ENUM_MAP:
-                    head_size = arg_map.get("head_size", args[1] if len(args) > 1 else None)
-                    attn_type = arg_map.get("attn_type", None)
-                    atype_u = (
-                        str(getattr(attn_type, "value", attn_type)).upper()
-                        if attn_type is not None
-                        else ""
-                    )
-                    logits_soft_cap = arg_map.get("logits_soft_cap", None)
-                    alibi_slopes = arg_map.get("alibi_slopes", None)
-                    use_mla = bool(arg_map.get("use_mla", False))
-                    use_mm_prefix = bool(arg_map.get("use_mm_prefix", False))
-                    use_adaptive = bool(arg_map.get("use_adaptive_verification", False))
-                    is_non_causal = bool(arg_map.get("use_non_causal", False)) or (
-                        arg_map.get("causal", True) is False
-                    )
-                    bad_head = isinstance(head_size, int) and head_size not in (64, 128, 256, 512)
-                    should_downgrade = (
-                        use_mla
-                        or "ENCODER" in atype_u
-                        or "CROSS" in atype_u
-                        or logits_soft_cap is not None
-                        or alibi_slopes is not None
-                        or bad_head
-                        or use_mm_prefix
-                        or use_adaptive
-                        or (is_non_causal and not _is_non_causal_native_enabled())
-                    )
-                    if should_downgrade:
-                        cache_copy = copy.copy(cache_cfg)
-                        cache_copy.cache_dtype = "auto"
-                        _LOG.info(
-                            "GigaKV: layer fallback to kv_cache_dtype='auto' (attn_type=%s, head_size=%s, "
-                            "use_mla=%s, soft_cap=%s, alibi=%s, non_causal=%s).",
-                            atype_u or "DECODER",
-                            head_size,
-                            use_mla,
-                            logits_soft_cap is not None,
-                            alibi_slopes is not None,
-                            is_non_causal,
-                        )
-                        if bound is not None and "cache_config" in bound.arguments:
-                            bound.arguments["cache_config"] = cache_copy
-                            return orig_init(*bound.args, **bound.kwargs)
-                        kwargs["cache_config"] = cache_copy
-                return orig_init(self, *args, **kwargs)
+                        self.use_non_causal = True
+                    except Exception:  # noqa: BLE001
+                        pass
+                if getattr(self, "is_causal", True) is not False:
+                    try:
+                        self.is_causal = False
+                    except Exception:  # noqa: BLE001
+                        pass
+            return res
 
-            attn_cls.__init__ = _mkv_attention_init
-            attn_cls._mkv_layer_fallback_patched = True
-        _patch_mla_cls(getattr(attn_mod, "MLAAttention", None))
+        attn_cls.__init__ = _mkv_attention_init
+        attn_cls._mkv_layer_fallback_patched = True
 
-    try:
-        mla_mod = importlib.import_module("vllm.model_executor.layers.attention.mla_attention")
-        _patch_mla_cls(getattr(mla_mod, "MLAAttention", None))
-    except Exception:  # noqa: BLE001
-        pass
+    for mod_path, cls_name in (
+        ("vllm.attention.layer", "Attention"),
+        ("vllm.model_executor.layers.attention.attention", "Attention"),
+    ):
+        try:
+            mod = importlib.import_module(mod_path)
+            _patch_decoder_attn_cls(getattr(mod, cls_name, None))
+        except Exception:  # noqa: BLE001
+            pass
+
+    for mod_path, cls_name in (
+        ("vllm.attention.layer", "MLAAttention"),
+        ("vllm.model_executor.layers.attention.mla_attention", "MLAAttention"),
+        ("vllm.model_executor.layers.attention.chunked_local_attention", "ChunkedLocalAttention"),
+        ("vllm.model_executor.layers.attention.encoder_only_attention", "EncoderOnlyAttention"),
+        ("vllm.model_executor.layers.attention.cross_attention", "CrossAttention"),
+        ("vllm.model_executor.layers.attention.mm_encoder_attention", "MMEncoderAttention"),
+    ):
+        try:
+            mod = importlib.import_module(mod_path)
+            _patch_always_fallback_cls(getattr(mod, cls_name, None), cls_name)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def _install_metadata_builder_dtype_hook() -> None:
@@ -1321,22 +1453,78 @@ def _install_metadata_builder_dtype_hook() -> None:
     attn_group_cls._mkv_dtype_iso_patched = True
 
 
+def _enumerate_model_kv_geometries(
+    model_config: Any, parallel_config: Any
+) -> List[Tuple[int, int]]:
+    """Enumerate distinct `(num_kv_heads, head_size)` pairs for a model config,
+    capturing Gemma-4 `global_head_dim`, sliding/full head-dim splits, and per-layer lists.
+    """
+    tp_size = max(1, int(getattr(parallel_config, "tensor_parallel_size", 1) or 1))
+    base_nkv = int(model_config.get_num_kv_heads(parallel_config))
+    base_hs = int(model_config.get_head_size())
+    geoms: List[Tuple[int, int]] = [(base_nkv, base_hs)]
+    hf_cfg = getattr(model_config, "hf_text_config", None) or getattr(
+        model_config, "hf_config", None
+    )
+    if hf_cfg is None:
+        return geoms
+    text_cfg = getattr(hf_cfg, "text_config", None) or hf_cfg
+
+    def _add(raw_nkv: Any, raw_hs: Any) -> None:
+        if not (isinstance(raw_hs, int) and raw_hs > 0):
+            return
+        if isinstance(raw_nkv, int) and raw_nkv > 0:
+            nkv_i = max(1, raw_nkv // tp_size)
+        else:
+            nkv_i = base_nkv
+        pair = (nkv_i, int(raw_hs))
+        if pair not in geoms:
+            geoms.append(pair)
+
+    _add(
+        getattr(text_cfg, "num_global_key_value_heads", None),
+        getattr(text_cfg, "global_head_dim", None),
+    )
+    _add(None, getattr(text_cfg, "sliding_window_head_dim", None))
+    _add(None, getattr(text_cfg, "full_attention_head_dim", None))
+
+    hs_list = getattr(text_cfg, "head_dim_per_layer", None)
+    nkv_list = getattr(text_cfg, "num_key_value_heads_per_layer", None)
+    if isinstance(hs_list, (list, tuple)) and hs_list:
+        for idx, hs_val in enumerate(hs_list):
+            nkv_val = (
+                nkv_list[idx]
+                if isinstance(nkv_list, (list, tuple)) and idx < len(nkv_list)
+                else None
+            )
+            _add(nkv_val, hs_val)
+    elif isinstance(nkv_list, (list, tuple)) and nkv_list:
+        for nkv_val in nkv_list:
+            _add(nkv_val, base_hs)
+    return geoms
+
+
 def _compute_hybrid_effective_page_size(
     vllm_config: Any,
     cache_dtype: str,
     mkv_cls: Any,
+    *,
+    is_mamba_hybrid: bool = False,
 ) -> Optional[int]:
     """Compute the 1-token page size for hybrid attention/Mamba AND heterogeneous
-    head-dim (e.g. Gemma-4 `D=256` SWA + `D=512` Global) + external drafter alignment.
+    head-dim (e.g. Gemma-4 `D=256` SWA + `D=512` Global) + skipped BF16 layers +
+    external drafter alignment.
 
-    Avoids vLLM's coprime `lcm(...)` blowup (e.g. Gemma-4 `lcm(2208, 2192) = 137x` or
-    target `D=256` + draft `D=128` `70-140x`) by enumerating every distinct target
-    `(num_kv_heads, head_size)` group plus any external drafter's real KV dtype and
-    folding pairwise via the bounded-LCM `B_max` policy (`lcm` if `lcm <= 4 * max`
-    else `max`).
+    Avoids vLLM's coprime `lcm(...)` blowup by enumerating every distinct target
+    `(num_kv_heads, head_size)` group, any skipped BF16 layers, and any external
+    drafter's real KV dtype, folding pairwise via the bounded-LCM `B_max` policy
+    (`lcm` if `lcm <= 4 * max` else `max`). When `is_mamba_hybrid=True` and P=16
+    anchor-page is enabled, probes `block_size=64` inline-DC (`page_size_bytes // 64`)
+    because hybrid Mamba/GDN/ShortConv alignment forces `block_size > 16`.
     """
     model_config = getattr(vllm_config, "model_config", None)
     parallel_config = getattr(vllm_config, "parallel_config", None)
+    cache_config = getattr(vllm_config, "cache_config", None)
     if model_config is None or parallel_config is None:
         return None
 
@@ -1349,28 +1537,21 @@ def _compute_hybrid_effective_page_size(
     if draft_config is not None and getattr(draft_config, "use_mla", False):
         draft_config = None
 
-    # Enumerate distinct target (num_kv_heads, head_size) geometries (captures
-    # heterogeneous architectures like Gemma-4 D=256 SWA + D=512 Global).
-    tp_size = max(1, int(getattr(parallel_config, "tensor_parallel_size", 1) or 1))
-    base_nkv = int(model_config.get_num_kv_heads(parallel_config))
-    base_hs = int(model_config.get_head_size())
-    target_geoms: List[Tuple[int, int]] = [(base_nkv, base_hs)]
-    hf_cfg = getattr(model_config, "hf_text_config", None) or getattr(
-        model_config, "hf_config", None
-    )
-    if hf_cfg is not None:
-        text_cfg = getattr(hf_cfg, "text_config", None) or hf_cfg
-        glob_hs = getattr(text_cfg, "global_head_dim", None)
-        if isinstance(glob_hs, int) and glob_hs > 0:
-            raw_glob_nkv = getattr(text_cfg, "num_global_key_value_heads", None)
-            if isinstance(raw_glob_nkv, int) and raw_glob_nkv > 0:
-                glob_nkv = max(1, raw_glob_nkv // tp_size)
-            else:
-                glob_nkv = base_nkv
-            if (glob_nkv, int(glob_hs)) not in target_geoms:
-                target_geoms.append((glob_nkv, int(glob_hs)))
+    target_geoms = _enumerate_model_kv_geometries(model_config, parallel_config)
+    skip_layers = getattr(cache_config, "kv_cache_dtype_skip_layers", None) if cache_config is not None else None
+    has_bf16_skip = bool(skip_layers)
+    try:
+        from gigakv.vllm_ops import is_anchor_page_16_enabled
+        p16_active = bool(is_anchor_page_16_enabled())
+    except Exception:  # noqa: BLE001
+        p16_active = False
 
-    if draft_config is None and len(target_geoms) <= 1:
+    if (
+        draft_config is None
+        and len(target_geoms) <= 1
+        and not has_bf16_skip
+        and not (is_mamba_hybrid and p16_active)
+    ):
         return None
 
     try:
@@ -1387,24 +1568,36 @@ def _compute_hybrid_effective_page_size(
         else parallel_config
     )
     page_sizes: List[int] = []
+    probe_bs = 64 if (is_mamba_hybrid and p16_active) else 1
     with set_current_vllm_config(vllm_config):
         t_qmode = get_kv_quant_mode(cache_dtype)
         for nkv_i, hs_i in target_geoms:
             t_spec = AttentionSpec(
-                block_size=1,
+                block_size=probe_bs,
                 num_kv_heads=nkv_i,
                 head_size=hs_i,
                 dtype=torch.uint8,
                 kv_quant_mode=t_qmode,
             )
-            p_i = int(mkv_cls.customize_spec(t_spec).page_size_bytes)
+            p_i = int(mkv_cls.customize_spec(t_spec).page_size_bytes) // probe_bs
             if p_i > 0:
                 page_sizes.append(p_i)
+
+        if has_bf16_skip:
+            model_dt = getattr(model_config, "dtype", torch.bfloat16)
+            elem_sz = int(getattr(model_dt, "itemsize", 2) or 2)
+            for nkv_i, hs_i in target_geoms:
+                bf16_1tok = 2 * nkv_i * hs_i * elem_sz
+                if bf16_1tok > 0:
+                    page_sizes.append(bf16_1tok)
 
         if draft_config is not None:
             spec_draft_dtype = getattr(spec_config, "kv_cache_dtype", None)
             if spec_draft_dtype is not None:
-                eff_draft_dtype = str(spec_draft_dtype)
+                raw_dd = str(spec_draft_dtype)
+                eff_draft_dtype = (
+                    normalize_dtype(raw_dd) if is_manifold_dtype(raw_dd) else raw_dd
+                )
             elif (
                 _is_non_causal_drafter(getattr(draft_config, "hf_config", None), spec_config)
                 and not _is_non_causal_native_enabled()
@@ -1413,39 +1606,41 @@ def _compute_hybrid_effective_page_size(
             else:
                 eff_draft_dtype = cache_dtype
 
-            d_nkv = draft_config.get_num_kv_heads(draft_parallel_config)
-            d_hs = draft_config.get_head_size()
+            draft_geoms = _enumerate_model_kv_geometries(draft_config, draft_parallel_config)
             d_qmode = get_kv_quant_mode(eff_draft_dtype)
-            if eff_draft_dtype in _ALL_BACKEND_ENUM_MAP:
-                d_mkv_cls = MANIFOLD_BACKEND_CLASSES.get(eff_draft_dtype, mkv_cls)
-                d_spec = AttentionSpec(
-                    block_size=1,
-                    num_kv_heads=d_nkv,
-                    head_size=d_hs,
-                    dtype=torch.uint8,
-                    kv_quant_mode=d_qmode,
-                )
-                d_1_real = int(d_mkv_cls.customize_spec(d_spec).page_size_bytes)
-            else:
-                draft_model_dtype = getattr(draft_config, "dtype", model_config.dtype)
-                d_torch_dtype = (
-                    draft_model_dtype
-                    if eff_draft_dtype == "auto"
-                    else STR_DTYPE_TO_TORCH_DTYPE.get(eff_draft_dtype, draft_model_dtype)
-                )
-                d_spec = AttentionSpec(
-                    block_size=1,
-                    num_kv_heads=d_nkv,
-                    head_size=d_hs,
-                    dtype=d_torch_dtype,
-                    kv_quant_mode=d_qmode,
-                )
-                d_1_real = int(d_spec.page_size_bytes)
-            if d_1_real > 0:
-                page_sizes.append(d_1_real)
+            for d_nkv, d_hs in draft_geoms:
+                if eff_draft_dtype in _ALL_BACKEND_ENUM_MAP:
+                    d_mkv_cls = MANIFOLD_BACKEND_CLASSES.get(eff_draft_dtype, mkv_cls)
+                    d_spec = AttentionSpec(
+                        block_size=probe_bs,
+                        num_kv_heads=d_nkv,
+                        head_size=d_hs,
+                        dtype=torch.uint8,
+                        kv_quant_mode=d_qmode,
+                    )
+                    d_1_real = int(d_mkv_cls.customize_spec(d_spec).page_size_bytes) // probe_bs
+                else:
+                    draft_model_dtype = getattr(draft_config, "dtype", model_config.dtype)
+                    d_torch_dtype = (
+                        draft_model_dtype
+                        if eff_draft_dtype == "auto"
+                        else STR_DTYPE_TO_TORCH_DTYPE.get(eff_draft_dtype, draft_model_dtype)
+                    )
+                    d_spec = AttentionSpec(
+                        block_size=1,
+                        num_kv_heads=d_nkv,
+                        head_size=d_hs,
+                        dtype=d_torch_dtype,
+                        kv_quant_mode=d_qmode,
+                    )
+                    d_1_real = int(d_spec.page_size_bytes)
+                if d_1_real > 0:
+                    page_sizes.append(d_1_real)
 
-    if len(page_sizes) < 2:
+    if not page_sizes:
         return None
+    if len(page_sizes) == 1:
+        return page_sizes[0] if (is_mamba_hybrid and p16_active) else None
     eff = page_sizes[0]
     for p_i in page_sizes[1:]:
         pair_max = max(eff, p_i)
@@ -1456,28 +1651,283 @@ def _compute_hybrid_effective_page_size(
 
 def _make_fixed_page_backend_proxy(mkv_cls: Any, fixed_1tok_bytes: int) -> Any:
     """Thin subclass of `mkv_cls` whose `customize_spec` reports `fixed_1tok_bytes`
-    for 1-token hybrid alignment probes without triggering `page_size_padded < unpadded`.
+    (scaled by `spec.block_size`) without crashing when `num_head_slots` is a
+    `@property` or triggering `page_size_padded < unpadded`.
     """
     class _HybridAlignBackendProxy(mkv_cls):  # type: ignore[misc, valid-type]
         @classmethod
         def customize_spec(cls, spec: Any) -> Any:
-            if (
-                dataclasses.is_dataclass(spec)
-                and hasattr(spec, "num_head_slots")
-                and hasattr(spec, "state_content_bytes")
-            ):
-                return dataclasses.replace(
-                    spec,
-                    num_head_slots=1,
-                    state_content_bytes=int(fixed_1tok_bytes),
-                    page_size_padded=None,
-                )
+            bs = max(1, int(getattr(spec, "block_size", 1) or 1))
+            if dataclasses.is_dataclass(spec):
+                fnames = {f.name for f in dataclasses.fields(spec)}
+                upd: Dict[str, Any] = {}
+                if "num_head_slots" in fnames and "state_content_bytes" in fnames:
+                    upd["num_head_slots"] = 1
+                    upd["state_content_bytes"] = int(fixed_1tok_bytes)
+                    if "page_size_padded" in fnames:
+                        upd["page_size_padded"] = None
+                    return dataclasses.replace(spec, **upd)
+                if "num_kv_heads" in fnames and "state_content_bytes" in fnames:
+                    upd["num_kv_heads"] = 1
+                    upd["state_content_bytes"] = int(fixed_1tok_bytes)
+                    if "page_size_padded" in fnames:
+                        upd["page_size_padded"] = None
+                    return dataclasses.replace(spec, **upd)
             return types.SimpleNamespace(
+                block_size=bs,
                 state_content_bytes=int(fixed_1tok_bytes),
-                page_size_bytes=int(fixed_1tok_bytes),
+                page_size_bytes=int(fixed_1tok_bytes) * bs,
             )
 
     return _HybridAlignBackendProxy
+
+
+def _reconcile_xpu_gdn_block_size(vllm_config: Any) -> bool:
+    """Reconcile XPU hybrid GDN block-size rounding (`16 -> 64`) after
+    `XPUPlatform.update_block_size_for_backend` runs.
+
+    When `VLLM_MANIFOLD_ANCHOR_PAGE_16=1` is set on XPU with a GDN hybrid model,
+    XPU rounds `cache_config.block_size` from `16` to `64` while scaling
+    `mamba_page_size_padded` from the smaller `P=16` `anchor_page_slot_size`.
+    At `block_size >= 64`, `customize_spec` switches to B=64 inline-DC (which is
+    larger by 4 B/h/t), so `mamba_page_size_padded` must be lifted to match the
+    real `block_size=64` inline-DC page size.
+    """
+    cache_cfg = getattr(vllm_config, "cache_config", None)
+    model_cfg = getattr(vllm_config, "model_config", None)
+    parallel_cfg = getattr(vllm_config, "parallel_config", None)
+    if cache_cfg is None or model_cfg is None or parallel_cfg is None:
+        return False
+    cache_dtype = getattr(cache_cfg, "cache_dtype", "")
+    if not (isinstance(cache_dtype, str) and cache_dtype in _ALL_BACKEND_ENUM_MAP):
+        return False
+    bs = int(getattr(cache_cfg, "block_size", 0) or 0)
+    if bs < 64:
+        return False
+    mamba_pad = getattr(cache_cfg, "mamba_page_size_padded", None)
+    if mamba_pad is None:
+        return False
+    try:
+        from gigakv.vllm_ops import get_manifold_preset, slot_size as _vllm_slot_size
+    except Exception:  # noqa: BLE001
+        return False
+    preset = get_manifold_preset(cache_dtype)
+    geoms = _enumerate_model_kv_geometries(model_cfg, parallel_cfg)
+    max_b64_page = 0
+    for nkv_i, hs_i in geoms:
+        ss = int(_vllm_slot_size(hs_i, preset, block_size=bs))
+        max_b64_page = max(max_b64_page, bs * nkv_i * ss)
+    if max_b64_page > int(mamba_pad):
+        cache_cfg.mamba_page_size_padded = int(max_b64_page)
+        _LOG.info(
+            "GigaKV: reconciled XPU GDN mamba_page_size_padded %d -> %d for block_size=%d (%s).",
+            int(mamba_pad),
+            int(max_b64_page),
+            bs,
+            cache_dtype,
+        )
+        return True
+    return False
+
+
+def cleanup_gigakv_runtime_state(
+    model: Any = None,
+    *,
+    clear_scratch: bool = True,
+    clear_sidecars: bool = True,
+    clear_demote: bool = True,
+) -> int:
+    """Release GigaKV scratch buffers and clear stale sidecar/demotion state on
+    vLLM `sleep()`, `wake_up()`, or `reset_prefix_cache()`.
+
+    Returns the number of attention layers cleaned.
+    """
+    if clear_scratch:
+        try:
+            from gigakv.vllm_attn_backend import clear_scratch_kv
+
+            clear_scratch_kv()
+        except Exception:  # noqa: BLE001
+            pass
+
+    layers_to_clean: List[Any] = []
+    seen_ids: set[int] = set()
+
+    def _collect(obj: Any) -> None:
+        if obj is None or id(obj) in seen_ids:
+            return
+        seen_ids.add(id(obj))
+        layers_to_clean.append(obj)
+
+    if model is not None and hasattr(model, "named_modules"):
+        for _, mod in model.named_modules():
+            attn = getattr(mod, "attn", None)
+            if attn is not None:
+                _collect(attn)
+            if any(
+                hasattr(mod, a)
+                for a in (
+                    "_mkv_blk_to_sink_map",
+                    "_mkv_blk_to_sink",
+                    "_mkv_local_tail_kv",
+                    "_mkv_anchor_dc_slab",
+                    "_mkv_nested_ctrl",
+                )
+            ):
+                _collect(mod)
+
+    try:
+        import gigakv.vllm_attn_backend as _vab
+
+        for reg_name in ("_TRACKED_LAYERS", "_LIVE_LAYERS", "_ALL_MANIFOLD_LAYERS"):
+            reg = getattr(_vab, reg_name, None)
+            if reg is not None:
+                for lyr in list(reg):
+                    _collect(lyr)
+        for builder_reg in ("_TRACKED_BUILDERS", "_LIVE_BUILDERS"):
+            breg = getattr(_vab, builder_reg, None)
+            if breg is not None:
+                for bld in list(breg):
+                    lru = getattr(bld, "_local_tail_lru", None)
+                    if hasattr(lru, "clear"):
+                        lru.clear()
+                    if hasattr(bld, "_local_tail_dec_cache_key"):
+                        bld._local_tail_dec_cache_key = None
+    except Exception:  # noqa: BLE001
+        pass
+
+    cleaned = 0
+    for lyr in layers_to_clean:
+        touched = False
+        if clear_sidecars:
+            smap = getattr(lyr, "_mkv_blk_to_sink_map", None)
+            if hasattr(smap, "clear"):
+                smap.clear()
+                touched = True
+            sown = getattr(lyr, "_mkv_sink_owner", None)
+            if hasattr(sown, "clear"):
+                sown.clear()
+                touched = True
+            b2s = getattr(lyr, "_mkv_blk_to_sink", None)
+            if isinstance(b2s, torch.Tensor):
+                try:
+                    b2s.fill_(-1)
+                    touched = True
+                except Exception:  # noqa: BLE001
+                    pass
+            lru = getattr(lyr, "_local_tail_lru", None)
+            if hasattr(lru, "clear"):
+                lru.clear()
+                touched = True
+            dc_slab = getattr(lyr, "_mkv_anchor_dc_slab", None)
+            if isinstance(dc_slab, torch.Tensor):
+                try:
+                    dc_slab.zero_()
+                    touched = True
+                except Exception:  # noqa: BLE001
+                    pass
+            for _buf_attr in ("_mkv_local_tail_kv", "_mkv_sink_k", "_mkv_sink_v"):
+                _buf = getattr(lyr, _buf_attr, None)
+                if isinstance(_buf, torch.Tensor):
+                    try:
+                        _buf.zero_()
+                        touched = True
+                    except Exception:  # noqa: BLE001
+                        pass
+            if getattr(lyr, "_mkv_dual_band_source", None) == "case_b":
+                try:
+                    lyr._mkv_dual_band_carrier = None
+                    touched = True
+                except Exception:  # noqa: BLE001
+                    pass
+        if clear_demote:
+            ctrl = getattr(lyr, "_mkv_nested_ctrl", None)
+            if ctrl is not None:
+                for attr in ("_pages", "_active_seq_pages", "_seq_turn_starts", "_registered_pages", "tiers"):
+                    cont = getattr(ctrl, attr, None)
+                    if hasattr(cont, "clear"):
+                        cont.clear()
+                        touched = True
+                if hasattr(ctrl, "num_demoted_pages"):
+                    try:
+                        ctrl.num_demoted_pages = 0
+                        touched = True
+                    except Exception:  # noqa: BLE001
+                        pass
+                notify = getattr(ctrl, "_notify_demotion_state", None)
+                if callable(notify):
+                    try:
+                        notify()
+                    except Exception:  # noqa: BLE001
+                        pass
+        if touched:
+            cleaned += 1
+    return cleaned
+
+
+def _install_worker_lifecycle_hooks() -> None:
+    """Hook vLLM worker `sleep`, `wake_up`, and `reset_prefix_cache` so GigaKV
+    scratch buffers and sidecar maps are cleanly released / invalidated.
+    """
+    for mod_path, cls_name in (
+        ("vllm.v1.worker.gpu_worker", "Worker"),
+        ("vllm.v1.worker.xpu_worker", "XPUWorker"),
+        ("vllm.v1.worker.gpu_model_runner", "GPUModelRunner"),
+        ("vllm.v1.worker.xpu_model_runner", "XPUModelRunner"),
+    ):
+        try:
+            mod = importlib.import_module(mod_path)
+            cls_obj = getattr(mod, cls_name, None)
+        except Exception:  # noqa: BLE001
+            continue
+        if cls_obj is None or cls_obj.__dict__.get("_mkv_lifecycle_patched", False):
+            continue
+
+        def _get_model(inst: Any) -> Any:
+            m = getattr(inst, "model", None)
+            if m is None:
+                runner = getattr(inst, "model_runner", None)
+                m = getattr(runner, "model", None) if runner is not None else None
+            return m
+
+        for method_name, clear_scratch in (
+            ("sleep", True),
+            ("wake_up", False),
+            ("reset_prefix_cache", False),
+        ):
+            orig_m = getattr(cls_obj, method_name, None)
+            if not callable(orig_m):
+                continue
+
+            def _make_wrap(_orig, _mname, _clr_scratch):
+                def _wrapped(self, *args, **kwargs):
+                    if _mname == "sleep":
+                        cleanup_gigakv_runtime_state(
+                            _get_model(self),
+                            clear_scratch=_clr_scratch,
+                            clear_sidecars=True,
+                            clear_demote=True,
+                        )
+                    res = _orig(self, *args, **kwargs)
+                    if _mname != "sleep":
+                        cleanup_gigakv_runtime_state(
+                            _get_model(self),
+                            clear_scratch=_clr_scratch,
+                            clear_sidecars=True,
+                            clear_demote=True,
+                        )
+                    return res
+
+                return _wrapped
+
+            try:
+                setattr(cls_obj, method_name, _make_wrap(orig_m, method_name, clear_scratch))
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            cls_obj._mkv_lifecycle_patched = True
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def _install_vllm_backend_and_hooks() -> List[str]:
@@ -1516,6 +1966,54 @@ def _install_vllm_backend_and_hooks() -> List[str]:
     _install_enum_reduce_hook(enum_cls)
     notes.append("registered %d out-of-tree attention backends" % len(registered_enums))
 
+    def _selector_supports_manifold(attn_selector_config: Any) -> bool:
+        """True if `attn_selector_config` is compatible with GigaKV/ManifoldKV."""
+        if getattr(attn_selector_config, "use_mla", False):
+            return False
+        if getattr(attn_selector_config, "use_mm_prefix", False):
+            return False
+        if getattr(attn_selector_config, "use_adaptive_verification", False):
+            return False
+        if getattr(attn_selector_config, "use_sparse", False):
+            return False
+        if getattr(attn_selector_config, "use_batch_invariant", False):
+            return False
+        if getattr(attn_selector_config, "use_chunked_local_attention", False):
+            return False
+        if getattr(attn_selector_config, "attention_chunk_size", None) is not None:
+            return False
+        if getattr(attn_selector_config, "logits_soft_cap", None) is not None:
+            return False
+        if getattr(attn_selector_config, "alibi_slopes", None) is not None:
+            return False
+        if (
+            getattr(attn_selector_config, "use_non_causal", False)
+            or getattr(attn_selector_config, "is_causal", True) is False
+        ) and (not _is_non_causal_native_enabled()):
+            return False
+        dt = getattr(attn_selector_config, "dtype", None)
+        if isinstance(dt, torch.dtype) and dt not in (torch.bfloat16, torch.float16):
+            return False
+        bs = getattr(attn_selector_config, "block_size", None)
+        if isinstance(bs, int) and bs > 0 and (bs % 16) != 0:
+            return False
+        hs = getattr(attn_selector_config, "head_size", None)
+        if isinstance(hs, int) and hs not in (64, 128, 256, 512):
+            return False
+        hs_v = getattr(
+            attn_selector_config,
+            "head_size_v",
+            getattr(attn_selector_config, "v_head_dim", None),
+        )
+        if isinstance(hs_v, int) and isinstance(hs, int) and hs_v != hs:
+            return False
+        attn_type = getattr(attn_selector_config, "attn_type", None)
+        if attn_type is not None:
+            atype_u = str(getattr(attn_type, "value", attn_type)).upper()
+            if "ENCODER" in atype_u or "CROSS" in atype_u:
+                return False
+        return True
+
     def _should_route_to_manifold(
         selected_backend: Any,
         kv_dtype: Any,
@@ -1526,33 +2024,15 @@ def _install_vllm_backend_and_hooks() -> List[str]:
         Routes when `selected_backend is None` OR when a model config (e.g. Gemma-4 /
         EmbeddingGemma2 on non-FA4 GPUs) auto-forced `TRITON_ATTN`, which never
         supports `giga_*`/`manifold_*` KV dtypes. Rejects MLA, encoder/cross-attention,
-        `use_mm_prefix`, `use_adaptive_verification`, unsupported `head_size`, and
-        `use_non_causal` (when `GIGAKV_NON_CAUSAL_NATIVE=0`).
+        `use_mm_prefix`, `use_adaptive_verification`, `use_sparse`, `use_batch_invariant`,
+        `ChunkedLocalAttention`, asymmetric `head_size_v`, non-FP16/BF16 `dtype`,
+        non-16-divisible `block_size`, unsupported `head_size`, and `use_non_causal`
+        (when `GIGAKV_NON_CAUSAL_NATIVE=0`).
         """
         if kv_dtype not in registered_enums:
             return False
-        if getattr(attn_selector_config, "use_mla", False):
+        if not _selector_supports_manifold(attn_selector_config):
             return False
-        if getattr(attn_selector_config, "use_mm_prefix", False):
-            return False
-        if getattr(attn_selector_config, "use_adaptive_verification", False):
-            return False
-        if getattr(attn_selector_config, "logits_soft_cap", None) is not None:
-            return False
-        if getattr(attn_selector_config, "alibi_slopes", None) is not None:
-            return False
-        if getattr(attn_selector_config, "use_non_causal", False) and (
-            not _is_non_causal_native_enabled()
-        ):
-            return False
-        hs = getattr(attn_selector_config, "head_size", None)
-        if isinstance(hs, int) and hs not in (64, 128, 256, 512):
-            return False
-        attn_type = getattr(attn_selector_config, "attn_type", None)
-        if attn_type is not None:
-            atype_u = str(getattr(attn_type, "value", attn_type)).upper()
-            if "ENCODER" in atype_u or "CROSS" in atype_u:
-                return False
         if selected_backend is None:
             return True
         if selected_backend in registered_enums.values():
@@ -1593,9 +2073,52 @@ def _install_vllm_backend_and_hooks() -> List[str]:
         except Exception:  # noqa: BLE001
             return attn_selector_config
 
+    def _patch_standard_platform_cls(plat_cls: Any) -> bool:
+        if plat_cls is None or plat_cls.__dict__.get("_mkv_plugin_patched", False):
+            return False
+        orig_meth = getattr(plat_cls, "get_attn_backend_cls", None)
+        if orig_meth is None:
+            return False
+        orig_get = getattr(orig_meth, "__func__", orig_meth)
+
+        def _make_plat_get(_orig):
+            @classmethod  # type: ignore[misc]
+            def _mkv_plat_get_attn_backend_cls(
+                cls, selected_backend, attn_selector_config, *args, **kwargs
+            ):
+                kv_dtype = getattr(attn_selector_config, "kv_cache_dtype", None)
+                if _should_route_to_manifold(
+                    selected_backend, kv_dtype, attn_selector_config
+                ):
+                    selected_backend = registered_enums[kv_dtype]
+                elif kv_dtype in registered_enums:
+                    if selected_backend in registered_enums.values():
+                        if not _selector_supports_manifold(attn_selector_config):
+                            selected_backend = None
+                            attn_selector_config = _fallback_selector_config(
+                                attn_selector_config, kv_dtype
+                            )
+                    else:
+                        attn_selector_config = _fallback_selector_config(
+                            attn_selector_config, kv_dtype
+                        )
+                return _orig(
+                    cls, selected_backend, attn_selector_config, *args, **kwargs
+                )
+
+            return _mkv_plat_get_attn_backend_cls
+
+        plat_cls.get_attn_backend_cls = _make_plat_get(orig_get)
+        plat_cls._mkv_plugin_patched = True
+        notes.append("hooked %s" % plat_cls.__name__)
+        return True
+
     # 1. CUDA platform backend routing for manifold_* dtypes (only if CUDA is
     # active or already imported, so we never drag in unnecessary platforms).
-    want_cuda = "vllm.platforms.cuda" in sys.modules or torch.cuda.is_available()
+    is_rocm = getattr(torch.version, "hip", None) is not None
+    want_cuda = ("vllm.platforms.cuda" in sys.modules) or (
+        torch.cuda.is_available() and not is_rocm
+    )
     if want_cuda:
         try:
             cuda_mod = importlib.import_module("vllm.platforms.cuda")
@@ -1605,47 +2128,45 @@ def _install_vllm_backend_and_hooks() -> List[str]:
                 if (
                     cobj is not None
                     and "get_attn_backend_cls" in cobj.__dict__
-                    and not getattr(cobj, "_mkv_plugin_patched", False)
+                    and not cobj.__dict__.get("_mkv_plugin_patched", False)
                 ):
                     cuda_targets.append(cobj)
             if not cuda_targets:
                 cobj = getattr(cuda_mod, "CudaPlatformBase", None) or getattr(
                     cuda_mod, "CudaPlatform", None
                 )
-                if cobj is not None and not getattr(cobj, "_mkv_plugin_patched", False):
+                if cobj is not None and not cobj.__dict__.get("_mkv_plugin_patched", False):
                     cuda_targets.append(cobj)
             for cuda_cls in cuda_targets:
-                orig_cuda_get = cuda_cls.get_attn_backend_cls.__func__
-
-                def _make_cuda_get(_orig):
-                    @classmethod  # type: ignore[misc]
-                    def _mkv_cuda_get_attn_backend_cls(
-                        cls, selected_backend, attn_selector_config, *args, **kwargs
-                    ):
-                        kv_dtype = getattr(attn_selector_config, "kv_cache_dtype", None)
-                        if _should_route_to_manifold(
-                            selected_backend, kv_dtype, attn_selector_config
-                        ):
-                            selected_backend = registered_enums[kv_dtype]
-                        elif (
-                            kv_dtype in registered_enums
-                            and selected_backend not in registered_enums.values()
-                        ):
-                            attn_selector_config = _fallback_selector_config(
-                                attn_selector_config, kv_dtype
-                            )
-                        return _orig(
-                            cls, selected_backend, attn_selector_config, *args, **kwargs
-                        )
-                    return _mkv_cuda_get_attn_backend_cls
-
-                cuda_cls.get_attn_backend_cls = _make_cuda_get(orig_cuda_get)
-                cuda_cls._mkv_plugin_patched = True
-                notes.append("hooked %s" % cuda_cls.__name__)
+                _patch_standard_platform_cls(cuda_cls)
         except Exception:  # noqa: BLE001
             pass
 
-    # 2. Intel XPU platform backend routing for manifold_* dtypes.
+    # 1b. AMD ROCm platform backend routing when ROCm is active or loaded.
+    if "vllm.platforms.rocm" in sys.modules or is_rocm:
+        try:
+            rocm_mod = importlib.import_module("vllm.platforms.rocm")
+            rocm_targets: List[Any] = []
+            for cname in ("RocmPlatformBase", "RocmPlatform"):
+                cobj = getattr(rocm_mod, cname, None)
+                if (
+                    cobj is not None
+                    and "get_attn_backend_cls" in cobj.__dict__
+                    and not cobj.__dict__.get("_mkv_plugin_patched", False)
+                ):
+                    rocm_targets.append(cobj)
+            if not rocm_targets:
+                cobj = getattr(rocm_mod, "RocmPlatformBase", None) or getattr(
+                    rocm_mod, "RocmPlatform", None
+                )
+                if cobj is not None and not cobj.__dict__.get("_mkv_plugin_patched", False):
+                    rocm_targets.append(cobj)
+            for rocm_cls in rocm_targets:
+                _patch_standard_platform_cls(rocm_cls)
+        except Exception:  # noqa: BLE001
+            pass
+
+    # 2. Intel XPU platform backend routing & GDN block-size reconciliation.
     # Never unconditionally import `vllm.platforms.xpu` on CUDA hosts because
     # its top-level import overrides `torch.accelerator.get_memory_info` and
     # `FLASH_ATTN_MLA` when `vllm_xpu_kernels` is installed.
@@ -1659,15 +2180,34 @@ def _install_vllm_backend_and_hooks() -> List[str]:
                 if (
                     cobj is not None
                     and "get_attn_backend_cls" in cobj.__dict__
-                    and not getattr(cobj, "_mkv_plugin_patched", False)
+                    and not cobj.__dict__.get("_mkv_plugin_patched", False)
                 ):
                     xpu_targets.append(cobj)
             if not xpu_targets:
                 cobj = getattr(xpu_mod, "XPUPlatformBase", None) or getattr(
                     xpu_mod, "XPUPlatform", None
                 )
-                if cobj is not None and not getattr(cobj, "_mkv_plugin_patched", False):
+                if cobj is not None and not cobj.__dict__.get("_mkv_plugin_patched", False):
                     xpu_targets.append(cobj)
+
+            def _validate_xpu_manifold_config(
+                kv_dtype: str, attn_selector_config: Any
+            ) -> bool:
+                try:
+                    from gigakv.vllm_attn_backend import MANIFOLD_BACKEND_CLASSES
+
+                    bcls = MANIFOLD_BACKEND_CLASSES.get(kv_dtype)
+                    val_fn = getattr(bcls, "validate_configuration", None) if bcls is not None else None
+                    if callable(val_fn):
+                        res = val_fn(attn_selector_config)
+                        if res is False:
+                            return False
+                except ValueError:
+                    return False
+                except Exception:  # noqa: BLE001
+                    pass
+                return True
+
             for xpu_cls in xpu_targets:
                 orig_xpu_get = xpu_cls.get_attn_backend_cls.__func__
 
@@ -1680,39 +2220,26 @@ def _install_vllm_backend_and_hooks() -> List[str]:
                         if _should_route_to_manifold(
                             selected_backend, kv_dtype, attn_selector_config
                         ):
-                            return registered_enums[kv_dtype].get_path()
-                        attn_type = getattr(attn_selector_config, "attn_type", None)
-                        atype_x = (
-                            str(getattr(attn_type, "value", attn_type)).upper()
-                            if attn_type is not None
-                            else ""
-                        )
-                        is_encoder = "ENCODER" in atype_x or "CROSS" in atype_x
-                        hs = getattr(attn_selector_config, "head_size", None)
-                        bad_hs = isinstance(hs, int) and hs not in (64, 128, 256, 512)
-                        bad_non_causal = bool(
-                            getattr(attn_selector_config, "use_non_causal", False)
-                        ) and (not _is_non_causal_native_enabled())
+                            if _validate_xpu_manifold_config(kv_dtype, attn_selector_config):
+                                return registered_enums[kv_dtype].get_path()
+                            selected_backend = None
+                            attn_selector_config = _fallback_selector_config(
+                                attn_selector_config, kv_dtype
+                            )
+                            return _orig(
+                                cls, selected_backend, attn_selector_config, *args, **kwargs
+                            )
                         if (
                             selected_backend in registered_enums.values()
                             and kv_dtype in registered_enums
                             and selected_backend == registered_enums[kv_dtype]
-                            and not getattr(attn_selector_config, "use_mla", False)
-                            and not getattr(attn_selector_config, "use_mm_prefix", False)
-                            and not getattr(
-                                attn_selector_config, "use_adaptive_verification", False
-                            )
-                            and getattr(attn_selector_config, "logits_soft_cap", None) is None
-                            and getattr(attn_selector_config, "alibi_slopes", None) is None
-                            and not bad_non_causal
-                            and not bad_hs
-                            and not is_encoder
+                            and _selector_supports_manifold(attn_selector_config)
+                            and _validate_xpu_manifold_config(kv_dtype, attn_selector_config)
                         ):
                             return selected_backend.get_path()
-                        if (
-                            kv_dtype in registered_enums
-                            and selected_backend not in registered_enums.values()
-                        ):
+                        if kv_dtype in registered_enums:
+                            if selected_backend in registered_enums.values():
+                                selected_backend = None
                             attn_selector_config = _fallback_selector_config(
                                 attn_selector_config, kv_dtype
                             )
@@ -1724,15 +2251,48 @@ def _install_vllm_backend_and_hooks() -> List[str]:
                 xpu_cls.get_attn_backend_cls = _make_xpu_get(orig_xpu_get)
                 xpu_cls._mkv_plugin_patched = True
                 notes.append("hooked %s" % xpu_cls.__name__)
+
+            # Hook XPUPlatform.update_block_size_for_backend to reconcile GDN 16->64 rounding
+            xpu_plat_cls = getattr(xpu_mod, "XPUPlatform", None)
+            if (
+                xpu_plat_cls is not None
+                and hasattr(xpu_plat_cls, "update_block_size_for_backend")
+                and not getattr(xpu_plat_cls, "_mkv_xpu_gdn_patched", False)
+            ):
+                orig_xpu_upd = getattr(
+                    xpu_plat_cls.update_block_size_for_backend,
+                    "__func__",
+                    xpu_plat_cls.update_block_size_for_backend,
+                )
+
+                @classmethod  # type: ignore[misc]
+                def _mkv_xpu_update_block_size(cls, vllm_config, *args, **kwargs):
+                    res = orig_xpu_upd(cls, vllm_config, *args, **kwargs)
+                    _reconcile_xpu_gdn_block_size(vllm_config)
+                    return res
+
+                xpu_plat_cls.update_block_size_for_backend = _mkv_xpu_update_block_size
+                xpu_plat_cls._mkv_xpu_gdn_patched = True
+                notes.append("hooked XPUPlatform.update_block_size_for_backend")
         except Exception:  # noqa: BLE001
             pass
 
-    # Install metadata-builder dtype isolation, non-causal drafter hooks, and
-    # Attention-layer universal fallback eagerly so custom model loaders or
-    # drafter loaders that bypass BaseModelLoader are always covered.
+    # 2b. Custom / third-party platform plugins (`vllm.platforms.current_platform`)
+    if "vllm.platforms" in sys.modules:
+        try:
+            plats_mod = sys.modules["vllm.platforms"]
+            cur_plat = getattr(plats_mod, "current_platform", None)
+            if cur_plat is not None:
+                _patch_standard_platform_cls(type(cur_plat))
+        except Exception:  # noqa: BLE001
+            pass
+
+    # Install metadata-builder dtype isolation, non-causal drafter hooks,
+    # Attention-layer universal fallback, and worker lifecycle cleanup hooks eagerly.
     _install_metadata_builder_dtype_hook()
     _install_non_causal_drafter_hooks()
     _install_attention_layer_fallback_hook()
+    _install_worker_lifecycle_hooks()
 
     # 3. Hybrid + heterogeneous skip-layers block-size alignment hooks on stock vLLM
     try:
@@ -1761,7 +2321,7 @@ def _install_vllm_backend_and_hooks() -> List[str]:
                     mkv_cls = MANIFOLD_BACKEND_CLASSES.get(cache_dtype)
                     if mkv_cls is not None:
                         eff_a1 = _compute_hybrid_effective_page_size(
-                            vllm_config, cache_dtype, mkv_cls
+                            vllm_config, cache_dtype, mkv_cls, is_mamba_hybrid=True
                         )
                         if eff_a1 is not None and eff_a1 > 0:
                             backend_cls = _make_fixed_page_backend_proxy(mkv_cls, eff_a1)
@@ -1819,7 +2379,7 @@ def _install_vllm_backend_and_hooks() -> List[str]:
                     mkv_cls = MANIFOLD_BACKEND_CLASSES.get(cache_dtype)
                     if mkv_cls is not None:
                         eff_a1 = _compute_hybrid_effective_page_size(
-                            vllm_config, cache_dtype, mkv_cls
+                            vllm_config, cache_dtype, mkv_cls, is_mamba_hybrid=True
                         )
                         if eff_a1 is not None and eff_a1 > 0:
                             backend_cls = _make_fixed_page_backend_proxy(mkv_cls, eff_a1)
@@ -1837,7 +2397,11 @@ def _install_vllm_backend_and_hooks() -> List[str]:
 
     # 4. Post-load QK-norm Cauchy-Schwarz preconditioning attachment across
     # BaseModelLoader and subclasses that override load_model without super().
-    def _wrap_load_model(orig_fn):
+    _SHARED_IPC_LOADERS = frozenset(
+        {"IpcModelLoader", "IpcWeightCacheLoader", "PeerModelLoader"}
+    )
+
+    def _wrap_load_model(orig_fn, loader_cls_name: str = ""):
         def _mkv_load_model(self, vllm_config, model_config, *args, **kwargs):
             cache_dtype = getattr(
                 getattr(vllm_config, "cache_config", None), "cache_dtype", ""
@@ -1856,6 +2420,7 @@ def _install_vllm_backend_and_hooks() -> List[str]:
                 # isolation are active from the very first layer constructed.
                 _install_metadata_builder_dtype_hook()
                 _install_attention_layer_fallback_hook()
+                _install_worker_lifecycle_hooks()
                 if getattr(vllm_config, "speculative_config", None) is not None:
                     _install_non_causal_drafter_hooks()
 
@@ -1877,10 +2442,42 @@ def _install_vllm_backend_and_hooks() -> List[str]:
                     absorb_value_rotation_into_model as _absorb_rv,
                     attach_manifold_dual_band_carriers,
                     attach_manifold_qk_norm_weights,
+                    is_anchor_page_16_enabled,
                     is_auto_absorb_rv_enabled,
                     is_dual_band_dc_enabled,
                     should_skip_layer0_keys,
                 )
+
+                has_lora = getattr(vllm_config, "lora_config", None) is not None
+                _env_pre_absorbed = (
+                    os.environ.get("GIGAKV_ABSORBED_RV", "").strip().lower() in ("1", "true", "yes", "on")
+                    or os.environ.get("MANIFOLD_KV_ABSORBED_RV", "").strip().lower() in ("1", "true", "yes", "on")
+                )
+                if has_lora and (getattr(model, "absorbed_manifold_rv", False) or _env_pre_absorbed):
+                    raise ValueError(
+                        "GigaKV: pre-absorbed R_v checkpoint (model.absorbed_manifold_rv=True or "
+                        "GIGAKV_ABSORBED_RV=1) is incompatible with --enable-lora (LoRA delta outputs "
+                        "are unrotated). Load an unabsorbed checkpoint when LoRA is enabled."
+                    )
+
+                has_kv_transfer = (
+                    getattr(vllm_config, "kv_transfer_config", None) is not None
+                )
+                if has_kv_transfer:
+                    if is_anchor_page_16_enabled():
+                        _LOG.warning(
+                            "GigaKV: kv_transfer_config (PD-disaggregation) detected with "
+                            "VLLM_MANIFOLD_ANCHOR_PAGE_16=1; P=16 tail-aliased anchor_dc_slab is "
+                            "not transferred per block by KVConnector. Disabling sidecar tails/Case-B "
+                            "and flagging kv_transfer_active so backend falls back to self-contained B=64."
+                        )
+                    eff_dt = cache_dtype if isinstance(cache_dtype, str) and cache_dtype in PRESETS else ""
+                    if eff_dt and PRESETS[eff_dt].k_bits <= 2:
+                        _LOG.warning(
+                            "GigaKV: kv_transfer_config active with %s (k_bits<=2); exact sink "
+                            "sidecar buffers are not transferred by KVConnector to decode workers.",
+                            eff_dt,
+                        )
 
                 non_mkv_preexisting: Dict[int, set[str]] = {}
                 non_mkv_attns: List[Any] = []
@@ -1933,28 +2530,82 @@ def _install_vllm_backend_and_hooks() -> List[str]:
                     )
                 )
                 n_rv_absorbed = 0
-                has_lora = getattr(vllm_config, "lora_config", None) is not None
                 m_cls_l = type(model).__name__.lower()
+                spec_cfg = getattr(vllm_config, "speculative_config", None)
+                target_mc = getattr(vllm_config, "model_config", None)
+                draft_mc = (
+                    getattr(spec_cfg, "draft_model_config", None)
+                    if spec_cfg is not None
+                    else None
+                )
                 is_spec_draft = (
-                    hasattr(model, "precompute_and_store_context_kv")
+                    (
+                        spec_cfg is not None
+                        and (
+                            (draft_mc is not None and model_config is draft_mc)
+                            or (target_mc is not None and model_config is not target_mc)
+                        )
+                    )
+                    or hasattr(model, "precompute_and_store_context_kv")
                     or hasattr(model, "dspark_layers")
                     or any(
                         tok in m_cls_l
-                        for tok in ("dflash", "dspark", "dspine", "xpress", "speculator")
+                        for tok in (
+                            "dflash",
+                            "dspark",
+                            "dspine",
+                            "xpress",
+                            "speculator",
+                            "assistant",
+                            "eagle",
+                            "medusa",
+                            "mtp",
+                            "draft",
+                        )
                     )
                 )
-                if (
+                is_shared_ipc_loader = (
+                    loader_cls_name in _SHARED_IPC_LOADERS
+                    or type(self).__name__ in _SHARED_IPC_LOADERS
+                )
+                can_absorb_rv = (
                     is_auto_absorb_rv_enabled()
                     and not has_lora
                     and not is_spec_draft
+                    and not is_shared_ipc_loader
                     and not getattr(model, "absorbed_manifold_rv", False)
-                ):
+                )
+                if can_absorb_rv:
                     n_rv_absorbed = _absorb_rv(model)
                     if n_rv_absorbed > 0:
                         _LOG.info(
                             "GigaKV plugin absorbed R_v into %d unquantized attention layer(s).",
                             n_rv_absorbed,
                         )
+                        # Invalidate _mkv_absorbed_rv if RLHF / sleep-wake reloads raw weights
+                        orig_lw = getattr(model, "load_weights", None)
+                        if callable(orig_lw) and not getattr(
+                            model, "_mkv_load_weights_wrapped", False
+                        ):
+                            def _mkv_invalidating_load_weights(*lw_args, **lw_kwargs):
+                                lw_res = orig_lw(*lw_args, **lw_kwargs)
+                                try:
+                                    model.absorbed_manifold_rv = False
+                                except Exception:  # noqa: BLE001
+                                    pass
+                                for _, m_sub in model.named_modules():
+                                    if getattr(m_sub, "_mkv_absorbed_rv", None) is True:
+                                        m_sub._mkv_absorbed_rv = False
+                                    a_sub = getattr(m_sub, "attn", None)
+                                    if a_sub is not None and _is_manifold_attn_module(a_sub):
+                                        a_sub._mkv_absorbed_rv = False
+                                return lw_res
+
+                            try:
+                                model.load_weights = _mkv_invalidating_load_weights
+                                model._mkv_load_weights_wrapped = True
+                            except Exception:  # noqa: BLE001
+                                pass
 
                 for mod_name, mod in model.named_modules():
                     attn = getattr(mod, "attn", None)
@@ -1969,10 +2620,13 @@ def _install_vllm_backend_and_hooks() -> List[str]:
                             is not None
                         )
                         mod_flag = getattr(mod, "_mkv_absorbed_rv", None)
-                        if is_kv_share_attn:
+                        if has_lora or is_spec_draft or is_shared_ipc_loader or is_kv_share_attn:
                             attn._mkv_absorbed_rv = False
                         elif mod_flag is not None:
                             attn._mkv_absorbed_rv = bool(mod_flag)
+                        if has_kv_transfer:
+                            attn._mkv_kv_transfer_active = True
+                            attn._mkv_disable_case_b_dual_band = True
                         if should_skip_layer0_keys(
                             layer_name=mod_name,
                             is_hybrid=is_hybrid,
@@ -2025,9 +2679,11 @@ def _install_vllm_backend_and_hooks() -> List[str]:
             if (
                 loader_cls is not None
                 and "load_model" in loader_cls.__dict__
-                and not getattr(loader_cls, "_mkv_plugin_patched", False)
+                and not loader_cls.__dict__.get("_mkv_plugin_patched", False)
             ):
-                loader_cls.load_model = _wrap_load_model(loader_cls.load_model)
+                loader_cls.load_model = _wrap_load_model(
+                    loader_cls.load_model, loader_cls_name=loader_cls_name
+                )
                 loader_cls._mkv_plugin_patched = True
                 notes.append("hooked %s" % loader_cls_name)
         except Exception:  # noqa: BLE001
@@ -2137,6 +2793,8 @@ __all__ = [
     "is_giga_dtype",
     "is_manifold_dtype",
     "supported_dtypes",
+    "servable_dtypes",
+    "cleanup_gigakv_runtime_state",
     "config_for_dtype",
     "preset_name_for_dtype",
     "handler_for_dtype",
