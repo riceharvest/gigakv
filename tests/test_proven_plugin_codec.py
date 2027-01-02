@@ -2328,7 +2328,7 @@ def test_wave5_all_plugin_codec_hopper_proofs(monkeypatch):
         zero_gpu_tensors=False, drop_p16_alias=True, clear_device_caches_flag=True,
     )
     assert len(ops_cleared) == 1
-    assert lyr._tq_cached is False and lyr._tq_PiT is None and lyr._mkv_R_k is None and lyr._mkv_R_q is None
+    assert not hasattr(lyr, "_tq_cached") and lyr._tq_PiT is None and lyr._mkv_R_k is None and lyr._mkv_R_q is None
     assert bld._local_tail_free == [4, 3, 2, 1]
     assert bld._local_tail_dec_cache_r == 0 and bld._bp_tail_high_water == 0
 
@@ -2511,3 +2511,178 @@ def test_wave5_all_plugin_codec_hopper_proofs(monkeypatch):
     m_nx.load_weights(["layer1.dense.weight"])
     assert m_nx.layer1._mkv_absorbed_rv is False and m_nx.layer1.attn._mkv_absorbed_rv is False
     assert getattr(m_nx, "_mkv_rv_absorbed_ever", False) is True  # persistent marker survives!
+
+
+def test_wave6_all_plugin_and_kernels_proofs(monkeypatch):
+    """Wave-6 mechanistic proofs (#367-#374) for plugin.py and kernels.py."""
+    from typing import NamedTuple
+    import gigakv as _gigakv_pkg
+    from gigakv import codec, kernels, plugin
+
+    # 1. #370 P0-2: NamedTuple AttentionSelectorConfig _replace() + _fields scan + use_kv_connector + envs/vllm_config flags
+    class _NTSelector(NamedTuple):
+        kv_cache_dtype: str = "giga_5b5b"
+        head_size: int = 128
+        use_kv_connector: bool = False
+        use_future_unknown_flag: bool = False
+        use_mla: bool = False
+
+    reg_mod = types.ModuleType("vllm.v1.attention.backends.registry")
+    class _FakeEnumW6:
+        @classmethod
+        def register(cls, name, path):
+            obj = types.SimpleNamespace(name=name, get_path=lambda p=path: p)
+            setattr(cls, name, obj)
+            return obj
+    reg_mod.AttentionBackendEnum = _FakeEnumW6
+    monkeypatch.setitem(sys.modules, "vllm.v1.attention.backends.registry", reg_mod)
+    seen_sel_dtypes: list[str] = []
+    cuda_mod = types.ModuleType("vllm.platforms.cuda")
+    class _FakeCudaW6:
+        @classmethod
+        def get_attn_backend_cls(cls, selected_backend, attn_selector_config, *args, **kwargs):
+            seen_sel_dtypes.append(attn_selector_config.kv_cache_dtype)
+            return selected_backend.get_path() if selected_backend is not None else "FALLBACK"
+    cuda_mod.CudaPlatformBase = _FakeCudaW6
+    monkeypatch.setitem(sys.modules, "vllm.platforms.cuda", cuda_mod)
+
+    # Also test #370 P0-3 (_mkv_align_heterogeneous_kv_block_size passes unproxied mkv_cls)
+    # and #370 P1-6 (compute_nixl_compatibility_hash rebinds nixl.base_worker by-value import)
+    plat_iface = types.ModuleType("vllm.platforms.interface")
+    hetero_seen: list = []
+    class _FakePlatIface:
+        @classmethod
+        def _align_heterogeneous_kv_block_size(cls, vllm_config, backend_cls):
+            hetero_seen.append(backend_cls)
+            return backend_cls
+    plat_iface.Platform = _FakePlatIface
+    monkeypatch.setitem(sys.modules, "vllm.platforms.interface", plat_iface)
+
+    nixl_meta = types.ModuleType("vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata")
+    nixl_bw = types.ModuleType("vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker")
+    def _orig_nixl_hash(vllm_config):
+        return "basehash"
+    nixl_meta.compute_nixl_compatibility_hash = _orig_nixl_hash
+    nixl_bw.compute_nixl_compatibility_hash = _orig_nixl_hash  # imported by value before hook!
+    monkeypatch.setitem(sys.modules, "vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata", nixl_meta)
+    monkeypatch.setitem(sys.modules, "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker", nixl_bw)
+
+    class _RealMkvCls:
+        pass
+    fake_vab = types.ModuleType("gigakv.vllm_attn_backend")
+    fake_vab.MANIFOLD_BACKEND_CLASSES = {"giga_5b5b": _RealMkvCls}
+    cow_calls: list = []
+    zero_calls: list = []
+    fake_vab.sync_sidecars_on_block_copy = lambda copies, block_stride=1: cow_calls.append((copies, block_stride))
+    fake_vab.invalidate_sidecars_on_block_zero = lambda bids, block_stride=1: zero_calls.append((bids, block_stride))
+    monkeypatch.setitem(sys.modules, "gigakv.vllm_attn_backend", fake_vab)
+    monkeypatch.setattr(_gigakv_pkg, "vllm_attn_backend", fake_vab, raising=False)
+
+    plugin._install_vllm_backend_and_hooks()
+
+    # NamedTuple with use_kv_connector=True routes cleanly to Giga5B5B!
+    r_kvc = _FakeCudaW6.get_attn_backend_cls(None, _NTSelector(use_kv_connector=True))
+    assert "Giga5B5B" in r_kvc
+    # NamedTuple with unknown use_future_unknown_flag=True fails closed AND _replace() downgrades kv_cache_dtype="auto"!
+    seen_sel_dtypes.clear()
+    r_unk = _FakeCudaW6.get_attn_backend_cls(None, _NTSelector(use_future_unknown_flag=True))
+    assert r_unk == "FALLBACK" and seen_sel_dtypes == ["auto"]
+
+    # _patch_decoder_attn_cls checks vllm_config.speculative_config.enable_adaptive_verification & VLLM_BATCH_INVARIANT
+    attn_mod = types.ModuleType("vllm.model_executor.layers.attention.attention")
+    class _FakeAttnW6:
+        def __init__(self, num_heads, head_size, cache_config=None):
+            self.seen_dt = getattr(cache_config, "cache_dtype", None)
+    attn_mod.Attention = _FakeAttnW6
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.layers.attention.attention", attn_mod)
+    cfg_mod = types.ModuleType("vllm.config")
+    cfg_mod.get_current_vllm_config = lambda: types.SimpleNamespace(
+        cache_config=types.SimpleNamespace(cache_dtype="giga_5b5b"),
+        speculative_config=types.SimpleNamespace(enable_adaptive_verification=True),
+        model_config=types.SimpleNamespace(rswa_window=None),
+        attention_config=types.SimpleNamespace(hisparse_config=None),
+    )
+    monkeypatch.setitem(sys.modules, "vllm.config", cfg_mod)
+    plugin._install_attention_layer_fallback_hook()
+    assert _FakeAttnW6(8, 128, cache_config=types.SimpleNamespace(cache_dtype="giga_5b5b")).seen_dt == "auto"
+
+    # #370 P0-3: _mkv_align_heterogeneous_kv_block_size passes real unproxied _RealMkvCls
+    vc_het = types.SimpleNamespace(
+        cache_config=types.SimpleNamespace(cache_dtype="giga_5b5b"),
+        model_config=types.SimpleNamespace(use_mla=False),
+    )
+    _FakePlatIface._align_heterogeneous_kv_block_size(vc_het, object)
+    assert hetero_seen == [_RealMkvCls]
+
+    # #370 P1-6: nixl.base_worker by-value import was rebound to patched hash
+    assert nixl_bw.compute_nixl_compatibility_hash is nixl_meta.compute_nixl_compatibility_hash
+    assert nixl_bw.compute_nixl_compatibility_hash(vc_het) != "basehash"
+
+    # #367 P1-3: gigakv_wire_fingerprint aligns codebook aliases with vllm_ops (continuous == lm2, lloyd_max == dp2)
+    vcfg_cb = types.SimpleNamespace(cache_config=types.SimpleNamespace(cache_dtype="giga_2b2b", block_size=64))
+    monkeypatch.setenv("GIGAKV_2B_CODEBOOK", "lm2")
+    fp_lm2 = plugin.gigakv_wire_fingerprint(vcfg_cb)
+    monkeypatch.setenv("GIGAKV_2B_CODEBOOK", "continuous")
+    fp_cont = plugin.gigakv_wire_fingerprint(vcfg_cb)
+    monkeypatch.setenv("GIGAKV_2B_CODEBOOK", "dp2")
+    fp_dp2 = plugin.gigakv_wire_fingerprint(vcfg_cb)
+    monkeypatch.setenv("GIGAKV_2B_CODEBOOK", "lloyd_max")
+    fp_bogus = plugin.gigakv_wire_fingerprint(vcfg_cb)
+    assert fp_lm2 == fp_cont and fp_dp2 == fp_bogus and fp_lm2 != fp_dp2
+
+    # #369 P1-4: _mkv_qk_norm_rope_layout is in _MKV_LAYER_ATTRS
+    assert "_mkv_qk_norm_rope_layout" in plugin._MKV_LAYER_ATTRS
+
+    # #370 P0-1: preserve_cg_ptrs=True keeps CG-locked GPU pointers intact on sleep(level=2)
+    cg_lyr = types.SimpleNamespace(
+        _mkv_cg_locked=True,
+        _tq_cached=True,
+        _tq_PiT=torch.ones(4),
+        _mkv_anchor_dc_slab=torch.ones(4),
+        _mkv_ready_sig=("sig",),
+    )
+    orig_pit = cg_lyr._tq_PiT
+    orig_adc = cg_lyr._mkv_anchor_dc_slab
+    monkeypatch.setitem(sys.modules, "gigakv.vllm_attn_backend", None)
+    plugin.cleanup_gigakv_runtime_state(
+        model=types.SimpleNamespace(named_modules=lambda: [("l", cg_lyr)]),
+        clear_scratch=False, clear_sidecars=True, clear_demote=False,
+        zero_gpu_tensors=False, drop_p16_alias=True, clear_device_caches_flag=True,
+        preserve_cg_ptrs=True,
+    )
+    assert cg_lyr._tq_PiT is orig_pit and cg_lyr._mkv_anchor_dc_slab is orig_adc and cg_lyr._mkv_ready_sig is None
+
+    # #370 P1-5: copy_kv_cache_blocks_inplace & KVBlockZeroer forward virtual block_stride > 1
+    monkeypatch.setitem(sys.modules, "gigakv.vllm_attn_backend", fake_vab)
+    wu_mod = types.ModuleType("vllm.v1.worker.utils")
+    wu_mod.copy_kv_cache_blocks_inplace = lambda kv_caches, num_blocks, copies: None
+    class _ZeroerStride:
+        kernel_block_stride = 4
+        def zero_block_ids(self, block_ids):
+            return None
+    wu_mod.KVBlockZeroer = _ZeroerStride
+    monkeypatch.setitem(sys.modules, "vllm.v1.worker.utils", wu_mod)
+    plugin._install_block_cow_and_zero_hooks()
+    wu_mod.copy_kv_cache_blocks_inplace([torch.zeros((16, 4))], 4, [(0, 1)])
+    _ZeroerStride().zero_block_ids([2])
+    assert cow_calls == [([(0, 1)], 4)]
+    assert zero_calls == [([2], 4)]
+
+    # #372 P1-3: kernels._DB_CARRIER_POW_CACHE invalidates on in-place omega_fast mutation & weakref GC
+    kernels.clear_device_caches()
+    c_db = codec.DualBandCarrier(
+        omega_fast=torch.tensor([0.1, 0.2], dtype=torch.float64),
+        fast_pair_indices=torch.tensor([0, 1], dtype=torch.long),
+        c_fast=torch.ones((1, 2, 2), dtype=torch.float32),
+        active_mask=torch.ones(1, dtype=torch.bool),
+        rotary_dim=8,
+        is_neox_style=True,
+    )
+    om0, cos0, _ = kernels._get_dual_band_carrier_pow_tensors(c_db, 2, 2, torch.device("cpu"))
+    c_db.omega_fast.fill_(0.5)
+    om1, cos1, _ = kernels._get_dual_band_carrier_pow_tensors(c_db, 2, 2, torch.device("cpu"))
+    assert om1 is not om0 and float(om1[0].item()) == pytest.approx(0.5) and not torch.allclose(cos0, cos1)
+    del c_db
+    import gc
+    gc.collect()
+    assert len(kernels._DB_CARRIER_POW_CACHE) == 0

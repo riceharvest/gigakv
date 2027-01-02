@@ -73,6 +73,7 @@ import math
 import os
 import threading
 import types
+import weakref
 from dataclasses import dataclass
 from typing import Dict, Optional, Sequence, Tuple
 
@@ -654,7 +655,10 @@ def _deq_s4d_2b_torch(raw_bytes: torch.Tensor, head_dim: int) -> torch.Tensor:
 
 _S4D_SHAPES_CACHE: Dict[Tuple[str, Optional[int]], torch.Tensor] = {}
 _DB_POWS_CACHE: Dict[Tuple[str, Optional[int]], torch.Tensor] = {}
-_DB_CARRIER_POW_CACHE: Dict[Tuple[int, str, Optional[int], int], Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+_DB_CARRIER_POW_CACHE: Dict[
+    Tuple[int, str, Optional[int], int, int, int],
+    Tuple[Optional[weakref.ReferenceType], Tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+] = {}
 _S4D_SHAPES_LOCK = threading.RLock()
 
 
@@ -737,14 +741,25 @@ def _get_dual_band_carrier_pow_tensors(
     M_pad: int,
     device: torch.device,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Return cached ``(omega_f64, cos_pow, sin_pow)`` on ``device`` (zero H2D during CG capture)."""
+    """Return cached ``(omega_f64, cos_pow, sin_pow)`` on ``device`` (zero H2D during CG capture).
+
+    Keyed on ``(id(carrier), dev_type, dev_idx, M_fast, M_pad, omega_ver)`` with a
+    ``weakref.ref`` identity guard so reused object IDs or in-place ``omega_fast``
+    mutations never return stale phase tables (#372 P1-3).
+    """
     dev = torch.device(device)
     dk = _dev_key(dev)
-    ck = (id(carrier), dk[0], dk[1], int(M_pad))
+    omega_attr = getattr(carrier, "omega_fast", None)
+    omega_ver = int(getattr(omega_attr, "_version", 0)) if omega_attr is not None else 0
+    cid = id(carrier)
+    ck = (cid, dk[0], dk[1], int(M_fast), int(M_pad), omega_ver)
     with _S4D_SHAPES_LOCK:
         cached = _DB_CARRIER_POW_CACHE.get(ck)
-    if cached is not None:
-        return cached
+        if cached is not None:
+            ref, entry = cached
+            if ref is None or ref() is carrier:
+                return entry
+            _DB_CARRIER_POW_CACHE.pop(ck, None)
     with torch.inference_mode(False), torch.no_grad():
         get_dt = getattr(carrier, "get_device_tensors", None)
         if callable(get_dt):
@@ -760,10 +775,22 @@ def _get_dual_band_carrier_pow_tensors(
         sin_pow = torch.sin(angles).to(torch.float32).contiguous()
     out = (omega_f64, cos_pow, sin_pow)
     if not _is_graph_capturing(dev):
+        def _evict(_ref, _cid=cid):
+            with _S4D_SHAPES_LOCK:
+                for k_old in [k for k in _DB_CARRIER_POW_CACHE if k[0] == _cid]:
+                    _DB_CARRIER_POW_CACHE.pop(k_old, None)
+
+        try:
+            c_ref: Optional[weakref.ReferenceType] = weakref.ref(carrier, _evict)
+        except TypeError:
+            c_ref = None
         with _S4D_SHAPES_LOCK:
+            # Prune stale versions for the same (cid, dev) before inserting
+            for k_old in [k for k in _DB_CARRIER_POW_CACHE if k[0] == cid and k[1] == dk[0] and k[2] == dk[1] and k != ck]:
+                _DB_CARRIER_POW_CACHE.pop(k_old, None)
             if len(_DB_CARRIER_POW_CACHE) > 256:
                 _DB_CARRIER_POW_CACHE.clear()
-            _DB_CARRIER_POW_CACHE[ck] = out
+            _DB_CARRIER_POW_CACHE[ck] = (c_ref, out)
     return out
 
 

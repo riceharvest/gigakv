@@ -218,7 +218,7 @@ def gigakv_wire_fingerprint(vllm_config: Any = None) -> str:
         if _g_equiv in PRESETS:
             canon_dt = _g_equiv
 
-    # Hash canonical runtime booleans rather than raw alias env strings (#340 P1-3)
+    # Hash canonical runtime booleans rather than raw alias env strings (#340 P1-3, #367 P1-3)
     try:
         from gigakv import vllm_ops as _vops
 
@@ -231,9 +231,11 @@ def gigakv_wire_fingerprint(vllm_config: Any = None) -> str:
             if canon_dt in PRESETS
             else _parse_bool_env("GIGAKV_V_PROJ_EXACT", default=False)
         )
+        cb2_lm = bool(getattr(_vops, "_is_2b_lm2_codebook_enabled")())
+        cb4_lm = bool(getattr(_vops, "_is_4b_lm4_codebook_enabled")())
     except Exception:  # noqa: BLE001
         rot_raw = os.environ.get("VLLM_MANIFOLD_ROTATION", "").strip().lower()
-        if rot_raw in ("rht2", "fwht", "hadamard"):
+        if rot_raw in ("rht2", "fwht", "fwht2"):
             rht2_on = True
         elif rot_raw in ("haar", "qr", "ortho"):
             rht2_on = False
@@ -243,14 +245,16 @@ def gigakv_wire_fingerprint(vllm_config: Any = None) -> str:
         skip_l0_on = _parse_bool_env("MANIFOLD_KV_SKIP_L0_KEYS", "VLLM_MANIFOLD_SKIP_L0_KEYS", default=False)
         fp8_5b_on = _parse_bool_env("GIGAKV_5B_FP8_MMA", default=False)
         v_proj_exact_on = _parse_bool_env("GIGAKV_V_PROJ_EXACT", default=False)
+        cb2_raw = os.environ.get("GIGAKV_2B_CODEBOOK", "dp2").strip().lower()
+        cb4_raw = os.environ.get("GIGAKV_4B_CODEBOOK", "dp4").strip().lower()
+        cb2_lm = cb2_raw in ("lm2", "lm", "continuous", "max1960", "legacy")
+        cb4_lm = cb4_raw in ("lm4", "lm", "continuous", "max1960", "legacy")
 
-    cb2_raw = os.environ.get("GIGAKV_2B_CODEBOOK", "dp2").strip().lower()
-    cb4_raw = os.environ.get("GIGAKV_4B_CODEBOOK", "dp4").strip().lower()
     factors = {
         "preset": canon_dt,
         "rht2": "1" if rht2_on else "0",
-        "cb2": "lm2" if cb2_raw in ("lm", "lm2", "lloyd_max") else "dp2",
-        "cb4": "lm4" if cb4_raw in ("lm", "lm4", "lloyd_max") else "dp4",
+        "cb2": "lm2" if cb2_lm else "dp2",
+        "cb4": "lm4" if cb4_lm else "dp4",
         "fp8_5b": "1" if fp8_5b_on else "0",
         "v_proj_exact": "1" if v_proj_exact_on else "0",
         "dual_band": "1" if dual_band_on else "0",
@@ -1203,6 +1207,7 @@ _ALLOWED_MANIFOLD_ENUMS: Mapping[str, str] = {
 _MKV_LAYER_ATTRS: Tuple[str, ...] = (
     "_mkv_qk_norm",
     "_mkv_qk_norm_neox",
+    "_mkv_qk_norm_rope_layout",
     "_mkv_is_hybrid",
     "_mkv_rope_params",
     "_mkv_dual_band_carrier",
@@ -1702,6 +1707,8 @@ def _install_attention_layer_fallback_hook() -> None:
                     cur_vc = _current_vllm_cfg()
                 cur_mc = getattr(cur_vc, "model_config", None) if cur_vc is not None else None
                 cur_pc = getattr(cur_vc, "parallel_config", None) if cur_vc is not None else None
+                cur_sc = getattr(cur_vc, "speculative_config", None) if cur_vc is not None else None
+                cur_ac = getattr(cur_vc, "attention_config", None) if cur_vc is not None else None
                 if not use_mm_prefix and cur_mc is not None and bool(getattr(cur_mc, "is_mm_prefix_lm", False)):
                     use_mm_prefix = True
                 use_dcp = bool(arg_map.get("use_dcp", False)) or (
@@ -1710,13 +1717,31 @@ def _install_attention_layer_fallback_hook() -> None:
                 use_pcp = bool(arg_map.get("use_pcp", False)) or (
                     cur_pc is not None and int(getattr(cur_pc, "prefill_context_parallel_size", 1) or 1) > 1
                 )
-                use_adaptive = bool(arg_map.get("use_adaptive_verification", False))
-                use_sparse = bool(arg_map.get("use_sparse", False)) or bool(arg_map.get("use_hisparse", False))
-                use_rswa = bool(arg_map.get("use_rswa", False)) or (arg_map.get("rswa_window", None) is not None)
+                use_adaptive = bool(arg_map.get("use_adaptive_verification", False)) or (
+                    cur_sc is not None and bool(getattr(cur_sc, "enable_adaptive_verification", False))
+                )
+                use_sparse = (
+                    bool(arg_map.get("use_sparse", False))
+                    or bool(arg_map.get("use_hisparse", False))
+                    or (cur_ac is not None and getattr(cur_ac, "hisparse_config", None) is not None)
+                )
+                use_rswa = (
+                    bool(arg_map.get("use_rswa", False))
+                    or (arg_map.get("rswa_window", None) is not None)
+                    or (cur_mc is not None and getattr(cur_mc, "rswa_window", None) is not None)
+                )
+                use_batch_inv = bool(arg_map.get("use_batch_invariant", False))
+                if not use_batch_inv:
+                    try:
+                        _envs_mod = sys.modules.get("vllm.envs") or importlib.import_module("vllm.envs")
+                        use_batch_inv = bool(getattr(_envs_mod, "VLLM_BATCH_INVARIANT", False))
+                    except Exception:  # noqa: BLE001
+                        use_batch_inv = _parse_bool_env("VLLM_BATCH_INVARIANT", default=False)
                 use_extra_unsup = (
                     bool(arg_map.get("use_alibi_sqrt", False))
                     or (arg_map.get("chunk_lookback", None) is not None)
                     or bool(arg_map.get("use_per_head_quant_scales", False))
+                    or use_batch_inv
                 )
                 attn_chunk_sz = arg_map.get("attention_chunk_size", None)
                 use_chunked_local = bool(arg_map.get("use_chunked_local_attention", False)) or (
@@ -2403,6 +2428,7 @@ def cleanup_gigakv_runtime_state(
     zero_gpu_tensors: bool = True,
     drop_p16_alias: bool = False,
     clear_device_caches_flag: bool = False,
+    preserve_cg_ptrs: bool = False,
 ) -> int:
     """Release GigaKV scratch buffers and clear stale sidecar/demotion/builder state on
     vLLM `sleep()`, `wake_up()`, or `reset_prefix_cache()`.
@@ -2426,7 +2452,7 @@ def cleanup_gigakv_runtime_state(
         except Exception as exc:  # noqa: BLE001
             _LOG.warning("GigaKV: clear_scratch_kv() failed during cleanup: %s", exc)
 
-    if clear_device_caches_flag:
+    if clear_device_caches_flag and not preserve_cg_ptrs:
         for _mod_name in ("gigakv.codec", "gigakv.kernels", "gigakv.kernels_hopper", "gigakv.vllm_ops"):
             try:
                 _m = sys.modules.get(_mod_name)
@@ -2489,6 +2515,8 @@ def cleanup_gigakv_runtime_state(
                         kw["drop_p16_alias"] = bool(drop_p16_alias)
                     if "clear_device_caches_flag" in sig.parameters:
                         kw["clear_device_caches_flag"] = bool(clear_device_caches_flag)
+                    if "preserve_cg_ptrs" in sig.parameters:
+                        kw["preserve_cg_ptrs"] = bool(preserve_cg_ptrs)
                     if "reset_builders" in sig.parameters:
                         kw["reset_builders"] = True
                     res = reset_fn(**kw)
@@ -2500,9 +2528,9 @@ def cleanup_gigakv_runtime_state(
                 else:
                     delegated_count = len(layers_to_clean)
 
-            # Unlock CUDA-graph workspaces on sleep/wake/reset (#263 P1-1)
+            # Unlock CUDA-graph workspaces on reset unless sleep/discard preserves live CG pointers (#263 P1-1, #370 P0-1)
             unlock_fn = getattr(_vab, "unlock_cudagraph_workspaces", None)
-            if callable(unlock_fn) and (drop_p16_alias or clear_sidecars):
+            if callable(unlock_fn) and not preserve_cg_ptrs and (drop_p16_alias or clear_sidecars):
                 try:
                     unlock_fn()
                 except Exception as exc:  # noqa: BLE001
@@ -2542,11 +2570,18 @@ def cleanup_gigakv_runtime_state(
                 if isinstance(sown, dict):
                     sown.clear()
             if clear_device_caches_flag:
-                if hasattr(lyr, "_tq_cached"):
-                    lyr._tq_cached = False
-                for _rot_a in ("_tq_PiT", "_mkv_R_k", "_mkv_R_q", "_mkv_ready_sig"):
-                    if hasattr(lyr, _rot_a):
-                        setattr(lyr, _rot_a, None)
+                cg_locked = bool(getattr(lyr, "_mkv_cg_locked", False))
+                if not (preserve_cg_ptrs and cg_locked):
+                    if hasattr(lyr, "_tq_cached"):
+                        try:
+                            delattr(lyr, "_tq_cached")
+                        except Exception:  # noqa: BLE001
+                            lyr._tq_cached = False
+                    for _rot_a in ("_tq_PiT", "_mkv_R_k", "_mkv_R_q", "_mkv_ready_sig"):
+                        if hasattr(lyr, _rot_a):
+                            setattr(lyr, _rot_a, None)
+                elif hasattr(lyr, "_mkv_ready_sig"):
+                    lyr._mkv_ready_sig = None
             if clear_demote:
                 ctrl_alias = getattr(lyr, "_mkv_nested_ctrl", None)
                 if ctrl_alias is not None:
@@ -2597,13 +2632,18 @@ def cleanup_gigakv_runtime_state(
                 lyr._mkv_prefill_rot = None
                 touched = True
             if clear_device_caches_flag:
-                if hasattr(lyr, "_tq_cached"):
-                    lyr._tq_cached = False
-                    touched = True
-                for _rot_a in ("_tq_PiT", "_mkv_R_k", "_mkv_R_q"):
-                    if hasattr(lyr, _rot_a):
-                        setattr(lyr, _rot_a, None)
+                cg_locked = bool(getattr(lyr, "_mkv_cg_locked", False))
+                if not (preserve_cg_ptrs and cg_locked):
+                    if hasattr(lyr, "_tq_cached"):
+                        try:
+                            delattr(lyr, "_tq_cached")
+                        except Exception:  # noqa: BLE001
+                            lyr._tq_cached = False
                         touched = True
+                    for _rot_a in ("_tq_PiT", "_mkv_R_k", "_mkv_R_q"):
+                        if hasattr(lyr, _rot_a):
+                            setattr(lyr, _rot_a, None)
+                            touched = True
             if zero_gpu_tensors:
                 b2s = getattr(lyr, "_mkv_blk_to_sink", None)
                 if isinstance(b2s, torch.Tensor):
@@ -2615,8 +2655,9 @@ def cleanup_gigakv_runtime_state(
                         _buf.zero_()
                         touched = True
             if drop_p16_alias and hasattr(lyr, "_mkv_anchor_dc_slab"):
-                lyr._mkv_anchor_dc_slab = None
-                touched = True
+                if not (preserve_cg_ptrs and bool(getattr(lyr, "_mkv_cg_locked", False))):
+                    lyr._mkv_anchor_dc_slab = None
+                    touched = True
             lru = getattr(lyr, "_local_tail_lru", None)
             if hasattr(lru, "clear"):
                 lru.clear()
@@ -2657,13 +2698,25 @@ def _install_block_cow_and_zero_hooks() -> None:
         wu_mod = importlib.import_module("vllm.v1.worker.utils")
     except Exception:  # noqa: BLE001
         wu_mod = None
+    def _infer_block_stride(kv_caches: Any, num_blocks: Any) -> int:
+        if not isinstance(num_blocks, int) or num_blocks <= 0 or kv_caches is None:
+            return 1
+        seq = kv_caches.values() if isinstance(kv_caches, Mapping) else (kv_caches if isinstance(kv_caches, (list, tuple)) else (kv_caches,))
+        for item in seq:
+            if isinstance(item, torch.Tensor) and item.dim() >= 1 and item.shape[0] >= num_blocks:
+                if (int(item.shape[0]) % num_blocks) == 0:
+                    return max(1, int(item.shape[0]) // num_blocks)
+        return 1
+
     if wu_mod is not None:
         orig_copy = getattr(wu_mod, "copy_kv_cache_blocks_inplace", None)
         if callable(orig_copy) and not getattr(orig_copy, "_mkv_cow_patched", False):
             def _mkv_copy_kv_cache_blocks_inplace(*args, **kwargs):
                 res = orig_copy(*args, **kwargs)
                 # Real vLLM V1 signature: (kv_caches, num_blocks, kv_cache_block_copies)
-                # Keep 1-arg (src_to_dsts,) compatibility for unit tests (#335 P0-4).
+                # Keep 1-arg (src_to_dsts,) compatibility for unit tests (#335 P0-4, #370 P1-5).
+                kv_caches_arg = kwargs.get("kv_caches", args[0] if len(args) >= 3 else None)
+                num_blocks_arg = kwargs.get("num_blocks", args[1] if len(args) >= 3 else None)
                 if "kv_cache_block_copies" in kwargs:
                     copies_arg = kwargs["kv_cache_block_copies"]
                 elif len(args) >= 3:
@@ -2675,12 +2728,20 @@ def _install_block_cow_and_zero_hooks() -> None:
                 else:
                     copies_arg = None
                 if copies_arg is not None:
+                    b_stride = _infer_block_stride(kv_caches_arg, num_blocks_arg)
                     try:
                         _vab = _get_vllm_attn_backend()
 
                         sync_fn = getattr(_vab, "sync_sidecars_on_block_copy", None)
                         if callable(sync_fn):
-                            sync_fn(copies_arg)
+                            try:
+                                _sync_params = inspect.signature(sync_fn).parameters
+                            except (ValueError, TypeError):
+                                _sync_params = {}
+                            if b_stride > 1 or "block_stride" in _sync_params:
+                                sync_fn(copies_arg, block_stride=b_stride)
+                            else:
+                                sync_fn(copies_arg)
                     except Exception as exc:  # noqa: BLE001
                         _LOG.warning("GigaKV: sync_sidecars_on_block_copy failed: %s", exc)
                 return res
@@ -2721,12 +2782,30 @@ def _install_block_cow_and_zero_hooks() -> None:
         def _make_zero_wrap(_orig):
             def _mkv_zero_block_ids(self, block_ids, *args, **kwargs):
                 res = _orig(self, block_ids, *args, **kwargs)
+                b_stride = 1
+                for _s_attr in ("kernel_block_stride", "block_ratio", "ratio"):
+                    _sv = getattr(self, _s_attr, None)
+                    if isinstance(_sv, int) and _sv > 1:
+                        b_stride = _sv
+                        break
+                if b_stride == 1:
+                    b_stride = _infer_block_stride(
+                        getattr(self, "kv_caches", None),
+                        getattr(self, "num_blocks", None),
+                    )
                 try:
                     _vab = _get_vllm_attn_backend()
 
                     inv_fn = getattr(_vab, "invalidate_sidecars_on_block_zero", None)
                     if callable(inv_fn):
-                        inv_fn(block_ids)
+                        try:
+                            _inv_params = inspect.signature(inv_fn).parameters
+                        except (ValueError, TypeError):
+                            _inv_params = {}
+                        if b_stride > 1 or "block_stride" in _inv_params:
+                            inv_fn(block_ids, block_stride=b_stride)
+                        else:
+                            inv_fn(block_ids)
                 except Exception as exc:  # noqa: BLE001
                     _LOG.warning("GigaKV: invalidate_sidecars_on_block_zero failed: %s", exc)
                 return res
@@ -2832,6 +2911,7 @@ def _install_worker_lifecycle_hooks() -> None:
                                 clear_demote=True,
                                 zero_gpu_tensors=False,
                                 drop_p16_alias=True,
+                                preserve_cg_ptrs=True,
                             )
                         return _orig(self, *args, **kwargs)
                     if _mname == "sleep":
@@ -2840,7 +2920,7 @@ def _install_worker_lifecycle_hooks() -> None:
                             lvl_i = int(level)
                         except Exception:  # noqa: BLE001
                             lvl_i = 1
-                        # Never zero GPU sidecars during sleep() (VMM unmap hazard, #209 P0-2)
+                        # Never zero GPU sidecars or drop CG-captured pointers during sleep() (#209 P0-2, #370 P0-1)
                         cleanup_gigakv_runtime_state(
                             _get_model(self),
                             clear_scratch=True,
@@ -2849,6 +2929,7 @@ def _install_worker_lifecycle_hooks() -> None:
                             zero_gpu_tensors=False,
                             drop_p16_alias=True,
                             clear_device_caches_flag=(lvl_i >= 2),
+                            preserve_cg_ptrs=True,
                         )
                         return _orig(self, *args, **kwargs)
                     res = _orig(self, *args, **kwargs)
@@ -3068,18 +3149,22 @@ def _install_vllm_backend_and_hooks() -> List[str]:
             or getattr(attn_selector_config, "is_causal", True) is False
         ) and (not _is_non_causal_native_enabled()):
             return False
-        # Fail-closed scan of unknown `use_*` True booleans on future vLLM releases (#269 P0-2)
+        # Fail-closed scan of unknown `use_*` True booleans on future vLLM releases (#269 P0-2, #370 P0-2)
         _SAFE_USE_FLAGS = frozenset({
             "use_non_causal",
             "use_sinks",
             "use_output",
             "use_cuda_graph",
+            "use_kv_connector",
         })
-        cfg_attrs = (
-            {f.name: getattr(attn_selector_config, f.name) for f in dataclasses.fields(attn_selector_config)}
-            if dataclasses.is_dataclass(attn_selector_config)
-            else vars(attn_selector_config) if hasattr(attn_selector_config, "__dict__") else {}
-        )
+        if dataclasses.is_dataclass(attn_selector_config):
+            cfg_attrs = {f.name: getattr(attn_selector_config, f.name) for f in dataclasses.fields(attn_selector_config)}
+        elif hasattr(attn_selector_config, "_fields"):
+            cfg_attrs = {fn: getattr(attn_selector_config, fn) for fn in getattr(attn_selector_config, "_fields", ())}
+        elif hasattr(attn_selector_config, "__dict__"):
+            cfg_attrs = vars(attn_selector_config)
+        else:
+            cfg_attrs = {}
         for attr_k, attr_v in cfg_attrs.items():
             if attr_k.startswith("use_") and attr_k not in _SAFE_USE_FLAGS and attr_v is True:
                 return False
@@ -3176,6 +3261,13 @@ def _install_vllm_backend_and_hooks() -> List[str]:
         """
         if kv_dtype not in registered_enums:
             return attn_selector_config
+        # NamedTuple (real vLLM AttentionSelectorConfig) uses _replace() (#370 P0-2)
+        replace_nt = getattr(attn_selector_config, "_replace", None)
+        if callable(replace_nt):
+            try:
+                return replace_nt(kv_cache_dtype="auto")
+            except Exception:  # noqa: BLE001
+                pass
         try:
             if dataclasses.is_dataclass(attn_selector_config):
                 return dataclasses.replace(attn_selector_config, kv_cache_dtype="auto")
@@ -3534,13 +3626,9 @@ def _install_vllm_backend_and_hooks() -> List[str]:
 
                     mkv_cls = MANIFOLD_BACKEND_CLASSES.get(cache_dtype)
                     if mkv_cls is not None:
-                        eff_a1 = _compute_hybrid_effective_page_size(
-                            vllm_config, cache_dtype, mkv_cls, is_mamba_hybrid=False
-                        )
-                        if eff_a1 is not None and eff_a1 > 0:
-                            backend_cls = _make_fixed_page_backend_proxy(mkv_cls, eff_a1)
-                        else:
-                            backend_cls = mkv_cls
+                        # Pass real unproxied mkv_cls so upstream _align_heterogeneous_kv_block_size
+                        # sees the true compressed primary_page (never spoofed to BF16/LCM, #370 P0-3).
+                        backend_cls = mkv_cls
                 _vc_ctx = contextlib.nullcontext()
                 try:
                     _vcm = importlib.import_module("vllm.config.vllm")
@@ -3954,9 +4042,9 @@ def _install_vllm_backend_and_hooks() -> List[str]:
                     has_separate_page_groups=sep_grp,
                 ):
                     attn._mkv_skip_l0_keys = True
-                # Propagate parent-level QK-norm / Dual-Band attachments to ModuleList children (#284 P0-1)
+                # Propagate parent-level QK-norm / Dual-Band attachments to ModuleList children (#284 P0-1, #369 P1-4)
                 if len(child_attns) > 1:
-                    for _p_attr in ("_mkv_qk_norm", "_mkv_qk_norm_neox", "_mkv_rope_params", "_mkv_dual_band_carrier", "_mkv_dual_band_source"):
+                    for _p_attr in ("_mkv_qk_norm", "_mkv_qk_norm_neox", "_mkv_qk_norm_rope_layout", "_mkv_rope_params", "_mkv_dual_band_carrier", "_mkv_dual_band_source"):
                         if not hasattr(attn, _p_attr) and hasattr(mod, _p_attr):
                             setattr(attn, _p_attr, getattr(mod, _p_attr))
         if n_qk > 0:
@@ -4243,7 +4331,17 @@ def _install_vllm_backend_and_hooks() -> List[str]:
                     _mkv_compute_nixl_hash._mkv_plugin_patched = True  # type: ignore[attr-defined]
                     return _mkv_compute_nixl_hash
 
-                nixl_mod.compute_nixl_compatibility_hash = _make_nixl_hash_wrap(orig_hash_fn)
+                wrapped_nixl = _make_nixl_hash_wrap(orig_hash_fn)
+                nixl_mod.compute_nixl_compatibility_hash = wrapped_nixl
+                # Rebind by-value import in nixl.base_worker if already loaded (#370 P1-6)
+                _bw_mod = sys.modules.get(
+                    "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker"
+                )
+                if _bw_mod is not None and getattr(_bw_mod, "compute_nixl_compatibility_hash", None) is orig_hash_fn:
+                    try:
+                        _bw_mod.compute_nixl_compatibility_hash = wrapped_nixl
+                    except Exception:  # noqa: BLE001
+                        pass
                 notes.append("hooked compute_nixl_compatibility_hash")
                 break
         except Exception:  # noqa: BLE001

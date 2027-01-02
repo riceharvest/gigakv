@@ -1619,8 +1619,9 @@ class DualBandCarrier:
         dev = torch.device(device)
         cf_ver = int(getattr(self.c_fast, "_version", 0))
         am_ver = int(getattr(self.active_mask, "_version", 0))
+        om_ver = int(getattr(self.omega_fast, "_version", 0))
         dev_str = _canon_device_key(dev)
-        key = (dev_str, cf_ver, am_ver)
+        key = (dev_str, cf_ver, am_ver, om_ver)
         cached = self._dev_cache.get(key)
         if cached is not None:
             return cached
