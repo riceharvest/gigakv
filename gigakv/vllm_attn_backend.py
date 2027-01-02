@@ -1964,6 +1964,7 @@ class ManifoldAttentionMetadataBuilder(TurboQuantMetadataBuilder):
         self._local_tail_dec_cache_r = 0
         self._local_tail_dec_prev_sl = None
         self._bp_tail_high_water = 0
+        self._has_served_live_step = False
 
         # Scope warmup reset to layers owned by this metadata builder's KV group so
         # multi-group models (e.g., Gemma-4 D=512 + D=256, target + MTP) never wipe
@@ -2342,6 +2343,7 @@ class ManifoldAttentionMetadataBuilder(TurboQuantMetadataBuilder):
         # Dual-Band carriers, local tails, or nested pages!
         if not (self._cg_locked and self._has_served_live_step):
             self._reset_warmup_state_for_capture()
+            self._has_served_live_step = False
         self._in_cg_capture = True
         cam = common_attn_metadata
         assert self.reorder_batch_threshold is not None
@@ -2362,6 +2364,10 @@ class ManifoldAttentionMetadataBuilder(TurboQuantMetadataBuilder):
             if clear_hi > 0:
                 self._bp_tail_blk_table[:clear_hi].zero_()
             self._bp_tail_high_water = num_reqs
+            # Zeroing `_bp_tail_blk_table` invalidates the decode-tail fast-path cache so
+            # resuming live decode after a runtime DP idle replay repopulates `tail_blk_table`!
+            self._local_tail_dec_cache_key = None
+            self._local_tail_dec_prev_sl = None
         self._cg_locked = True
         sub_blk_cap = (
             _ANCHOR_PAGE_SIZE

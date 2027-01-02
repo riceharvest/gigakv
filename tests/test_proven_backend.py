@@ -1996,10 +1996,47 @@ def test_wave5_vllm_v1_full_cg_dp_idle_profile_cg_sink_budget_and_sleep_wake(mon
     assert int(lay_p16._mkv_blk_to_sink[0].item()) == 3, "DP idle CG wiped live b2s!"
     assert lay_p16._mkv_blk_to_sink_map.get(0) == 3, "DP idle CG wiped live sink_map!"
     assert lay_p16._mkv_dual_band_carrier == "live_block0_carrier", "DP idle CG wiped live Dual-Band carrier!"
-    # unlock_cudagraph_workspaces() resets _has_served_live_step so real recapture cleans cleanly
+    # #351 Catch 2: profile_run/PIECEWISE build() -> cg1 (dirty) -> cg2 MUST still clear dirt!
     vab.unlock_cudagraph_workspaces()
     assert b_dp._cg_locked is False and b_dp._has_served_live_step is False
+    _ = b_dp.build(0, cam_live)  # Simulates PIECEWISE warmup build() setting _has_served_live_step=True
+    _ = b_dp.build_for_cudagraph_capture(cam_dummy_1)  # Descriptor #1 (B=1)
+    assert b_dp._cg_locked is True and b_dp._has_served_live_step is False
+    lay_p16._mkv_anchor_dc_slab[0].fill_(99.0)
+    lay_p16._mkv_blk_to_sink[0] = 5
+    lay_p16._mkv_blk_to_sink_map[0] = 5
+    _ = b_dp.build_for_cudagraph_capture(cam_dummy_1)  # Descriptor #2 (B=2) MUST clear desc #1 dirt!
+    assert float(lay_p16._mkv_anchor_dc_slab[0].abs().max().item()) == 0.0, "Desc #2 left desc #1 DC dirt!"
+    assert int(lay_p16._mkv_blk_to_sink[0].item()) == -1, "Desc #2 left desc #1 b2s dirt!"
+    assert lay_p16._mkv_blk_to_sink_map == {}, "Desc #2 left desc #1 sink_map dirt!"
     monkeypatch.delenv("VLLM_MANIFOLD_ANCHOR_PAGE_16", raising=False)
+
+    # #351 Catch 1: DP idle dummy FULL-CG replay MUST NOT leave stale _local_tail_dec_cache_key
+    # returning tail_blk_table[0, 0] == 0 on the next resuming real decode step!
+    b_loc_dp = vab.ManifoldAttentionMetadataBuilder(spec_cg, ["l.cg"], vc_cg, dev)
+    _ = b_loc_dp.build_for_cudagraph_capture(cam_dummy_1)
+    cam_rA_65 = types.SimpleNamespace(
+        seq_lens=torch.tensor([65], device=dev, dtype=torch.int32),
+        seq_lens_cpu_upper_bound=torch.tensor([65], dtype=torch.int32),
+        slot_mapping=torch.tensor([64], device=dev, dtype=torch.int64),
+        block_table_tensor=torch.tensor([[0, 1]], device=dev, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 1], device=dev, dtype=torch.int32),
+        query_start_loc_cpu=torch.tensor([0, 1], dtype=torch.int32),
+        num_actual_tokens=1, max_query_len=1, max_seq_len=65, req_ids=["reqA"],
+    )
+    m65 = b_loc_dp.build(0, cam_rA_65)
+    s0 = int(m65.tail_blk_table[0, 0].item())
+    assert s0 > 0
+    cam_rA_66 = types.SimpleNamespace(**{**cam_rA_65.__dict__, "seq_lens": torch.tensor([66], device=dev, dtype=torch.int32), "seq_lens_cpu_upper_bound": torch.tensor([66], dtype=torch.int32), "slot_mapping": torch.tensor([65], device=dev, dtype=torch.int64), "max_seq_len": 66})
+    m66 = b_loc_dp.build(0, cam_rA_66)
+    assert int(m66.tail_blk_table[0, 0].item()) == s0
+    m_idle = b_loc_dp.build_for_cudagraph_capture(cam_dummy_1)
+    assert int(m_idle.tail_blk_table[0, 0].item()) == 0
+    cam_rA_67 = types.SimpleNamespace(**{**cam_rA_65.__dict__, "seq_lens": torch.tensor([67], device=dev, dtype=torch.int32), "seq_lens_cpu_upper_bound": torch.tensor([67], dtype=torch.int32), "slot_mapping": torch.tensor([66], device=dev, dtype=torch.int64), "max_seq_len": 67})
+    m67 = b_loc_dp.build(0, cam_rA_67)
+    assert int(m67.tail_blk_table[0, 0].item()) == s0, (
+        f"DP idle CG dropped live local tail slot on resuming decode: expected {s0}, got {int(m67.tail_blk_table[0, 0].item())}!"
+    )
 
     # (d) #334 P0-2: 128L Hk=8 D=256 post-profile step with tail_slots=1028 MUST NOT grow
     #     _mkv_sink_k/v past 512 MiB aggregate budget (0 B post-profile spike)!
