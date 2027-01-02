@@ -119,8 +119,9 @@ BG_PIDS+=("${PREFETCH_PID}")
 # ---------------------------------------------------------------------------
 MRCR_MANIFEST="${OUT_DIR}/mrcr_160_ids.json"
 MRCR_JSON="${OUT_DIR}/mrcr_256k.json"
+MRCR_PY="${OUT_DIR}/_run_mrcr.py"
 log "Running openai/mrcr 256K (n=20/bucket = 160 paired CRN prompts) across: ${MRCR_ARMS}"
-"${PY_RH}" - "${INSTRUCT_HF}" "${MRCR_MANIFEST}" "${MRCR_JSON}" "${MRCR_ARMS}" "${GPU_MEM}" "${OVERWRITE}" <<'PY'
+cat > "${MRCR_PY}" <<'PY'
 import gc, json, os, random, sys, time
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -128,32 +129,7 @@ import torch
 from datasets import load_dataset
 from vllm import LLM, SamplingParams
 
-model_id, manifest_p, out_p, arms_csv, gpu_mem, overwrite = (
-    sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], float(sys.argv[5]), sys.argv[6] == "1"
-)
-
 BUCKETS = [(4096, 8192), (8192, 16384), (16384, 32768), (32768, 65536), (65536, 98304), (98304, 131072), (131072, 196608), (196608, 262144)]
-ds = load_dataset("openai/mrcr", split="train")
-if manifest_p.is_file():
-    sel_indices = json.loads(manifest_p.read_text())
-else:
-    rng = random.Random(20260511)
-    by_b = {f"{lo}_{hi}": [] for lo, hi in BUCKETS}
-    for idx, row in enumerate(ds):
-        if int(row.get("n_needles", 2)) != 2:
-            continue
-        est_toks = len(str(row.get("prompt", ""))) // 4
-        for lo, hi in BUCKETS:
-            if lo <= est_toks < hi:
-                by_b[f"{lo}_{hi}"].append(idx)
-                break
-    sel_indices = {}
-    for bname, idxs in by_b.items():
-        rng.shuffle(idxs)
-        sel_indices[bname] = sorted(idxs[:20])
-    manifest_p.write_text(json.dumps(sel_indices, indent=2) + "\n")
-
-state = json.loads(out_p.read_text()) if (out_p.is_file() and not overwrite) else {"model": model_id, "gpu": torch.cuda.get_device_name(0), "arms": {}}
 
 def _grade(pred: str, answer: str, prefix: str) -> float:
     if prefix and not pred.startswith(prefix):
@@ -178,61 +154,96 @@ def _format_mrcr_prompt(raw_prompt, tokenizer) -> str:
         return tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
     return str(raw_prompt)
 
-flat_items = []
-for bname, idxs in sel_indices.items():
-    for idx in idxs:
-        row = ds[idx]
-        flat_items.append((bname, idx, row["prompt"], row["answer"], row.get("random_string_to_prepend", "")))
-
-for arm in arms_csv.split(","):
-    if arm in state["arms"] and not overwrite:
-        print(f"[MRCR skip/resume] {arm}", flush=True)
-        continue
-    t0 = time.time()
-    if arm.startswith(("giga_", "manifold_")):
-        os.environ["GIGAKV_PROFILE"] = "enterprise"
-        os.environ["VLLM_MANIFOLD_AUTO_DEMOTE"] = "0"
-        os.environ["GIGAKV_AUTO_ABSORB_RV"] = "1"
-        os.environ["GIGAKV_5B_FP8_MMA"] = "0"
-    else:
-        for _k in (
-            "GIGAKV_PROFILE",
-            "MANIFOLD_KV_PROFILE",
-            "GIGAKV_DTYPE",
-            "MANIFOLD_KV",
-            "GIGA_KV",
-            "GIGAKV_AUTO_ABSORB_RV",
-            "VLLM_MANIFOLD_AUTO_DEMOTE",
-            "GIGAKV_5B_FP8_MMA",
-        ):
-            os.environ.pop(_k, None)
-    llm = LLM(
-        model=model_id,
-        tensor_parallel_size=1,
-        kv_cache_dtype=arm,
-        gpu_memory_utilization=gpu_mem,
-        max_model_len=262144,
-        enable_prefix_caching=False,
+def main() -> None:
+    model_id, manifest_p, out_p, arms_csv, gpu_mem, overwrite = (
+        sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], float(sys.argv[5]), sys.argv[6] == "1"
     )
-    tok = llm.get_tokenizer()
-    formatted_prompts = [_format_mrcr_prompt(x[2], tok) for x in flat_items]
-    sp = SamplingParams(temperature=0.0, max_tokens=2048)
-    outs = llm.generate(formatted_prompts, sp)
-    per_b = {b: [] for b in sel_indices}
-    for (bname, idx, _, ans, pref), o in zip(flat_items, outs):
-        pred = o.outputs[0].text if o.outputs else ""
-        per_b[bname].append({"idx": idx, "score": round(_grade(pred, ans, pref), 6)})
-    b_means = {b: round(sum(x["score"] for x in xs) / max(len(xs), 1), 6) for b, xs in per_b.items()}
-    auc = round(sum(b_means.values()) / max(len(b_means), 1), 6)
-    state["arms"][arm] = {"auc": auc, "bucket_means": b_means, "per_bucket": per_b, "elapsed_s": round(time.time() - t0, 1)}
-    tmp = Path(str(out_p) + ".tmp")
-    tmp.write_text(json.dumps(state, indent=2) + "\n")
-    tmp.replace(out_p)
-    print(f"[MRCR {arm}] AUC={auc:.4f} ({time.time() - t0:.1f}s)", flush=True)
-    del llm
-    gc.collect()
-    torch.cuda.empty_cache()
+    ds = load_dataset("openai/mrcr", split="train")
+    if manifest_p.is_file():
+        sel_indices = json.loads(manifest_p.read_text())
+    else:
+        rng = random.Random(20260511)
+        by_b = {f"{lo}_{hi}": [] for lo, hi in BUCKETS}
+        for idx, row in enumerate(ds):
+            if int(row.get("n_needles", 2)) != 2:
+                continue
+            est_toks = len(str(row.get("prompt", ""))) // 4
+            for lo, hi in BUCKETS:
+                if lo <= est_toks < hi:
+                    by_b[f"{lo}_{hi}"].append(idx)
+                    break
+        sel_indices = {}
+        for bname, idxs in by_b.items():
+            rng.shuffle(idxs)
+            sel_indices[bname] = sorted(idxs[:20])
+        manifest_p.write_text(json.dumps(sel_indices, indent=2) + "\n")
+
+    state = json.loads(out_p.read_text()) if (out_p.is_file() and not overwrite) else {"model": model_id, "gpu": "unknown", "arms": {}}
+
+    flat_items = []
+    for bname, idxs in sel_indices.items():
+        for idx in idxs:
+            row = ds[idx]
+            flat_items.append((bname, idx, row["prompt"], row["answer"], row.get("random_string_to_prepend", "")))
+
+    for arm in arms_csv.split(","):
+        if arm in state["arms"] and not overwrite:
+            print(f"[MRCR skip/resume] {arm}", flush=True)
+            continue
+        t0 = time.time()
+        if arm.startswith(("giga_", "manifold_")):
+            os.environ["GIGAKV_PROFILE"] = "enterprise"
+            os.environ["VLLM_MANIFOLD_AUTO_DEMOTE"] = "0"
+            os.environ["GIGAKV_AUTO_ABSORB_RV"] = "1"
+            os.environ["GIGAKV_5B_FP8_MMA"] = "0"
+        else:
+            for _k in (
+                "GIGAKV_PROFILE",
+                "MANIFOLD_KV_PROFILE",
+                "GIGAKV_DTYPE",
+                "MANIFOLD_KV",
+                "GIGA_KV",
+                "GIGAKV_AUTO_ABSORB_RV",
+                "VLLM_MANIFOLD_AUTO_DEMOTE",
+                "GIGAKV_5B_FP8_MMA",
+            ):
+                os.environ.pop(_k, None)
+        llm = LLM(
+            model=model_id,
+            tensor_parallel_size=1,
+            kv_cache_dtype=arm,
+            gpu_memory_utilization=gpu_mem,
+            max_model_len=262144,
+            enable_prefix_caching=False,
+        )
+        tok = llm.get_tokenizer()
+        formatted_prompts = [_format_mrcr_prompt(x[2], tok) for x in flat_items]
+        sp = SamplingParams(temperature=0.0, max_tokens=2048, truncate_prompt_tokens=260096)
+        outs = llm.generate(formatted_prompts, sp)
+        per_b = {b: [] for b in sel_indices}
+        for (bname, idx, _, ans, pref), o in zip(flat_items, outs):
+            pred = o.outputs[0].text if o.outputs else ""
+            per_b[bname].append({"idx": idx, "score": round(_grade(pred, ans, pref), 6)})
+        b_means = {b: round(sum(x["score"] for x in xs) / max(len(xs), 1), 6) for b, xs in per_b.items()}
+        auc = round(sum(b_means.values()) / max(len(b_means), 1), 6)
+        if state.get("gpu") in (None, "", "unknown"):
+            try:
+                state["gpu"] = torch.cuda.get_device_name(0)
+            except Exception:
+                pass
+        state["arms"][arm] = {"auc": auc, "bucket_means": b_means, "per_bucket": per_b, "elapsed_s": round(time.time() - t0, 1)}
+        tmp = Path(str(out_p) + ".tmp")
+        tmp.write_text(json.dumps(state, indent=2) + "\n")
+        tmp.replace(out_p)
+        print(f"[MRCR {arm}] AUC={auc:.4f} ({time.time() - t0:.1f}s)", flush=True)
+        del llm
+        gc.collect()
+        torch.cuda.empty_cache()
+
+if __name__ == "__main__":
+    main()
 PY
+"${PY_RH}" "${MRCR_PY}" "${INSTRUCT_HF}" "${MRCR_MANIFEST}" "${MRCR_JSON}" "${MRCR_ARMS}" "${GPU_MEM}" "${OVERWRITE}"
 
 # ---------------------------------------------------------------------------
 # Phase 2: Cross-arch 10-doc shared-prefix 8K KLD on sm_120
