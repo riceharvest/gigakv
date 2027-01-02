@@ -1667,6 +1667,153 @@ def _install_attention_layer_fallback_hook() -> None:
         cls_obj.__init__ = _mkv_always_fallback_init
         cls_obj._mkv_layer_fallback_patched = True
 
+    def _is_manifold_backend_obj(be: Any) -> bool:
+        if be is None:
+            return False
+        eb_name = str(
+            getattr(be, "name", None)
+            or getattr(be, "__name__", None)
+            or be
+        ).upper()
+        if "MANIFOLD" in eb_name or "GIGA" in eb_name:
+            return True
+        if isinstance(be, type) and any(
+            c.__name__ == "ManifoldAttentionBackend" for c in be.__mro__
+        ):
+            return True
+        return False
+
+    def _eval_layer_downgrade(
+        arg_map: Mapping[str, Any],
+        args: Tuple[Any, ...],
+        cur_vc: Any,
+        *,
+        is_non_causal: bool,
+    ) -> Tuple[bool, Dict[str, Any]]:
+        head_size = arg_map.get("head_size", args[1] if len(args) > 1 else None)
+        head_size_v = arg_map.get("head_size_v", arg_map.get("v_head_dim", None))
+        attn_type = arg_map.get("attn_type", None)
+        atype_u = (
+            str(getattr(attn_type, "value", attn_type)).upper()
+            if attn_type is not None
+            else ""
+        )
+        logits_soft_cap = arg_map.get("logits_soft_cap", None)
+        has_soft_cap = logits_soft_cap is not None and float(logits_soft_cap) > 0.0
+        alibi_slopes = arg_map.get("alibi_slopes", None)
+        use_mla = bool(arg_map.get("use_mla", False))
+        use_mm_prefix = bool(arg_map.get("use_mm_prefix", False))
+        if cur_vc is None:
+            cur_vc = _current_vllm_cfg()
+        cur_mc = getattr(cur_vc, "model_config", None) if cur_vc is not None else None
+        cur_pc = getattr(cur_vc, "parallel_config", None) if cur_vc is not None else None
+        cur_sc = getattr(cur_vc, "speculative_config", None) if cur_vc is not None else None
+        cur_ac = getattr(cur_vc, "attention_config", None) if cur_vc is not None else None
+        if not use_mm_prefix and cur_mc is not None and bool(getattr(cur_mc, "is_mm_prefix_lm", False)):
+            use_mm_prefix = True
+        use_diffusion = (
+            bool(arg_map.get("is_diffusion", False))
+            or bool(arg_map.get("use_diffusion", False))
+            or (cur_mc is not None and bool(getattr(cur_mc, "is_diffusion", False)))
+            or (cur_vc is not None and getattr(cur_vc, "diffusion_config", None) is not None)
+        )
+        use_dcp = bool(arg_map.get("use_dcp", False)) or (
+            cur_pc is not None and int(getattr(cur_pc, "decode_context_parallel_size", 1) or 1) > 1
+        )
+        use_pcp = bool(arg_map.get("use_pcp", False)) or (
+            cur_pc is not None and int(getattr(cur_pc, "prefill_context_parallel_size", 1) or 1) > 1
+        )
+        use_adaptive = bool(arg_map.get("use_adaptive_verification", False)) or (
+            cur_sc is not None and bool(getattr(cur_sc, "enable_adaptive_verification", False))
+        )
+        use_sparse = (
+            bool(arg_map.get("use_sparse", False))
+            or bool(arg_map.get("use_hisparse", False))
+            or (cur_ac is not None and getattr(cur_ac, "hisparse_config", None) is not None)
+        )
+        use_rswa = (
+            bool(arg_map.get("use_rswa", False))
+            or (arg_map.get("rswa_window", None) is not None)
+            or (cur_mc is not None and getattr(cur_mc, "rswa_window", None) is not None)
+        )
+        use_batch_inv = bool(arg_map.get("use_batch_invariant", False))
+        if not use_batch_inv:
+            try:
+                _envs_mod = sys.modules.get("vllm.envs") or importlib.import_module("vllm.envs")
+                use_batch_inv = bool(getattr(_envs_mod, "VLLM_BATCH_INVARIANT", False))
+            except Exception:  # noqa: BLE001
+                use_batch_inv = _parse_bool_env("VLLM_BATCH_INVARIANT", default=False)
+        _qc_obj = arg_map.get("quant_config", None)
+        _qc_kv_scheme = (
+            getattr(_qc_obj, "kv_cache_scheme", None)
+            if _qc_obj is not None
+            else None
+        )
+        use_per_head_qscales = bool(
+            arg_map.get("use_per_head_quant_scales", False)
+        ) or (
+            isinstance(_qc_kv_scheme, Mapping)
+            and str(_qc_kv_scheme.get("strategy", "") or "").strip().lower()
+            == "attn_head"
+        )
+        use_extra_unsup = (
+            bool(arg_map.get("use_alibi_sqrt", False))
+            or (arg_map.get("chunk_lookback", None) is not None)
+            or use_per_head_qscales
+            or use_batch_inv
+        )
+        attn_chunk_sz = arg_map.get("attention_chunk_size", None)
+        use_chunked_local = bool(arg_map.get("use_chunked_local_attention", False)) or (
+            attn_chunk_sz is not None
+        )
+        explicit_backend = arg_map.get("attn_backend", None)
+        has_explicit_non_mkv_backend = (
+            explicit_backend is not None and not _is_manifold_backend_obj(explicit_backend)
+        )
+        bad_head = isinstance(head_size, int) and head_size not in (64, 128, 256, 512)
+        asym_head_v = (
+            isinstance(head_size_v, int)
+            and isinstance(head_size, int)
+            and head_size_v != head_size
+        )
+        should_downgrade = (
+            use_mla
+            or use_diffusion
+            or "ENCODER" in atype_u
+            or "CROSS" in atype_u
+            or has_soft_cap
+            or alibi_slopes is not None
+            or bad_head
+            or asym_head_v
+            or use_mm_prefix
+            or use_adaptive
+            or use_sparse
+            or use_rswa
+            or use_dcp
+            or use_pcp
+            or use_extra_unsup
+            or use_chunked_local
+            or has_explicit_non_mkv_backend
+            or (is_non_causal and not _is_non_causal_native_enabled())
+        )
+        info = {
+            "cur_vc": cur_vc,
+            "atype_u": atype_u,
+            "head_size": head_size,
+            "head_size_v": head_size_v,
+            "use_mla": use_mla,
+            "has_soft_cap": has_soft_cap,
+            "alibi_slopes": alibi_slopes,
+            "use_mm_prefix": use_mm_prefix,
+            "use_chunked_local": use_chunked_local,
+            "use_sparse": use_sparse,
+            "use_rswa": use_rswa,
+            "use_dcp": use_dcp,
+            "use_pcp": use_pcp,
+            "explicit_backend": explicit_backend,
+        }
+        return should_downgrade, info
+
     def _patch_decoder_attn_cls(attn_cls: Any) -> None:
         if attn_cls is None or attn_cls.__dict__.get("_mkv_layer_fallback_patched", False):
             return
@@ -1691,121 +1838,10 @@ def _install_attention_layer_fallback_hook() -> None:
             )
             is_non_causal = use_nc_flag or explicit_non_causal
             if isinstance(kv_dtype, str) and kv_dtype in _ALL_BACKEND_ENUM_MAP:
-                head_size = arg_map.get("head_size", args[1] if len(args) > 1 else None)
-                head_size_v = arg_map.get("head_size_v", arg_map.get("v_head_dim", None))
-                attn_type = arg_map.get("attn_type", None)
-                atype_u = (
-                    str(getattr(attn_type, "value", attn_type)).upper()
-                    if attn_type is not None
-                    else ""
+                should_downgrade, info = _eval_layer_downgrade(
+                    arg_map, args, cur_vc, is_non_causal=is_non_causal
                 )
-                logits_soft_cap = arg_map.get("logits_soft_cap", None)
-                has_soft_cap = (
-                    logits_soft_cap is not None
-                    and float(logits_soft_cap) > 0.0
-                )
-                alibi_slopes = arg_map.get("alibi_slopes", None)
-                use_mla = bool(arg_map.get("use_mla", False))
-                use_mm_prefix = bool(arg_map.get("use_mm_prefix", False))
-                if cur_vc is None:
-                    cur_vc = _current_vllm_cfg()
-                cur_mc = getattr(cur_vc, "model_config", None) if cur_vc is not None else None
-                cur_pc = getattr(cur_vc, "parallel_config", None) if cur_vc is not None else None
-                cur_sc = getattr(cur_vc, "speculative_config", None) if cur_vc is not None else None
-                cur_ac = getattr(cur_vc, "attention_config", None) if cur_vc is not None else None
-                if not use_mm_prefix and cur_mc is not None and bool(getattr(cur_mc, "is_mm_prefix_lm", False)):
-                    use_mm_prefix = True
-                use_dcp = bool(arg_map.get("use_dcp", False)) or (
-                    cur_pc is not None and int(getattr(cur_pc, "decode_context_parallel_size", 1) or 1) > 1
-                )
-                use_pcp = bool(arg_map.get("use_pcp", False)) or (
-                    cur_pc is not None and int(getattr(cur_pc, "prefill_context_parallel_size", 1) or 1) > 1
-                )
-                use_adaptive = bool(arg_map.get("use_adaptive_verification", False)) or (
-                    cur_sc is not None and bool(getattr(cur_sc, "enable_adaptive_verification", False))
-                )
-                use_sparse = (
-                    bool(arg_map.get("use_sparse", False))
-                    or bool(arg_map.get("use_hisparse", False))
-                    or (cur_ac is not None and getattr(cur_ac, "hisparse_config", None) is not None)
-                )
-                use_rswa = (
-                    bool(arg_map.get("use_rswa", False))
-                    or (arg_map.get("rswa_window", None) is not None)
-                    or (cur_mc is not None and getattr(cur_mc, "rswa_window", None) is not None)
-                )
-                use_batch_inv = bool(arg_map.get("use_batch_invariant", False))
-                if not use_batch_inv:
-                    try:
-                        _envs_mod = sys.modules.get("vllm.envs") or importlib.import_module("vllm.envs")
-                        use_batch_inv = bool(getattr(_envs_mod, "VLLM_BATCH_INVARIANT", False))
-                    except Exception:  # noqa: BLE001
-                        use_batch_inv = _parse_bool_env("VLLM_BATCH_INVARIANT", default=False)
-                _qc_obj = arg_map.get("quant_config", None)
-                _qc_kv_scheme = (
-                    getattr(_qc_obj, "kv_cache_scheme", None)
-                    if _qc_obj is not None
-                    else None
-                )
-                use_per_head_qscales = bool(
-                    arg_map.get("use_per_head_quant_scales", False)
-                ) or (
-                    isinstance(_qc_kv_scheme, Mapping)
-                    and str(_qc_kv_scheme.get("strategy", "") or "").strip().lower()
-                    == "attn_head"
-                )
-                use_extra_unsup = (
-                    bool(arg_map.get("use_alibi_sqrt", False))
-                    or (arg_map.get("chunk_lookback", None) is not None)
-                    or use_per_head_qscales
-                    or use_batch_inv
-                )
-                attn_chunk_sz = arg_map.get("attention_chunk_size", None)
-                use_chunked_local = bool(arg_map.get("use_chunked_local_attention", False)) or (
-                    attn_chunk_sz is not None
-                )
-                # Explicit non-Manifold attn_backend kwarg (#270 P0-2)
-                explicit_backend = arg_map.get("attn_backend", None)
-                has_explicit_non_mkv_backend = False
-                if explicit_backend is not None:
-                    eb_name = str(
-                        getattr(explicit_backend, "name", None)
-                        or getattr(explicit_backend, "__name__", None)
-                        or explicit_backend
-                    ).upper()
-                    if not (
-                        eb_name.startswith(("MANIFOLD", "GIGA"))
-                        or (
-                            isinstance(explicit_backend, type)
-                            and any(c.__name__ == "ManifoldAttentionBackend" for c in explicit_backend.__mro__)
-                        )
-                    ):
-                        has_explicit_non_mkv_backend = True
-                bad_head = isinstance(head_size, int) and head_size not in (64, 128, 256, 512)
-                asym_head_v = (
-                    isinstance(head_size_v, int)
-                    and isinstance(head_size, int)
-                    and head_size_v != head_size
-                )
-                should_downgrade = (
-                    use_mla
-                    or "ENCODER" in atype_u
-                    or "CROSS" in atype_u
-                    or has_soft_cap
-                    or alibi_slopes is not None
-                    or bad_head
-                    or asym_head_v
-                    or use_mm_prefix
-                    or use_adaptive
-                    or use_sparse
-                    or use_rswa
-                    or use_dcp
-                    or use_pcp
-                    or use_extra_unsup
-                    or use_chunked_local
-                    or has_explicit_non_mkv_backend
-                    or (is_non_causal and not _is_non_causal_native_enabled())
-                )
+                cur_vc = info["cur_vc"]
                 # KV-sharing producer/consumer layout parity check (#268 P0-3)
                 kv_share_target_name = arg_map.get("kv_sharing_target_layer_name", None)
                 if kv_share_target_name is not None and cur_vc is not None:
@@ -1829,21 +1865,30 @@ def _install_attention_layer_fallback_hook() -> None:
                         "GigaKV: layer fallback to kv_cache_dtype='auto' (attn_type=%s, head_size=%s, "
                         "head_size_v=%s, use_mla=%s, soft_cap=%s, alibi=%s, mm_prefix=%s, "
                         "chunked_local=%s, sparse=%s, rswa=%s, dcp=%s, pcp=%s, non_causal=%s).",
-                        atype_u or "DECODER",
-                        head_size,
-                        head_size_v,
-                        use_mla,
-                        has_soft_cap,
-                        alibi_slopes is not None,
-                        use_mm_prefix,
-                        use_chunked_local,
-                        use_sparse,
-                        use_rswa,
-                        use_dcp,
-                        use_pcp,
+                        info["atype_u"] or "DECODER",
+                        info["head_size"],
+                        info["head_size_v"],
+                        info["use_mla"],
+                        info["has_soft_cap"],
+                        info["alibi_slopes"] is not None,
+                        info["use_mm_prefix"],
+                        info["use_chunked_local"],
+                        info["use_sparse"],
+                        info["use_rswa"],
+                        info["use_dcp"],
+                        info["use_pcp"],
                         is_non_causal,
                     )
-                    if _inject_arg(orig_sig, bound, var_kw_name, kwargs, "cache_config", cache_copy):
+                    injected = _inject_arg(
+                        orig_sig, bound, var_kw_name, kwargs, "cache_config", cache_copy
+                    )
+                    # Clear explicit Manifold/Giga attn_backend wrapper (e.g. EncoderOnlyAttention_Giga*)
+                    # on downgrade so Attention.__init__ never pairs 'auto' with ManifoldAttentionImpl (#466 P1-2).
+                    exp_be = info["explicit_backend"]
+                    if exp_be is not None and _is_manifold_backend_obj(exp_be):
+                        if _inject_arg(orig_sig, bound, var_kw_name, kwargs, "attn_backend", None):
+                            injected = True
+                    if injected and bound is not None:
                         return orig_init(*bound.args, **bound.kwargs)
                     return orig_init(self, *args, **kwargs)
             res = orig_init(self, *args, **kwargs)
@@ -1884,6 +1929,7 @@ def _install_attention_layer_fallback_hook() -> None:
         ("vllm.model_executor.layers.attention.cross_attention", "CrossAttention"),
         ("vllm.model_executor.layers.attention.rswa_attention", "RSWAAttention"),
         ("vllm.model_executor.layers.attention.static_sink_attention", "StaticSinkAttention"),
+        ("vllm.model_executor.models.whisper_causal", "WhisperCausalAttentionWithBlockPooling"),
     ):
         try:
             mod = importlib.import_module(mod_path)
@@ -1891,7 +1937,8 @@ def _install_attention_layer_fallback_hook() -> None:
         except Exception:  # noqa: BLE001
             pass
 
-    # PrefillPrefixLMAttention: downgrade when GIGAKV_NON_CAUSAL_NATIVE=0, else mark is_causal=False (#211 P1-1)
+    # PrefillPrefixLMAttention: downgrade before get_attn_backend when GIGAKV_NON_CAUSAL_NATIVE=0
+    # OR when any layer-level unsupported feature holds (#211 P1-1, #466 P1-2), else mark is_causal=False.
     try:
         pplm_mod = importlib.import_module("vllm.model_executor.layers.attention.prefill_prefix_lm_attention")
         pplm_cls = getattr(pplm_mod, "PrefillPrefixLMAttention", None)
@@ -1904,21 +1951,22 @@ def _install_attention_layer_fallback_hook() -> None:
 
             def _mkv_pplm_init(self, *args, **kwargs):
                 bound, var_kw_name, arg_map = _extract_args(pplm_sig, self, args, kwargs)
+                cur_vc = None
                 cache_cfg = arg_map.get("cache_config", None)
                 if cache_cfg is None:
                     cur_vc = _current_vllm_cfg()
                     cache_cfg = getattr(cur_vc, "cache_config", None) if cur_vc is not None else None
                 kv_dtype = getattr(cache_cfg, "cache_dtype", None) if cache_cfg is not None else None
-                if (
-                    isinstance(kv_dtype, str)
-                    and kv_dtype in _ALL_BACKEND_ENUM_MAP
-                    and not _is_non_causal_native_enabled()
-                ):
-                    cache_copy = copy.copy(cache_cfg)
-                    cache_copy.cache_dtype = "auto"
-                    if _inject_arg(pplm_sig, bound, var_kw_name, kwargs, "cache_config", cache_copy):
-                        return orig_pplm_init(*bound.args, **bound.kwargs)
-                    return orig_pplm_init(self, *args, **kwargs)
+                if isinstance(kv_dtype, str) and kv_dtype in _ALL_BACKEND_ENUM_MAP:
+                    should_dg, _ = _eval_layer_downgrade(
+                        arg_map, args, cur_vc, is_non_causal=True
+                    )
+                    if should_dg or not _is_non_causal_native_enabled():
+                        cache_copy = copy.copy(cache_cfg)
+                        cache_copy.cache_dtype = "auto"
+                        if _inject_arg(pplm_sig, bound, var_kw_name, kwargs, "cache_config", cache_copy):
+                            return orig_pplm_init(*bound.args, **bound.kwargs)
+                        return orig_pplm_init(self, *args, **kwargs)
                 res = orig_pplm_init(self, *args, **kwargs)
                 if _is_non_causal_native_enabled():
                     try:
@@ -2021,7 +2069,50 @@ def _install_metadata_builder_dtype_hook() -> None:
                     cache_copy.cache_dtype = layer_dtype
                     cfg_copy.cache_config = cache_copy
                     vllm_config = cfg_copy
-        return orig_create(self, vllm_config, device, *args, **kwargs)
+        res = orig_create(self, vllm_config, device, *args, **kwargs)
+        # When upstream copy_with_new_block_size(kernel_bs) narrows block_size (e.g. 64->16)
+        # without scaling page_size_padded, record ratio and normalize builder/layer spec_pad (#465 P1-2).
+        try:
+            mgr_spec = getattr(self, "kv_cache_spec", None)
+            mgr_bs = getattr(mgr_spec, "block_size", None)
+            mgr_pad = getattr(mgr_spec, "page_size_padded", None)
+            builders = getattr(self, "metadata_builders", None) or ()
+            if isinstance(mgr_bs, int) and mgr_bs > 0 and builders:
+                for bld in builders:
+                    bld_spec = getattr(bld, "kv_cache_spec", None)
+                    bld_bs = getattr(bld_spec, "block_size", None)
+                    if (
+                        isinstance(bld_bs, int)
+                        and mgr_bs > bld_bs > 0
+                        and (mgr_bs % bld_bs) == 0
+                    ):
+                        ratio = mgr_bs // bld_bs
+                        bld._mkv_mgr_block_size = mgr_bs
+                        bld._mkv_block_ratio = ratio
+                        if (
+                            isinstance(mgr_pad, int)
+                            and mgr_pad > 0
+                            and getattr(bld_spec, "page_size_padded", None) == mgr_pad
+                            and (mgr_pad % ratio) == 0
+                        ):
+                            scaled_pad = mgr_pad // ratio
+                            if dataclasses.is_dataclass(bld_spec):
+                                bld.kv_cache_spec = dataclasses.replace(
+                                    bld_spec, page_size_padded=scaled_pad
+                                )
+                            else:
+                                bld_spec.page_size_padded = scaled_pad
+                            comp_cfg = getattr(vllm_config, "compilation_config", None)
+                            sfc = getattr(comp_cfg, "static_forward_context", None) if comp_cfg is not None else None
+                            if isinstance(sfc, Mapping):
+                                for ln in getattr(self, "layer_names", None) or ():
+                                    lyr = sfc.get(ln)
+                                    if lyr is not None:
+                                        lyr._mkv_p16_spec_pad = scaled_pad
+                                        lyr._mkv_p16_block_ratio = ratio
+        except Exception:  # noqa: BLE001
+            pass
+        return res
 
     attn_group_cls.create_metadata_builders = _mkv_create_metadata_builders
     attn_group_cls._mkv_dtype_iso_patched = True
@@ -3242,7 +3333,10 @@ def _install_worker_lifecycle_hooks() -> None:
                         res = _orig(self, *args, **kwargs)
                         num_blks = kwargs.get("num_blocks", args[0] if args else None)
                         runner_obj = getattr(self, "model_runner", self)
-                        kv_caches_obj = getattr(runner_obj, "kv_caches", None)
+                        kv_caches_obj = (
+                            getattr(runner_obj, "kv_caches_by_layer", None)
+                            or getattr(runner_obj, "kv_caches", None)
+                        )
                         try:
                             _vab = _get_vllm_attn_backend()
                             narrow_fn = getattr(_vab, "narrow_p16_aliased_anchor_dc_slabs", None)
@@ -3536,7 +3630,10 @@ def _install_worker_lifecycle_hooks() -> None:
         if callable(_orig_ekv_ext) and not getattr(_orig_ekv_ext, "_mkv_ekv_ext_patched", False):
             def _mkv_ekv_extend(runner, kv_cache_config, num_blocks, *e_args, **e_kwargs):
                 res = _orig_ekv_ext(runner, kv_cache_config, num_blocks, *e_args, **e_kwargs)
-                kv_caches_obj = getattr(runner, "kv_caches", None)
+                kv_caches_obj = (
+                    getattr(runner, "kv_caches_by_layer", None)
+                    or getattr(runner, "kv_caches", None)
+                )
                 try:
                     _vab = _get_vllm_attn_backend()
                     narrow_fn = getattr(_vab, "narrow_p16_aliased_anchor_dc_slabs", None)
@@ -3556,6 +3653,14 @@ def _install_worker_lifecycle_hooks() -> None:
 
             _mkv_ekv_extend._mkv_ekv_ext_patched = True  # type: ignore[attr-defined]
             _ekv_mod.extend_kv_cache = _mkv_ekv_extend
+            # Rebind by-value imports on gpu_worker / xpu_worker (#463 P1-1)
+            for _gw_path in ("vllm.v1.worker.gpu_worker", "vllm.v1.worker.xpu_worker"):
+                _gw_m = sys.modules.get(_gw_path)
+                if _gw_m is not None and getattr(_gw_m, "extend_kv_cache", None) is _orig_ekv_ext:
+                    try:
+                        setattr(_gw_m, "extend_kv_cache", _mkv_ekv_extend)
+                    except Exception:  # noqa: BLE001
+                        pass
     except Exception:  # noqa: BLE001
         pass
 
@@ -3603,6 +3708,21 @@ def _install_vllm_backend_and_hooks() -> List[str]:
         """True if `attn_selector_config` is compatible with GigaKV/ManifoldKV."""
         if getattr(attn_selector_config, "use_mla", False):
             return False
+        if getattr(attn_selector_config, "is_diffusion", False) or getattr(
+            attn_selector_config, "use_diffusion", False
+        ):
+            return False
+        try:
+            _vcm_sel = sys.modules.get("vllm.config")
+            _get_vc_sel = getattr(_vcm_sel, "get_current_vllm_config", None) if _vcm_sel is not None else None
+            _cur_vc_sel = _get_vc_sel() if callable(_get_vc_sel) else None
+            if _cur_vc_sel is not None and (
+                getattr(_cur_vc_sel, "diffusion_config", None) is not None
+                or bool(getattr(getattr(_cur_vc_sel, "model_config", None), "is_diffusion", False))
+            ):
+                return False
+        except Exception:  # noqa: BLE001
+            pass
         if getattr(attn_selector_config, "use_mm_prefix", False):
             return False
         if getattr(attn_selector_config, "use_adaptive_verification", False):
@@ -4118,21 +4238,25 @@ def _install_vllm_backend_and_hooks() -> List[str]:
                     mkv_cls = MANIFOLD_BACKEND_CLASSES.get(cache_dtype)
                     if mkv_cls is not None:
                         skip_layers = getattr(cache_cfg, "kv_cache_dtype_skip_layers", None)
+                        raw_p16_env = os.environ.get("VLLM_MANIFOLD_ANCHOR_PAGE_16", "").strip().lower()
+                        explicit_p16_off = raw_p16_env in ("0", "false", "no", "off")
                         try:
                             from gigakv.vllm_ops import is_anchor_page_16_enabled
                             p16_active = bool(is_anchor_page_16_enabled())
                         except Exception:  # noqa: BLE001
-                            p16_active = (
-                                os.environ.get("VLLM_MANIFOLD_ANCHOR_PAGE_16", "")
-                                .strip()
-                                .lower()
-                                in ("1", "true", "yes", "on")
-                            )
-                        if bool(skip_layers) and p16_active:
-                            # Against BF16/FP16 skip layers with P=16 env enabled, upstream bumps
-                            # block_size >= 48 where real primary layers switch to B=64 inline-DC.
-                            # Proxy customize_spec(block_size=1) to B=64 inline-DC per-token bytes
-                            # + MultipleOf(64) so skip_page_size_padded matches real primary layers 1:1 (#444 P1-3).
+                            p16_active = raw_p16_env in ("1", "true", "yes", "on")
+                        cur_bs = int(getattr(cache_cfg, "block_size", 0) or 0)
+                        if bool(skip_layers) and (p16_active or (cur_bs == 16 and not explicit_p16_off)):
+                            # Against BF16/FP16 skip layers with P=16 enabled (env or auto block_size=16),
+                            # lift cache_cfg.block_size to >= 64 and proxy customize_spec(block_size=1)
+                            # to B=64 inline-DC bytes while keeping get_supported_kernel_block_sizes ->
+                            # [MultipleOf(16)] so required_page/mamba_page_size_padded never blow up 4x (#444 P1-3, #463 P1-2).
+                            if cache_cfg is not None and cur_bs < 64:
+                                try:
+                                    cache_cfg.block_size = 64
+                                except Exception:  # noqa: BLE001
+                                    pass
+
                             class _HeteroB64InlineDCProxy(mkv_cls):  # type: ignore[misc, valid-type]
                                 @classmethod
                                 def get_supported_kernel_block_sizes(
@@ -4141,9 +4265,9 @@ def _install_vllm_backend_and_hooks() -> List[str]:
                                     try:
                                         from vllm.v1.attention.backend import MultipleOf
 
-                                        return [MultipleOf(64)]
+                                        return [MultipleOf(16)]
                                     except Exception:  # noqa: BLE001
-                                        return [types.SimpleNamespace(base=64)]
+                                        return [types.SimpleNamespace(base=16)]
 
                                 @classmethod
                                 def customize_spec(cls, spec: Any) -> Any:
@@ -4635,10 +4759,12 @@ def _install_vllm_backend_and_hooks() -> List[str]:
         "flint",
     )
 
-    def _is_direct_attn_base_unsup_model(mc: Any) -> bool:
+    def _is_direct_attn_base_unsup_model(mc: Any, vc: Any = None) -> bool:
+        if vc is not None and getattr(vc, "diffusion_config", None) is not None:
+            return True
         if mc is None:
             return False
-        if bool(getattr(mc, "use_mla", False)):
+        if bool(getattr(mc, "use_mla", False)) or bool(getattr(mc, "is_diffusion", False)):
             return True
         hf = getattr(mc, "hf_config", None)
         if hf is None:
@@ -4668,8 +4794,8 @@ def _install_vllm_backend_and_hooks() -> List[str]:
                 and isinstance(cache_dtype, str)
                 and cache_dtype.startswith(DTYPE_PREFIXES)
                 and (
-                    _is_direct_attn_base_unsup_model(model_config)
-                    or _is_direct_attn_base_unsup_model(getattr(vllm_config, "model_config", None))
+                    _is_direct_attn_base_unsup_model(model_config, vllm_config)
+                    or _is_direct_attn_base_unsup_model(getattr(vllm_config, "model_config", None), vllm_config)
                 )
             ):
                 target_mc_pre = getattr(vllm_config, "model_config", None)

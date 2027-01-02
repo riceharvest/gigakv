@@ -1617,32 +1617,33 @@ class DualBandCarrier:
         so CUDA graph capture executes zero CPU->GPU H2D copies.
         """
         dev = torch.device(device)
-        cf_ver = int(getattr(self.c_fast, "_version", 0))
-        am_ver = int(getattr(self.active_mask, "_version", 0))
-        om_ver = int(getattr(self.omega_fast, "_version", 0))
+        cf_ver = _tensor_version(self.c_fast)
+        am_ver = _tensor_version(self.active_mask)
+        om_ver = _tensor_version(self.omega_fast)
         dev_str = _canon_device_key(dev)
         key = (dev_str, cf_ver, am_ver, om_ver)
         cached = self._dev_cache.get(key)
         if cached is not None:
             return cached
-        cf = self.c_fast.to(device=dev, dtype=torch.float32)
-        mask = self.active_mask.to(device=dev).view(-1, 1, 1)
-        cf_masked = torch.where(mask, cf, torch.zeros_like(cf)).contiguous()
-        idx_dev = self.fast_pair_indices.to(device=dev, dtype=torch.int64).contiguous()
-        if _device_supports_fp64(dev):
-            omega_dev = self.omega_fast.to(device=dev, dtype=torch.float64).contiguous()
-            omega_cpu_f64 = (
-                self.omega_fast.detach().to(device="cpu", dtype=torch.float64).contiguous()
-                if not _is_graph_capturing(dev)
-                else torch.empty((0,), dtype=torch.float64, device="cpu")
-            )
-        else:
-            omega_dev = self.omega_fast.to(device=dev, dtype=torch.float32).contiguous()
-            omega_cpu_f64 = (
-                self.omega_fast.detach().to(device="cpu", dtype=torch.float64).contiguous()
-                if self.omega_fast.device.type == "cpu" or not _is_graph_capturing(dev)
-                else torch.zeros(self.omega_fast.shape, dtype=torch.float64, device="cpu")
-            )
+        with torch.inference_mode(False), torch.no_grad():
+            cf = _non_inference_copy(self.c_fast, device=dev, dtype=torch.float32)
+            mask = _non_inference_copy(self.active_mask, device=dev).view(-1, 1, 1)
+            cf_masked = torch.where(mask, cf, torch.zeros_like(cf)).contiguous()
+            idx_dev = _non_inference_copy(self.fast_pair_indices, device=dev, dtype=torch.int64).contiguous()
+            if _device_supports_fp64(dev):
+                omega_dev = _non_inference_copy(self.omega_fast, device=dev, dtype=torch.float64).contiguous()
+                omega_cpu_f64 = (
+                    _non_inference_copy(self.omega_fast, device=torch.device("cpu"), dtype=torch.float64).contiguous()
+                    if not _is_graph_capturing(dev)
+                    else torch.empty((0,), dtype=torch.float64, device="cpu")
+                )
+            else:
+                omega_dev = _non_inference_copy(self.omega_fast, device=dev, dtype=torch.float32).contiguous()
+                omega_cpu_f64 = (
+                    _non_inference_copy(self.omega_fast, device=torch.device("cpu"), dtype=torch.float64).contiguous()
+                    if self.omega_fast.device.type == "cpu" or not _is_graph_capturing(dev)
+                    else torch.zeros(self.omega_fast.shape, dtype=torch.float64, device="cpu")
+                )
         entry = (cf_masked, omega_dev, idx_dev, omega_cpu_f64)
         if not _is_graph_capturing(dev):
             # Evict any older version entries for the same device so memory stays O(1)
@@ -1650,6 +1651,39 @@ class DualBandCarrier:
                 self._dev_cache.pop(old_k, None)
             self._dev_cache[key] = entry
         return entry
+
+
+def _tensor_version(t: Any) -> int:
+    """Inference-mode-safe tensor version read (returns -1 for inference tensors
+    instead of raising ``RuntimeError: Inference tensors do not track version counter``,
+    #464 P0).
+    """
+    if t is None or not isinstance(t, torch.Tensor):
+        return 0
+    try:
+        if t.is_inference():
+            return -1
+        return int(getattr(t, "_version", 0))
+    except RuntimeError:
+        return -1
+
+
+def _non_inference_copy(
+    t: torch.Tensor,
+    *,
+    device: Optional[torch.device] = None,
+    dtype: Optional[torch.dtype] = None,
+) -> torch.Tensor:
+    """Move/cast tensor under ``inference_mode(False)``, cloning if still an inference tensor."""
+    out = t.detach()
+    if device is not None or dtype is not None:
+        out = out.to(
+            device=device if device is not None else out.device,
+            dtype=dtype if dtype is not None else out.dtype,
+        )
+    if out.is_inference():
+        out = out.clone()
+    return out
 
 
 def prewarm_dual_band_carrier_tensors(
@@ -1714,33 +1748,35 @@ def estimate_fast_carrier_from_bias(
     Zero per-sequence state, 100% APC-invariant across all prompts.
     ``k_bias`` has shape ``(H, D)`` (or ``(D,)`` for a single head).
     """
-    kb = torch.nan_to_num(k_bias.detach().float(), nan=0.0, posinf=_SCALE_CLAMP, neginf=-_SCALE_CLAMP)
-    if kb.dim() == 1:
-        kb = kb.unsqueeze(0)
-    if kb.dim() != 2:
-        raise ValueError(f"k_bias must be (H, D) or (D,), got {tuple(kb.shape)}")
-    H = kb.shape[0]
-    idx = select_fast_rope_pairs(
-        rotary_dim, block_size=block_size, base=base,
-        max_fast_pairs=max_fast_pairs, threshold=threshold, device=kb.device,
-    )
-    omega_all = rope_inv_freq(rotary_dim, base=base, device=kb.device, dtype=torch.float64)
-    omega_fast = omega_all[idx] if idx.numel() > 0 else torch.empty((0,), dtype=omega_all.dtype, device=kb.device)
-    if idx.numel() == 0:
-        c_fast = torch.zeros((H, 0, 2), dtype=torch.float16, device=kb.device)
-        active = torch.zeros((H,), dtype=torch.bool, device=kb.device)
-    else:
-        re, im = _extract_rope_pairs(kb, idx, rotary_dim, is_neox_style=is_neox_style)
-        c_fast = torch.stack([re, im], dim=-1).clamp(-_SCALE_CLAMP, _SCALE_CLAMP).to(torch.float16)
-        active = c_fast.float().square().sum(dim=(1, 2)) > 1e-12
-    return DualBandCarrier(
-        c_fast=c_fast.contiguous(),
-        fast_pair_indices=idx,
-        omega_fast=omega_fast,
-        active_mask=active,
-        rotary_dim=int(rotary_dim),
-        is_neox_style=bool(is_neox_style),
-    )
+    with torch.inference_mode(False), torch.no_grad():
+        kb_src = _non_inference_copy(k_bias, dtype=torch.float32)
+        kb = torch.nan_to_num(kb_src, nan=0.0, posinf=_SCALE_CLAMP, neginf=-_SCALE_CLAMP)
+        if kb.dim() == 1:
+            kb = kb.unsqueeze(0)
+        if kb.dim() != 2:
+            raise ValueError(f"k_bias must be (H, D) or (D,), got {tuple(kb.shape)}")
+        H = kb.shape[0]
+        idx = select_fast_rope_pairs(
+            rotary_dim, block_size=block_size, base=base,
+            max_fast_pairs=max_fast_pairs, threshold=threshold, device=kb.device,
+        )
+        omega_all = rope_inv_freq(rotary_dim, base=base, device=kb.device, dtype=torch.float64)
+        omega_fast = omega_all[idx] if idx.numel() > 0 else torch.empty((0,), dtype=omega_all.dtype, device=kb.device)
+        if idx.numel() == 0:
+            c_fast = torch.zeros((H, 0, 2), dtype=torch.float16, device=kb.device)
+            active = torch.zeros((H,), dtype=torch.bool, device=kb.device)
+        else:
+            re, im = _extract_rope_pairs(kb, idx, rotary_dim, is_neox_style=is_neox_style)
+            c_fast = torch.stack([re, im], dim=-1).clamp(-_SCALE_CLAMP, _SCALE_CLAMP).to(torch.float16)
+            active = c_fast.float().square().sum(dim=(1, 2)) > 1e-12
+        return DualBandCarrier(
+            c_fast=c_fast.contiguous(),
+            fast_pair_indices=idx,
+            omega_fast=omega_fast,
+            active_mask=active,
+            rotary_dim=int(rotary_dim),
+            is_neox_style=bool(is_neox_style),
+        )
 
 
 def estimate_fast_carrier_from_block0(
@@ -1770,77 +1806,79 @@ def estimate_fast_carrier_from_block0(
     """
     if k_block0.dim() != 3:
         raise ValueError(f"expected (B0, H, D), got {tuple(k_block0.shape)}")
-    B0, H, D = k_block0.shape
-    rd = D if rotary_dim is None else int(rotary_dim)
-    kf = torch.nan_to_num(k_block0.float(), nan=0.0, posinf=_SCALE_CLAMP, neginf=-_SCALE_CLAMP)
-    dev = kf.device
+    with torch.inference_mode(False), torch.no_grad():
+        B0, H, D = k_block0.shape
+        rd = D if rotary_dim is None else int(rotary_dim)
+        kf_src = _non_inference_copy(k_block0, dtype=torch.float32)
+        kf = torch.nan_to_num(kf_src, nan=0.0, posinf=_SCALE_CLAMP, neginf=-_SCALE_CLAMP)
+        dev = kf.device
 
-    idx = select_fast_rope_pairs(
-        rd, block_size=block_size, base=base,
-        max_fast_pairs=max_fast_pairs, threshold=threshold, device=dev,
-    )
-    omega_all = rope_inv_freq(rd, base=base, device=dev, dtype=torch.float64)
-    omega_fast = omega_all[idx] if idx.numel() > 0 else torch.empty((0,), dtype=omega_all.dtype, device=dev)
-    sc_n = max(int(sink_count), 0)
-    if idx.numel() == 0 or B0 <= sc_n:
+        idx = select_fast_rope_pairs(
+            rd, block_size=block_size, base=base,
+            max_fast_pairs=max_fast_pairs, threshold=threshold, device=dev,
+        )
+        omega_all = rope_inv_freq(rd, base=base, device=dev, dtype=torch.float64)
+        omega_fast = omega_all[idx] if idx.numel() > 0 else torch.empty((0,), dtype=omega_all.dtype, device=dev)
+        sc_n = max(int(sink_count), 0)
+        if idx.numel() == 0 or B0 <= sc_n:
+            return DualBandCarrier(
+                c_fast=torch.zeros((H, idx.numel(), 2), dtype=torch.float16, device=dev),
+                fast_pair_indices=idx,
+                omega_fast=omega_fast,
+                active_mask=torch.zeros((H,), dtype=torch.bool, device=dev),
+                rotary_dim=rd,
+                is_neox_style=bool(is_neox_style),
+            )
+
+        start = sc_n
+        k_use = kf[start:]  # (N, H, D)
+
+        re, im = _extract_rope_pairs(k_use, idx, rd, is_neox_style=is_neox_style)  # (N, H, M)
+        if _device_supports_fp64(dev):
+            pos = (
+                torch.arange(B0, device=dev, dtype=torch.float64)
+                if positions0 is None
+                else _non_inference_copy(positions0, device=dev, dtype=torch.float64).reshape(B0)
+            )
+            pos_use = pos[start:]  # (N,)
+            theta = pos_use[:, None] * omega_fast.to(torch.float64)[None, :]  # (N, M)
+            cos_t = torch.cos(theta).to(torch.float32).unsqueeze(1)  # (N, 1, M)
+            sin_t = torch.sin(theta).to(torch.float32).unsqueeze(1)  # (N, 1, M)
+        else:
+            pos_cpu = (
+                torch.arange(B0, device="cpu", dtype=torch.float64)
+                if positions0 is None
+                else _non_inference_copy(positions0, device=torch.device("cpu"), dtype=torch.float64).reshape(B0)
+            )
+            omega_cpu = omega_fast.detach().to(device="cpu", dtype=torch.float64)
+            theta_cpu = pos_cpu[start:, None] * omega_cpu[None, :]
+            cos_t = torch.cos(theta_cpu).to(torch.float32).to(dev).unsqueeze(1)
+            sin_t = torch.sin(theta_cpu).to(torch.float32).to(dev).unsqueeze(1)
+
+        # Inverse 2D rotation R(-theta) = [[cos, sin], [-sin, cos]]
+        pre_re = re * cos_t + im * sin_t
+        pre_im = -re * sin_t + im * cos_t
+        c_re = pre_re.mean(dim=0)  # (H, M)
+        c_im = pre_im.mean(dim=0)  # (H, M)
+        c_fp16 = torch.stack([c_re, c_im], dim=-1).clamp(-_SCALE_CLAMP, _SCALE_CLAMP).to(torch.float16)
+
+        # Norm guard: check energy reduction on the fast band using the FP16 carrier
+        cf = c_fp16.float()
+        rot_re = cf[..., 0].unsqueeze(0) * cos_t - cf[..., 1].unsqueeze(0) * sin_t
+        rot_im = cf[..., 0].unsqueeze(0) * sin_t + cf[..., 1].unsqueeze(0) * cos_t
+        orig_e = (re.square() + im.square()).sum(dim=(0, 2))  # (H,)
+        res_e = ((re - rot_re).square() + (im - rot_im).square()).sum(dim=(0, 2))  # (H,)
+        active = (orig_e > 1e-12) & (res_e < float(norm_guard_ratio) * orig_e)
+        c_fp16 = torch.where(active[:, None, None], c_fp16, torch.zeros_like(c_fp16))
+
         return DualBandCarrier(
-            c_fast=torch.zeros((H, idx.numel(), 2), dtype=torch.float16, device=dev),
+            c_fast=c_fp16.contiguous(),
             fast_pair_indices=idx,
             omega_fast=omega_fast,
-            active_mask=torch.zeros((H,), dtype=torch.bool, device=dev),
+            active_mask=active,
             rotary_dim=rd,
             is_neox_style=bool(is_neox_style),
         )
-
-    start = sc_n
-    k_use = kf[start:]  # (N, H, D)
-
-    re, im = _extract_rope_pairs(k_use, idx, rd, is_neox_style=is_neox_style)  # (N, H, M)
-    if _device_supports_fp64(dev):
-        pos = (
-            torch.arange(B0, device=dev, dtype=torch.float64)
-            if positions0 is None
-            else positions0.to(device=dev, dtype=torch.float64).reshape(B0)
-        )
-        pos_use = pos[start:]  # (N,)
-        theta = pos_use[:, None] * omega_fast.to(torch.float64)[None, :]  # (N, M)
-        cos_t = torch.cos(theta).to(torch.float32).unsqueeze(1)  # (N, 1, M)
-        sin_t = torch.sin(theta).to(torch.float32).unsqueeze(1)  # (N, 1, M)
-    else:
-        pos_cpu = (
-            torch.arange(B0, device="cpu", dtype=torch.float64)
-            if positions0 is None
-            else positions0.detach().to(device="cpu", dtype=torch.float64).reshape(B0)
-        )
-        omega_cpu = omega_fast.detach().to(device="cpu", dtype=torch.float64)
-        theta_cpu = pos_cpu[start:, None] * omega_cpu[None, :]
-        cos_t = torch.cos(theta_cpu).to(torch.float32).to(dev).unsqueeze(1)
-        sin_t = torch.sin(theta_cpu).to(torch.float32).to(dev).unsqueeze(1)
-
-    # Inverse 2D rotation R(-theta) = [[cos, sin], [-sin, cos]]
-    pre_re = re * cos_t + im * sin_t
-    pre_im = -re * sin_t + im * cos_t
-    c_re = pre_re.mean(dim=0)  # (H, M)
-    c_im = pre_im.mean(dim=0)  # (H, M)
-    c_fp16 = torch.stack([c_re, c_im], dim=-1).clamp(-_SCALE_CLAMP, _SCALE_CLAMP).to(torch.float16)
-
-    # Norm guard: check energy reduction on the fast band using the FP16 carrier
-    cf = c_fp16.float()
-    rot_re = cf[..., 0].unsqueeze(0) * cos_t - cf[..., 1].unsqueeze(0) * sin_t
-    rot_im = cf[..., 0].unsqueeze(0) * sin_t + cf[..., 1].unsqueeze(0) * cos_t
-    orig_e = (re.square() + im.square()).sum(dim=(0, 2))  # (H,)
-    res_e = ((re - rot_re).square() + (im - rot_im).square()).sum(dim=(0, 2))  # (H,)
-    active = (orig_e > 1e-12) & (res_e < float(norm_guard_ratio) * orig_e)
-    c_fp16 = torch.where(active[:, None, None], c_fp16, torch.zeros_like(c_fp16))
-
-    return DualBandCarrier(
-        c_fast=c_fp16.contiguous(),
-        fast_pair_indices=idx,
-        omega_fast=omega_fast,
-        active_mask=active,
-        rotary_dim=rd,
-        is_neox_style=bool(is_neox_style),
-    )
 
 
 def _apply_fast_carrier_delta(

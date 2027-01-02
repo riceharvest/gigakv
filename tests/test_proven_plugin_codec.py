@@ -3335,16 +3335,19 @@ def test_wave9_plugin_kernels_and_backend_proofs(monkeypatch):
     _FakePlatW9._align_heterogeneous_kv_block_size(vc_noskip, object)
     assert seen_hetero_w9[-1] is _FakeMkvW9
 
-    # (c) P=16 ON + skip_layers -> B=64 inline-DC proxy (state_content_bytes=147, page_size_padded=None, MultipleOf(64))
+    # (c) P=16 ON + skip_layers -> B=64 inline-DC proxy (state_content_bytes=147, page_size_padded=None,
+    #     MultipleOf(16) to avoid 4x required_page blowup + cache_config.block_size lifted to 64, #463 P1-2)
+    vc_skip.cache_config.block_size = 16
     _FakePlatW9._align_heterogeneous_kv_block_size(vc_skip, object)
     proxy_cls = seen_hetero_w9[-1]
     assert proxy_cls is not _FakeMkvW9
+    assert vc_skip.cache_config.block_size == 64
     probed = proxy_cls.customize_spec(_FakeSpecW9(block_size=1))
     assert probed.state_content_bytes == 147 and probed.page_size_padded is None
     bf16_skip_spec = _FakeSpecW9(block_size=1, dtype=torch.bfloat16)
     assert proxy_cls.customize_spec(bf16_skip_spec) is bf16_skip_spec
     kbs_list = proxy_cls.get_supported_kernel_block_sizes()
-    assert len(kbs_list) == 1 and int(getattr(kbs_list[0], "base", 0)) == 64
+    assert len(kbs_list) == 1 and int(getattr(kbs_list[0], "base", 0)) == 16
 
     # 3. #445 P1-1: Causal Anchor-Page Triton kernel keeps live follower page when anchor slot is -1 (GPU vs PyTorch parity)
     acfg = layout.CausalAnchorConfig(head_dim=64, k_bits=4, v_bits=4, page_size=16, macro_period=4)
@@ -3433,3 +3436,273 @@ def test_wave9_plugin_kernels_and_backend_proofs(monkeypatch):
         seq_keys=["req-A", "req-B"],
     )
     assert set(bp_str.keys()) == {"req-A", "req-B"}
+
+
+def test_wave10_all_plugin_codec_kernels_backend_proofs(monkeypatch):
+    """Wave-10 mechanistic proofs (#461-#469) for codec.py, kernels.py, vllm_backend.py, plugin.py:
+    1. #464 P0: `DualBandCarrier.get_device_tensors`, `estimate_fast_carrier_from_bias`,
+       `estimate_fast_carrier_from_block0`, and `kernels._get_dual_band_carrier_pow_tensors`
+       succeed without `RuntimeError` inside `torch.inference_mode()` and return non-inference tensors.
+    2. #462/#463/#465 P0: `extend_kv_cache` prefers `runner.kv_caches_by_layer` (dict) and rebinds
+       `gpu_worker.extend_kv_cache`; `_mkv_create_metadata_builders` scales `page_size_padded` when
+       `copy_with_new_block_size(16)` narrows `block_size`.
+    3. #465 P0 (#3): Diffusion LLMs (`is_diffusion=True` / `diffusion_config != None`) downgrade
+       to `"auto"` in `_mkv_attention_init`, `_selector_supports_manifold`, and `_mkv_load_model`.
+    4. #461/#462 P1: `ManifoldNestedDemotionController.track_batch(..., prune_missing=True, live_seq_keys=...)`
+       prunes finished requests while keeping sibling mixed-batch halves intact (and preserves
+       incremental unit tests when `prune_missing` is omitted).
+    5. #463 P1 (#2): Auto-P16 (`block_size=16`, env unset) + `kv_cache_dtype_skip_layers` lifts
+       `block_size -> 64` and returns `[MultipleOf(16)]` with B=64 inline-DC bytes.
+    6. #466 P1 (#1/#2): `WhisperCausalAttentionWithBlockPooling` (Voxtral) always falls back to `"auto"`;
+       `PrefillPrefixLMAttention` downgrades before `get_attn_backend` on layer-level unsupported features,
+       and `_mkv_attention_init` clears explicit `Manifold`/`Giga` `attn_backend` on downgrade.
+    """
+    from dataclasses import dataclass, replace
+    import gigakv as _gigakv_pkg
+    from gigakv import codec, kernels, plugin, vllm_backend
+
+    # 1. #464 P0: inference_mode() safety in codec.py & kernels.py
+    with torch.inference_mode():
+        k_bias_inf = torch.randn((2, 64), dtype=torch.bfloat16) * 2.0
+        k_blk0_inf = torch.randn((16, 2, 64), dtype=torch.bfloat16) * 2.0
+        assert k_bias_inf.is_inference() and k_blk0_inf.is_inference()
+        c_bias = codec.estimate_fast_carrier_from_bias(k_bias_inf, rotary_dim=64)
+        c_blk0 = codec.estimate_fast_carrier_from_block0(k_blk0_inf, rotary_dim=64)
+        assert not c_bias.c_fast.is_inference() and not c_bias.omega_fast.is_inference()
+        assert not c_blk0.c_fast.is_inference() and not c_blk0.omega_fast.is_inference()
+        # Even a manually-constructed carrier holding raw inference tensors must NOT crash on ._version!
+        c_raw_inf = codec.DualBandCarrier(
+            c_fast=torch.ones((2, 2, 2), dtype=torch.float16),
+            fast_pair_indices=torch.tensor([0, 1], dtype=torch.long),
+            omega_fast=torch.tensor([0.1, 0.2], dtype=torch.float64),
+            active_mask=torch.ones(2, dtype=torch.bool),
+            rotary_dim=64,
+            is_neox_style=True,
+        )
+        assert c_raw_inf.omega_fast.is_inference()
+        dt_res = c_raw_inf.get_device_tensors(torch.device("cpu"))
+        assert all(not t.is_inference() for t in dt_res)
+        om_p, c_p, s_p = kernels._get_dual_band_carrier_pow_tensors(c_raw_inf, 2, 2, torch.device("cpu"))
+        assert not om_p.is_inference() and torch.isfinite(c_p).all() and torch.isfinite(s_p).all()
+
+    # 2. #462/#463/#465 P0: runner.kv_caches_by_layer + gpu_worker.extend_kv_cache rebind + _mkv_create_metadata_builders pad scale
+    narrow_w10: list[dict] = []
+    fake_vab = types.ModuleType("gigakv.vllm_attn_backend")
+    fake_vab.narrow_p16_aliased_anchor_dc_slabs = (
+        lambda *, num_committed_blocks=None, kv_caches=None, is_extensible=None: narrow_w10.append(
+            {"n": num_committed_blocks, "kv": kv_caches, "ext": is_extensible}
+        )
+    )
+    monkeypatch.setitem(sys.modules, "gigakv.vllm_attn_backend", fake_vab)
+    monkeypatch.setattr(_gigakv_pkg, "vllm_attn_backend", fake_vab, raising=False)
+
+    ekv_mod = types.ModuleType("vllm.v1.worker.extensible_kv_cache")
+    def _orig_ext_fn(runner, cfg, num_blocks):
+        return None
+    ekv_mod.extend_kv_cache = _orig_ext_fn
+    monkeypatch.setitem(sys.modules, "vllm.v1.worker.extensible_kv_cache", ekv_mod)
+
+    gw_mod = types.ModuleType("vllm.v1.worker.gpu_worker")
+    gw_mod.extend_kv_cache = _orig_ext_fn  # by-value import before hook!
+    class _FakeWorkerW10:
+        def __init__(self):
+            self.model_runner = types.SimpleNamespace(
+                kv_caches=["list_not_dict"],
+                kv_caches_by_layer={"l0": torch.zeros((64, 2, 16, 16), dtype=torch.uint8)},
+            )
+        def extend_kv_cache(self, num_blocks):
+            return gw_mod.extend_kv_cache(self.model_runner, None, num_blocks)
+    gw_mod.Worker = _FakeWorkerW10
+    monkeypatch.setitem(sys.modules, "vllm.v1.worker.gpu_worker", gw_mod)
+    plugin._install_worker_lifecycle_hooks()
+    assert gw_mod.extend_kv_cache is ekv_mod.extend_kv_cache
+    _FakeWorkerW10().extend_kv_cache(16)
+    assert all(isinstance(c["kv"], dict) and "l0" in c["kv"] for c in narrow_w10)
+
+    # _mkv_create_metadata_builders scales unscaled page_size_padded when block_size narrows 64 -> 16
+    @dataclass
+    class _SpecW10:
+        block_size: int = 64
+        page_size_padded: int | None = 4 * 2128
+        kv_quant_mode: object = None
+        dtype: torch.dtype = torch.uint8
+
+    wu_mod = types.ModuleType("vllm.v1.worker.utils")
+    class _FakeAGW10:
+        def __init__(self):
+            self.backend = types.SimpleNamespace(get_name=lambda: "GIGA_5B5B", is_ssm=lambda: False)
+            self.layer_names = ["layer0"]
+            self.kv_cache_spec = _SpecW10(block_size=64, page_size_padded=4 * 2128)
+            self.metadata_builders = []
+        def create_metadata_builders(self, vllm_config, device):
+            # Mimic upstream copy_with_new_block_size(16) leaving page_size_padded unscaled!
+            bld = types.SimpleNamespace(kv_cache_spec=replace(self.kv_cache_spec, block_size=16))
+            self.metadata_builders = [bld]
+    wu_mod.AttentionGroup = _FakeAGW10
+    monkeypatch.setitem(sys.modules, "vllm.v1.worker.utils", wu_mod)
+    plugin._install_metadata_builder_dtype_hook()
+    lyr0 = types.SimpleNamespace()
+    vc_ag = types.SimpleNamespace(
+        cache_config=types.SimpleNamespace(cache_dtype="giga_5b5b"),
+        compilation_config=types.SimpleNamespace(static_forward_context={"layer0": lyr0}),
+    )
+    ag = _FakeAGW10()
+    ag.create_metadata_builders(vc_ag, "cpu")
+    assert ag.metadata_builders[0].kv_cache_spec.page_size_padded == 2128
+    assert ag.metadata_builders[0]._mkv_block_ratio == 4
+    assert lyr0._mkv_p16_spec_pad == 2128 and lyr0._mkv_p16_block_ratio == 4
+
+    # 3. #465 P0 (#3) + #466 P1 (#1/#2) + #463 P1 (#2): Diffusion downgrade, WhisperCausal, PrefillPrefixLM, auto-P16
+    attn_mod = types.ModuleType("vllm.model_executor.layers.attention.attention")
+    class _FakeAttnW10:
+        def __init__(self, num_heads, head_size, cache_config=None, logits_soft_cap=None, attn_backend=None):
+            self.seen_dt = getattr(cache_config, "cache_dtype", None)
+            self.seen_be = attn_backend
+    attn_mod.Attention = _FakeAttnW10
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.layers.attention.attention", attn_mod)
+
+    wc_mod = types.ModuleType("vllm.model_executor.models.whisper_causal")
+    class _FakeWhisperCausal:
+        def __init__(self, cache_config=None):
+            self.seen_dt = getattr(cache_config, "cache_dtype", None)
+    wc_mod.WhisperCausalAttentionWithBlockPooling = _FakeWhisperCausal
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.models.whisper_causal", wc_mod)
+
+    pplm_mod = types.ModuleType("vllm.model_executor.layers.attention.prefill_prefix_lm_attention")
+    class _FakePPLM:
+        def __init__(self, num_heads, head_size, cache_config=None, logits_soft_cap=None):
+            self.seen_dt = getattr(cache_config, "cache_dtype", None)
+    pplm_mod.PrefillPrefixLMAttention = _FakePPLM
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.layers.attention.prefill_prefix_lm_attention", pplm_mod)
+
+    cfg_mod = types.ModuleType("vllm.config")
+    cfg_mod.get_current_vllm_config = lambda: types.SimpleNamespace(
+        cache_config=types.SimpleNamespace(cache_dtype="giga_5b5b"),
+        model_config=types.SimpleNamespace(is_diffusion=True),
+        diffusion_config=types.SimpleNamespace(steps=16),
+    )
+    monkeypatch.setitem(sys.modules, "vllm.config", cfg_mod)
+    plugin._install_attention_layer_fallback_hook()
+
+    # Diffusion LLM downgraded in _mkv_attention_init!
+    assert _FakeAttnW10(8, 128, cache_config=types.SimpleNamespace(cache_dtype="giga_5b5b")).seen_dt == "auto"
+    # WhisperCausalAttentionWithBlockPooling always downgraded to "auto"!
+    assert _FakeWhisperCausal(cache_config=types.SimpleNamespace(cache_dtype="giga_5b5b")).seen_dt == "auto"
+    # Non-diffusion config: PrefillPrefixLM with logits_soft_cap downgraded BEFORE get_attn_backend;
+    # explicit EncoderOnlyAttention_Giga5B5B backend cleared to None on downgrade!
+    cfg_mod.get_current_vllm_config = lambda: types.SimpleNamespace(
+        cache_config=types.SimpleNamespace(cache_dtype="giga_5b5b"),
+        model_config=types.SimpleNamespace(is_diffusion=False),
+        diffusion_config=None,
+    )
+    monkeypatch.setenv("GIGAKV_NON_CAUSAL_NATIVE", "1")
+    assert _FakePPLM(8, 128, cache_config=types.SimpleNamespace(cache_dtype="giga_5b5b"), logits_soft_cap=30.0).seen_dt == "auto"
+    class EncoderOnlyAttention_Giga5B5B:
+        pass
+    a_clr = _FakeAttnW10(
+        8, 128, cache_config=types.SimpleNamespace(cache_dtype="giga_5b5b"),
+        logits_soft_cap=30.0, attn_backend=EncoderOnlyAttention_Giga5B5B,
+    )
+    assert a_clr.seen_dt == "auto" and a_clr.seen_be is None
+
+    # 4. #461/#462 P1: track_batch prune_missing + live_seq_keys (prunes dead reqs, keeps mixed-batch sibling)
+    ctrl_p = vllm_backend.ManifoldNestedDemotionController(max_pages=64, protected_recent_pages=1, protected_recent_turns=1)
+    ctrl_p.track_batch(
+        torch.tensor([[1, 2], [3, 4]], dtype=torch.int32),
+        torch.tensor([32, 32], dtype=torch.int32),
+        block_size=16, num_blocks=64, is_prefill=True, seq_keys=[10, 20],
+        prune_missing=True, live_seq_keys=[10, 20],
+    )
+    assert set(ctrl_p._active_seq_pages.keys()) == {10, 20}
+    # Mixed-batch decode half has only [10], but live_seq_keys=[10, 30] keeps 30 and prunes completed 20!
+    ctrl_p.track_batch(
+        torch.tensor([[1, 2, 5]], dtype=torch.int32),
+        torch.tensor([48], dtype=torch.int32),
+        block_size=16, num_blocks=64, is_prefill=False, seq_keys=[10],
+        prune_missing=True, live_seq_keys=[10, 30],
+    )
+    assert set(ctrl_p._active_seq_pages.keys()) == {10} and 20 not in ctrl_p._seq_turn_starts
+    # Default prune_missing=None with explicit seq_keys preserves incremental unit-test callers!
+    ctrl_p.track_batch(
+        torch.tensor([[6, 7]], dtype=torch.int32),
+        torch.tensor([32], dtype=torch.int32),
+        block_size=16, num_blocks=64, is_prefill=True, seq_keys=[30],
+    )
+    assert set(ctrl_p._active_seq_pages.keys()) == {10, 30}
+
+    # 5. #463 P1 (#2) auto-P16 (block_size=16, env unset) + #465 P0 (#3) _selector_supports_manifold & _mkv_load_model diffusion downgrade
+    reg_w10 = types.ModuleType("vllm.v1.attention.backends.registry")
+    class _FakeEnumW10:
+        @classmethod
+        def register(cls, name, path):
+            obj = types.SimpleNamespace(name=name, get_path=lambda p=path: p)
+            setattr(cls, name, obj)
+            return obj
+    reg_w10.AttentionBackendEnum = _FakeEnumW10
+    monkeypatch.setitem(sys.modules, "vllm.v1.attention.backends.registry", reg_w10)
+
+    cuda_w10 = types.ModuleType("vllm.platforms.cuda")
+    seen_sel_w10: list[str] = []
+    class _FakeCudaW10:
+        @classmethod
+        def get_attn_backend_cls(cls, selected_backend, attn_selector_config, *args, **kwargs):
+            seen_sel_w10.append(attn_selector_config.kv_cache_dtype)
+            return selected_backend.get_path() if selected_backend is not None else "FALLBACK"
+    cuda_w10.CudaPlatformBase = _FakeCudaW10
+    monkeypatch.setitem(sys.modules, "vllm.platforms.cuda", cuda_w10)
+
+    plat_w10 = types.ModuleType("vllm.platforms.interface")
+    hetero_w10: list = []
+    class _FakePlatW10:
+        @classmethod
+        def _align_heterogeneous_kv_block_size(cls, vllm_config, backend_cls):
+            hetero_w10.append(backend_cls)
+            return backend_cls
+    plat_w10.Platform = _FakePlatW10
+    monkeypatch.setitem(sys.modules, "vllm.platforms.interface", plat_w10)
+
+    ml_pkg_w10 = types.ModuleType("vllm.model_executor.model_loader")
+    ml_base_w10 = types.ModuleType("vllm.model_executor.model_loader.base_loader")
+    class _FakeLoaderW10:
+        def load_model(self, vllm_config, model_config):
+            self.last_dt = vllm_config.cache_config.cache_dtype
+            return torch.nn.Linear(4, 4)
+    ml_base_w10.BaseModelLoader = _FakeLoaderW10
+    ml_pkg_w10.get_model_loader = lambda *a, **kw: _FakeLoaderW10()
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.model_loader", ml_pkg_w10)
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.model_loader.base_loader", ml_base_w10)
+
+    class _FakeMkvW10:
+        @classmethod
+        def customize_spec(cls, spec):
+            return replace(spec, state_content_bytes=147 if spec.block_size == 64 else 196)
+    fake_vab.MANIFOLD_BACKEND_CLASSES = {"giga_5b5b": _FakeMkvW10}
+    plugin._install_vllm_backend_and_hooks()
+
+    # Auto-P16 (env unset, block_size=16) + skip_layers lifts block_size -> 64 and keeps MultipleOf(16)
+    monkeypatch.delenv("VLLM_MANIFOLD_ANCHOR_PAGE_16", raising=False)
+    vc_auto16 = types.SimpleNamespace(
+        cache_config=types.SimpleNamespace(cache_dtype="giga_5b5b", block_size=16, kv_cache_dtype_skip_layers=["l0"]),
+        model_config=types.SimpleNamespace(use_mla=False),
+    )
+    _FakePlatW10._align_heterogeneous_kv_block_size(vc_auto16, object)
+    assert vc_auto16.cache_config.block_size == 64
+    assert int(getattr(hetero_w10[-1].get_supported_kernel_block_sizes()[0], "base", 0)) == 16
+
+    # Diffusion LLM rejected by _selector_supports_manifold AND downgraded in-place by _mkv_load_model
+    cfg_mod.get_current_vllm_config = lambda: types.SimpleNamespace(
+        model_config=types.SimpleNamespace(is_diffusion=True),
+        diffusion_config=types.SimpleNamespace(steps=8),
+    )
+    assert _FakeCudaW10.get_attn_backend_cls(None, types.SimpleNamespace(kv_cache_dtype="giga_5b5b")) == "FALLBACK"
+    assert seen_sel_w10 == ["auto"]
+    diff_mc = types.SimpleNamespace(use_mla=False, is_diffusion=True, hf_config=types.SimpleNamespace(model_type="diffusion_gemma"))
+    vc_diff = types.SimpleNamespace(
+        cache_config=types.SimpleNamespace(cache_dtype="giga_5b5b", block_size=64),
+        model_config=diff_mc,
+        diffusion_config=types.SimpleNamespace(steps=8),
+        speculative_config=None, lora_config=None, kv_transfer_config=None,
+    )
+    ldr_w10 = ml_pkg_w10.get_model_loader()
+    ldr_w10.load_model(vc_diff, diff_mc)
+    assert ldr_w10.last_dt == "auto" and vc_diff.cache_config.cache_dtype == "auto"

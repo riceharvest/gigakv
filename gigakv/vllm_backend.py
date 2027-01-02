@@ -473,9 +473,21 @@ class ManifoldNestedDemotionController:
         sl_list: Optional[List[int]] = None,
         bt_list: Optional[List[List[int]]] = None,
         max_blk: Optional[int] = None,
+        prune_missing: Optional[bool] = None,
+        live_seq_keys: Optional[Any] = None,
     ) -> Dict[Any, List[int]]:
         """Register newly active pages from a live batch and record turn growth."""
+        do_prune = (seq_keys is None) if prune_missing is None else bool(prune_missing)
         if block_table.numel() == 0 or seq_lens.numel() == 0 or block_size <= 0:
+            if do_prune:
+                if live_seq_keys is not None:
+                    keep = {self._normalize_seq_key(k) for k in live_seq_keys if k is not None}
+                    for dk in [k for k in self._active_seq_pages if k not in keep]:
+                        self._active_seq_pages.pop(dk, None)
+                        self._seq_turn_starts.pop(dk, None)
+                else:
+                    self._active_seq_pages.clear()
+                    self._seq_turn_starts.clear()
             return {}
         req_cap = num_blocks if max_blk is None else max(num_blocks, int(max_blk) + 1)
         if max_blk is None:
@@ -506,9 +518,15 @@ class ManifoldNestedDemotionController:
                 continue
             rows.append((r, pids))
         if not rows:
-            if seq_keys is None:
-                self._active_seq_pages.clear()
-                self._seq_turn_starts.clear()
+            if do_prune:
+                if live_seq_keys is not None:
+                    keep = {self._normalize_seq_key(k) for k in live_seq_keys if k is not None}
+                    for dk in [k for k in self._active_seq_pages if k not in keep]:
+                        self._active_seq_pages.pop(dk, None)
+                        self._seq_turn_starts.pop(dk, None)
+                else:
+                    self._active_seq_pages.clear()
+                    self._seq_turn_starts.clear()
             return {}
 
         row_skeys: Dict[int, Any] = {}
@@ -610,8 +628,13 @@ class ManifoldNestedDemotionController:
             if is_prefill or not prev:
                 self.record_turn(skey, pids)
             batch_pages[skey] = pids
-        if seq_keys is None:
-            dead_keys = [k for k in self._active_seq_pages if k not in batch_pages]
+        if do_prune:
+            keep_keys: set[Any] = set(batch_pages.keys())
+            if live_seq_keys is not None:
+                for lk in live_seq_keys:
+                    if lk is not None:
+                        keep_keys.add(self._normalize_seq_key(lk))
+            dead_keys = [k for k in self._active_seq_pages if k not in keep_keys]
             for dk in dead_keys:
                 self._active_seq_pages.pop(dk, None)
                 self._seq_turn_starts.pop(dk, None)

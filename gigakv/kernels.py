@@ -735,6 +735,18 @@ def _get_dual_band_pows(device: torch.device) -> torch.Tensor:
     return t
 
 
+def _tensor_version(t: Any) -> int:
+    """Inference-mode-safe tensor version read (#464 P0)."""
+    if t is None or not isinstance(t, torch.Tensor):
+        return 0
+    try:
+        if t.is_inference():
+            return -1
+        return int(getattr(t, "_version", 0))
+    except RuntimeError:
+        return -1
+
+
 def _get_dual_band_carrier_pow_tensors(
     carrier: object,
     M_fast: int,
@@ -750,7 +762,7 @@ def _get_dual_band_carrier_pow_tensors(
     dev = torch.device(device)
     dk = _dev_key(dev)
     omega_attr = getattr(carrier, "omega_fast", None)
-    omega_ver = int(getattr(omega_attr, "_version", 0)) if omega_attr is not None else 0
+    omega_ver = _tensor_version(omega_attr)
     cid = id(carrier)
     ck = (cid, dk[0], dk[1], int(M_fast), int(M_pad), omega_ver)
     with _S4D_SHAPES_LOCK:
