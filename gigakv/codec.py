@@ -1676,17 +1676,23 @@ def _non_inference_copy(
 ) -> torch.Tensor:
     """Move/cast tensor under ``inference_mode(False)``, cloning if still an inference tensor.
 
-    Casts dtype before device transfer when downsizing (e.g. CPU float64 -> XPU/MPS float32)
-    so non-FP64 accelerators never allocate intermediate FP64 buffers (#544 P1).
+    Orders device vs dtype conversion so non-FP64 accelerators (XPU/MPS) never allocate
+    an intermediate FP64 tensor in either direction (CPU float64 -> dev float32 casts on CPU
+    first; dev -> CPU float64 moves to CPU first, #544 P1 & #549).
     """
     out = t.detach()
-    if dtype is not None and out.dtype != dtype and (device is None or out.device != device):
+    if device is not None and out.device != device:
+        if dtype is not None and out.dtype != dtype:
+            if dtype == torch.float64 and device.type == "cpu":
+                out = out.to(device=device).to(dtype=dtype)
+            elif out.dtype == torch.float64 and dtype != torch.float64:
+                out = out.to(dtype=dtype).to(device=device)
+            else:
+                out = out.to(device=device, dtype=dtype)
+        else:
+            out = out.to(device=device)
+    elif dtype is not None and out.dtype != dtype:
         out = out.to(dtype=dtype)
-    if device is not None or dtype is not None:
-        out = out.to(
-            device=device if device is not None else out.device,
-            dtype=dtype if dtype is not None else out.dtype,
-        )
     if out.is_inference():
         out = out.clone()
     return out

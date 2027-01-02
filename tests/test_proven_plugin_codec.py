@@ -3902,6 +3902,32 @@ def test_wave14_codec_nonfp64_omega_and_plugin_draft_weight_update_proofs(monkey
     assert om_cpu.device.type == "cpu" and om_cpu.dtype == torch.float64
     assert torch.equal(om_cpu, c_ref.omega_fast)
 
+    # #549 bounce proof: neither (dev -> CPU float64) nor (CPU float64 -> dev float32)
+    # may ever attempt a non-CPU float64 allocation via Tensor.to!
+    if dev_t.type != "cpu":
+        orig_to = torch.Tensor.to
+        def _forbid_noncpu_fp64_to(self_t, *a, **kw):
+            tgt_dt = kw.get("dtype")
+            tgt_dev = kw.get("device")
+            for arg in a:
+                if isinstance(arg, torch.dtype):
+                    tgt_dt = arg
+                elif isinstance(arg, (torch.device, str)):
+                    tgt_dev = torch.device(arg)
+            eff_dev = torch.device(tgt_dev) if tgt_dev is not None else self_t.device
+            eff_dt = tgt_dt if tgt_dt is not None else self_t.dtype
+            if eff_dev.type != "cpu" and eff_dt == torch.float64:
+                raise RuntimeError(f"Forbidden non-CPU FP64 allocation: {self_t.device}/{self_t.dtype} -> {eff_dev}/{eff_dt}")
+            return orig_to(self_t, *a, **kw)
+        monkeypatch.setattr(torch.Tensor, "to", _forbid_noncpu_fp64_to)
+        pos0_dev = torch.arange(16, device=dev_t, dtype=torch.int64)
+        c_b0_pos = codec.estimate_fast_carrier_from_block0(k_blk0, positions0=pos0_dev, rotary_dim=128)
+        assert c_b0_pos.omega_fast.device.type == "cpu" and c_b0_pos.omega_fast.dtype == torch.float64
+        _, om_d2, _, om_c2 = c_b0_pos.get_device_tensors(dev_t)
+        assert om_d2.device == dev_t and om_d2.dtype == torch.float32
+        assert om_c2.device.type == "cpu" and om_c2.dtype == torch.float64
+        monkeypatch.setattr(torch.Tensor, "to", orig_to)
+
     # 2. #545 P1: Worker.finish_weight_update refreshes draft model when _weight_update_is_draft=True
     refreshed: list = []
     monkeypatch.setattr(vllm_ops, "refresh_weight_derived_state", lambda m: refreshed.append(m))
