@@ -203,7 +203,7 @@ from gigakv.layout import PRESETS
 t0 = time.time()
 model_id, out_p = sys.argv[1], Path(sys.argv[2])
 tok = AutoTokenizer.from_pretrained(model_id)
-ds = load_dataset("wikitext", "wikitext-103-raw-v1", split="test")
+ds = load_dataset("Salesforce/wikitext", "wikitext-103-raw-v1", split="test")
 ids = tok("\n\n".join(r["text"] for r in ds if len(r["text"]) > 200), return_tensors="pt", add_special_tokens=False)["input_ids"][0]
 docs = [ids[i * 8192 : (i + 1) * 8192] for i in range(min(10, len(ids) // 8192))]
 mdl = AutoModelForCausalLM.from_pretrained(model_id, torch_dtype=torch.bfloat16, device_map="auto").eval()

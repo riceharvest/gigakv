@@ -950,7 +950,7 @@ if overwrite or not all(k in state["kld_8k"] for k in ("fp8", "giga_5b5b", "giga
     kld_seq_len = 2048 if l4_debug else 8192
     kld_target_docs = 4 if l4_debug else 50
     tok = AutoTokenizer.from_pretrained(kld_model_id)
-    ds = load_dataset("wikitext", "wikitext-103-raw-v1", split="test")
+    ds = load_dataset("Salesforce/wikitext", "wikitext-103-raw-v1", split="test")
     texts = [r["text"] for r in ds if len(r["text"]) > 200]
     joined = "\n\n".join(texts)
     all_ids = tok(joined, return_tensors="pt", add_special_tokens=False)["input_ids"][0]
