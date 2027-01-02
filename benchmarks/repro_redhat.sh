@@ -494,7 +494,7 @@ payload = {
         "vllm_version_redhat": getattr(vllm, "__version__", "unknown"),
         "fp8_attn_backend": probes["fp8"]["attn_backend"],
         "cuda_graphs_status": "ON (verified in startup logs)",
-        "gigakv_version": getattr(gigakv, "__version__", "0.5.4"),
+        "gigakv_version": getattr(gigakv, "__version__", "0.5.5"),
     },
     "probes": probes,
     "rv_absorption": {

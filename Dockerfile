@@ -32,7 +32,7 @@
 ARG VLLM_0202_BASE=vllm/vllm-openai:v0.20.2
 ARG VLLM_0360_BASE=vllm/vllm-openai:v0.36.0
 ARG VLLM_REDHAT_COMMIT=6ec9bbec384b14401f901af189754f7d8a6754e2
-ARG GIGAKV_VER=0.5.4
+ARG GIGAKV_VER=0.5.5
 
 # ---------------------------------------------------------------------------
 # Target 1: vllm-0.20.2 (Red Hat TurboQuant parity & head-to-head baseline)
@@ -44,7 +44,7 @@ ARG VLLM_REDHAT_COMMIT=6ec9bbec384b14401f901af189754f7d8a6754e2
 ARG INSTALL_VLLM_COMMIT=0
 ARG INSTALL_BENCH_DEPS=1
 ARG GIGAKV_PIP_SOURCE=/opt/gigakv
-ARG GIGAKV_VER=0.5.4
+ARG GIGAKV_VER=0.5.5
 
 LABEL org.opencontainers.image.title="GigaKV (vLLM v0.20.2)" \
       org.opencontainers.image.description="GigaKV training-free 2-5 bit paged KV-cache compression plugin for stock vLLM v0.20.2 (Red Hat commit 6ec9bbec3)" \
@@ -97,7 +97,7 @@ FROM ${VLLM_0360_BASE} AS vllm-0.36.0
 ARG TARGETARCH
 ARG INSTALL_BENCH_DEPS=1
 ARG GIGAKV_PIP_SOURCE=/opt/gigakv
-ARG GIGAKV_VER=0.5.4
+ARG GIGAKV_VER=0.5.5
 
 LABEL org.opencontainers.image.title="GigaKV (vLLM v0.36.0)" \
       org.opencontainers.image.description="GigaKV training-free 2-5 bit paged KV-cache compression plugin for stock vLLM v0.36.0" \

@@ -636,7 +636,7 @@ def test_plot_gigakv_pareto_live_rescan_latest_boxes_standalone_and_gate2_scale(
     assert keys["mrcr_5b5b_auc"] == "45.2%"
     assert keys["mrcr_256k_giga_5b5b"] == "N/A"
     assert keys["vllm_version_latest"] == "v0.36+"
-    assert keys["gigakv_version"] == "0.5.4"
+    assert keys["gigakv_version"] == "0.5.5"
 
     # (c-bis) `#208` P0-3: Non-destructive atomic `fill_or_check_docs`: NEVER partially overwrite on missing key
     doc_p = tmp_path / "sample_doc.md"
@@ -815,8 +815,8 @@ def test_benchmark_scripts_and_notebook_contracts(monkeypatch, tmp_path):
         assert p_tok.returncode == 1
         assert "HF_TOKEN" in p_tok.stdout or "HF_TOKEN" in p_tok.stderr
 
-    # Verify `benchmarks/README.md` bumped from `>=0.5.2` to `>=0.5.4`
-    assert ">=0.5.4" in (BENCH_DIR / "README.md").read_text(encoding="utf-8")
+    # Verify `benchmarks/README.md` bumped to `>=0.5.5`
+    assert ">=0.5.5" in (BENCH_DIR / "README.md").read_text(encoding="utf-8")
     assert ">=0.5.2" not in (BENCH_DIR / "README.md").read_text(encoding="utf-8")
 
 
