@@ -328,6 +328,37 @@ def _rocm_triton_extra(
     return extra
 
 
+def _triton_launch_extra(
+    device: torch.device,
+    *,
+    num_stages: int | None = None,
+    num_warps: int | None = None,
+    block_m: int = 16,
+    head_dim: int = 128,
+    uses_dot: bool = True,
+) -> dict[str, object]:
+    """Merge default launch options with ROCm overrides without duplicate kwargs."""
+    extra: dict[str, object] = {}
+    if num_warps is not None:
+        extra["num_warps"] = num_warps
+    if num_stages is not None:
+        extra["num_stages"] = num_stages
+    extra.update(
+        _rocm_triton_extra(
+            device, block_m=block_m, head_dim=head_dim, uses_dot=uses_dot
+        )
+    )
+    return extra
+
+
+def _sanitize_tail_cast(x: torch.Tensor, target_dtype: torch.dtype) -> torch.Tensor:
+    """Sanitize NaN/Inf to 0.0 and clamp finite values to FP16 range when targeting FP16."""
+    xf = torch.nan_to_num(x.float(), nan=0.0, posinf=0.0, neginf=0.0)
+    if target_dtype == torch.float16:
+        xf = xf.clamp(-65504.0, 65504.0)
+    return xf.to(target_dtype)
+
+
 def _device_ctx(device: torch.device | str) -> contextlib.AbstractContextManager[object]:
     """Return a zero-overhead device context manager for Triton kernel launches
     when `device` differs from the active CUDA/XPU current device."""
@@ -3590,8 +3621,12 @@ def _bp_tail_copy(
         return False
     Hk, D = k_buf.shape[1], k_buf.shape[2]
     if tail_kv_buf is not None:
-        kv_flat = tail_kv_buf
-        num_blocks = tail_kv_buf.shape[0]
+        kv_flat = (
+            tail_kv_buf.reshape(tail_kv_buf.shape[0], -1)
+            if tail_kv_buf.ndim > 2
+            else tail_kv_buf
+        )
+        num_blocks = kv_flat.shape[0]
     else:
         num_blocks = kv_cache.shape[0]
         kv_flat = _kv_as_bf16_blocks(kv_cache)
@@ -7273,21 +7308,21 @@ if HAVE_TRITON:
         if (t_phys <= 0) or (t_phys >= n_tail_blks):
             return
         offs_d = tl.arange(0, HEAD_DIM)
-        kv = tl.load(
+        kv_f = tl.load(
             k_rot_ptr + pid_b * stride_kb + q_i * stride_kq + pid_h * stride_kh + offs_d
-        ).to(kv_bf16_ptr.dtype.element_ty)
-        vv = tl.load(
+        ).to(tl.float32)
+        vv_f = tl.load(
             v_rot_ptr + pid_b * stride_vb + q_i * stride_vq + pid_h * stride_vh + offs_d
-        ).to(kv_bf16_ptr.dtype.element_ty)
+        ).to(tl.float32)
+        kv_c = tl.where((kv_f == kv_f) & (tl.abs(kv_f) < 1e38), kv_f, 0.0)
+        vv_c = tl.where((vv_f == vv_f) & (tl.abs(vv_f) < 1e38), vv_f, 0.0)
+        kv = _cast_out_clamped(kv_c, kv_bf16_ptr.dtype.element_ty)
+        vv = _cast_out_clamped(vv_c, kv_bf16_ptr.dtype.element_ty)
         if HAS_EXACT_SINKS and pos < 4 and (max_bt_cols > 0):
             blk0 = tl.load(block_table_ptr + pid_b * stride_btb).to(tl.int64)
             valid_b0 = (blk0 >= 0) & (blk0 < b2s_len)
             s_slot = tl.load(blk_to_sink_ptr + blk0, mask=valid_b0, other=-1).to(tl.int64)
             if (s_slot >= 0) and (s_slot < n_sink_slots):
-                kv_f = kv.to(tl.float32)
-                vv_f = vv.to(tl.float32)
-                kv_c = tl.where((kv_f == kv_f) & (tl.abs(kv_f) < 1e38), kv_f, 0.0)
-                vv_c = tl.where((vv_f == vv_f) & (tl.abs(vv_f) < 1e38), vv_f, 0.0)
                 sk_base = s_slot * stride_sks + pid_h * stride_skh
                 tl.store(
                     sink_k_ptr + sk_base + pos * stride_skt + offs_d,
@@ -7388,21 +7423,21 @@ if HAVE_TRITON:
             # (tail_blk_table[pad] == 0) can NEVER overwrite live request sinks!
             if (t_phys0 <= 0) or (t_phys0 >= n_tail_blks):
                 return
-            kv = tl.load(k_rot_ptr + pid_b * stride_kb + pid_h * stride_kh + offs_d).to(
-                kv_bf16_ptr.dtype.element_ty
+            kv_f = tl.load(k_rot_ptr + pid_b * stride_kb + pid_h * stride_kh + offs_d).to(
+                tl.float32
             )
-            vv = tl.load(v_rot_ptr + pid_b * stride_vb + pid_h * stride_vh + offs_d).to(
-                kv_bf16_ptr.dtype.element_ty
+            vv_f = tl.load(v_rot_ptr + pid_b * stride_vb + pid_h * stride_vh + offs_d).to(
+                tl.float32
             )
+            kv_c = tl.where((kv_f == kv_f) & (tl.abs(kv_f) < 1e38), kv_f, 0.0)
+            vv_c = tl.where((vv_f == vv_f) & (tl.abs(vv_f) < 1e38), vv_f, 0.0)
+            kv = _cast_out_clamped(kv_c, kv_bf16_ptr.dtype.element_ty)
+            vv = _cast_out_clamped(vv_c, kv_bf16_ptr.dtype.element_ty)
             if HAS_EXACT_SINKS and pos < 4 and (max_bt_cols > 0):
                 blk0 = tl.load(block_table_ptr + pid_b * stride_btb).to(tl.int64)
                 valid_b0 = (blk0 >= 0) & (blk0 < b2s_len)
                 s_slot = tl.load(blk_to_sink_ptr + blk0, mask=valid_b0, other=-1).to(tl.int64)
                 if (s_slot >= 0) and (s_slot < n_sink_slots):
-                    kv_f = kv.to(tl.float32)
-                    vv_f = vv.to(tl.float32)
-                    kv_c = tl.where((kv_f == kv_f) & (tl.abs(kv_f) < 1e38), kv_f, 0.0)
-                    vv_c = tl.where((vv_f == vv_f) & (tl.abs(vv_f) < 1e38), vv_f, 0.0)
                     sk_base = s_slot * stride_sks + pid_h * stride_skh
                     tl.store(
                         sink_k_ptr + sk_base + pos * stride_skt + offs_d,
@@ -11626,7 +11661,9 @@ def _launch_planar_store(
     sm_maj = _get_sm_major(k_rot.device)
     n_stages = 1 if ((0 < sm_maj < 8) or _is_rocm_hip()) else 2
     n_warps = 2 if D <= 128 else 4
-    rocm_extra = _rocm_triton_extra(k_rot.device)
+    launch_extra = _triton_launch_extra(
+        k_rot.device, num_stages=n_stages, num_warps=n_warps, head_dim=D, uses_dot=False
+    )
     with _device_ctx(k_rot.device):
         _manifold_store_planar_kernel[(N, Hk)](
             k_rot,
@@ -11682,9 +11719,7 @@ def _launch_planar_store(
             SKIP_SINKS_BLK0=bool(skip_sinks_blk0),
             FRESH_CAUSAL_DC=do_fresh_dc,
             V_OLS_INV=v_ols_inv,
-            num_warps=n_warps,
-            num_stages=n_stages,
-            **rocm_extra,
+            **launch_extra,
         )
     if need_sink_copyback and sink_k is not None and sink_v is not None:
         sink_k.copy_(sk_p)
@@ -13438,9 +13473,13 @@ def manifold_unpack_paged_to_bf16(
                 IS_S4D_V=preset.is_s4d_v,
                 HAS_ANCHOR_DC=has_anchor_dc,
                 ANCHOR_MACRO_MASK=max(0, eff_macro - 1),
-                num_warps=4,
-                num_stages=n_stages,
-                **_rocm_triton_extra(kv_cache.device),
+                **_triton_launch_extra(
+                    kv_cache.device,
+                    num_warps=4,
+                    num_stages=n_stages,
+                    head_dim=head_dim,
+                    uses_dot=False,
+                ),
             )
     else:
         # Clean PyTorch CPU / non-Triton / non-pow2 fallback
@@ -13702,8 +13741,12 @@ def _launch_tail_op(
             TAIL_SUB_BLK_C=tail_sub_blk,
             HAS_SLOT_MAP=has_slot_map,
             SKIP_SINKS_BLK0=bool(skip_sinks_blk0),
-            num_stages=n_stages,
-            **_rocm_triton_extra(kv_cache.device),
+            **_triton_launch_extra(
+                kv_cache.device,
+                num_stages=n_stages,
+                head_dim=head_dim,
+                uses_dot=False,
+            ),
         )
     if need_sink_copyback and sink_k is not None and sink_v is not None:
         sink_k.copy_(sk_p)
@@ -13789,8 +13832,8 @@ def manifold_tail_write_verify(
         if tail_kv_buf is not None
         else _default_16bit_dtype(kv_cache.device)
     )
-    k_rot_bf16 = k_rot.to(tail_dt).contiguous()
-    v_rot_bf16 = v_rot.to(tail_dt).contiguous()
+    k_rot_in = k_rot.contiguous()
+    v_rot_in = v_rot.contiguous()
     on_gpu = key.is_cuda or getattr(key, "is_xpu", False)
     if HAVE_TRITON and on_gpu and (D & (D - 1)) == 0:
         bt = (
@@ -13827,8 +13870,8 @@ def manifold_tail_write_verify(
             sk_p, sv_p, need_sink_copyback = _prepare_sink_buffers_inplace(sink_k, sink_v)
         else:
             b2s_p = sl
-            sk_p = k_rot_bf16
-            sv_p = v_rot_bf16
+            sk_p = k_rot_in
+            sv_p = v_rot_in
         has_slot_map = slot_mapping is not None and int(slot_mapping.numel()) >= B * q_len
         if has_slot_map and slot_mapping is not None:
             sm_p = (
@@ -13842,8 +13885,8 @@ def manifold_tail_write_verify(
         n_sink_slots = int(sk_p.shape[0]) if has_sinks else 0
         with _device_ctx(key.device):
             _manifold_tail_write_verify_kernel[(B * q_len, Hk)](
-                k_rot_bf16,
-                v_rot_bf16,
+                k_rot_in,
+                v_rot_in,
                 bt,
                 sl,
                 b2s_p,
@@ -13856,12 +13899,12 @@ def manifold_tail_write_verify(
                 b2s_len,
                 n_sink_slots,
                 int(kv_bf16.shape[0]),
-                k_rot_bf16.stride(0),
-                k_rot_bf16.stride(1),
-                k_rot_bf16.stride(2),
-                v_rot_bf16.stride(0),
-                v_rot_bf16.stride(1),
-                v_rot_bf16.stride(2),
+                k_rot_in.stride(0),
+                k_rot_in.stride(1),
+                k_rot_in.stride(2),
+                v_rot_in.stride(0),
+                v_rot_in.stride(1),
+                v_rot_in.stride(2),
                 bt.stride(0),
                 sk_p.stride(0) if has_sinks else 0,
                 sk_p.stride(1) if has_sinks else 0,
@@ -13878,7 +13921,7 @@ def manifold_tail_write_verify(
                 HK_CONST=Hk,
                 TAIL_RING_PAGES=eff_ring_pages,
                 HAS_SLOT_MAP=has_slot_map,
-                **_rocm_triton_extra(key.device),
+                **_triton_launch_extra(key.device, head_dim=D, uses_dot=False),
             )
         if need_sink_copyback and sink_k is not None and sink_v is not None:
             sink_k.copy_(sk_p)
@@ -13886,6 +13929,8 @@ def manifold_tail_write_verify(
         return
 
     # Pure PyTorch CPU / fallback path (including pos < 4 exact sink parity!)
+    k_rot_bf16 = _sanitize_tail_cast(k_rot_in, tail_dt)
+    v_rot_bf16 = _sanitize_tail_cast(v_rot_in, tail_dt)
     has_sinks = blk_to_sink is not None and sink_k is not None and sink_v is not None
     sm_flat = slot_mapping.reshape(-1) if slot_mapping is not None else None
     for b in range(B):
@@ -13919,10 +13964,12 @@ def manifold_tail_write_verify(
                     if 0 <= blk0 < blk_to_sink.numel():
                         s_slot = int(blk_to_sink[blk0].item())
                         if 0 <= s_slot < int(sink_k.shape[0]):
-                            kv_c = torch.nan_to_num(k_rot_bf16[b, q_i].float(), nan=0.0, posinf=0.0, neginf=0.0)
-                            vv_c = torch.nan_to_num(v_rot_bf16[b, q_i].float(), nan=0.0, posinf=0.0, neginf=0.0)
-                            sink_k[s_slot, pos].copy_(kv_c.to(sink_k.dtype))
-                            sink_v[s_slot, pos].copy_(vv_c.to(sink_v.dtype))
+                            sink_k[s_slot, pos].copy_(
+                                _sanitize_tail_cast(k_rot_in[b, q_i], sink_k.dtype)
+                            )
+                            sink_v[s_slot, pos].copy_(
+                                _sanitize_tail_cast(v_rot_in[b, q_i], sink_v.dtype)
+                            )
                             if pos == 0:
                                 for st_z in range(max(1, sl_b), NUM_EXACT_SINKS):
                                     sink_k[s_slot, st_z].zero_()
@@ -14044,8 +14091,8 @@ def manifold_tail_update_and_flush(
             t_row,
             off,
             1,
-            k_rot[b : b + 1].to(tail_dt),
-            v_rot[b : b + 1].to(tail_dt),
+            _sanitize_tail_cast(k_rot[b : b + 1], tail_dt),
+            _sanitize_tail_cast(v_rot[b : b + 1], tail_dt),
             toks_per_blk,
             True,
             tail_kv_buf=tail_kv_buf,
@@ -15926,9 +15973,13 @@ def manifold_paged_compressed_prefill_attention(
                 ANCHOR_MACRO_MASK=max(0, eff_macro - 1),
                 HAS_DUAL_BAND=has_dual_band_p,
                 HOIST_DC=hoist_dc,
-                num_warps=4,
-                num_stages=n_stages,
-                **_rocm_triton_extra(query.device),
+                **_triton_launch_extra(
+                    query.device,
+                    num_warps=4,
+                    num_stages=n_stages,
+                    head_dim=D,
+                    uses_dot=True,
+                ),
             )
         if absorbed_rv:
             return out_rot
@@ -16487,7 +16538,12 @@ def manifold_anchor_page_store_batch(
         sm_maj = _get_sm_major(key.device)
         n_stages = 1 if ((0 < sm_maj < 8) or _is_rocm_hip()) else 2
         n_warps = 2 if D <= 128 else 4
-        rocm_extra = _rocm_triton_extra(key.device)
+        anc_store_extra = _triton_launch_extra(
+            key.device, num_stages=n_stages, num_warps=n_warps, head_dim=D, uses_dot=False
+        )
+        anc_fin_extra = _triton_launch_extra(
+            key.device, num_warps=n_warps, head_dim=D, uses_dot=False
+        )
         if use_pa:
             if phys_ancs is None:
                 pa_p = torch.full(
@@ -16558,9 +16614,7 @@ def manifold_anchor_page_store_batch(
                     SKIP_SINKS_BLK0=bool(skip_sinks_blk0),
                     FRESH_CAUSAL_DC=False,
                     V_OLS_INV=v_ols_inv,
-                    num_warps=n_warps,
-                    num_stages=n_stages,
-                    **rocm_extra,
+                    **anc_store_extra,
                 )
             return k_rot, v_rot
 
@@ -16661,9 +16715,7 @@ def manifold_anchor_page_store_batch(
                     SKIP_SINKS_BLK0=bool(skip_sinks_blk0),
                     FRESH_CAUSAL_DC=fresh_dc,
                     V_OLS_INV=v_ols_inv,
-                    num_warps=n_warps,
-                    num_stages=n_stages,
-                    **rocm_extra,
+                    **anc_store_extra,
                 )
 
         if eff_q == 1:
@@ -16701,8 +16753,7 @@ def manifold_anchor_page_store_batch(
                     SKIP_SINKS_BLK0=bool(skip_sinks_blk0),
                     USE_PHYS_LIST=False,
                     V_OLS_INV=v_ols_inv,
-                    num_warps=n_warps,
-                    **rocm_extra,
+                    **anc_fin_extra,
                 )
             _launch_anc_store(3, eff_q, False)
         if need_sink_copyback and sink_k is not None and sink_v is not None:
@@ -17190,7 +17241,12 @@ def manifold_anchor_page_store_prefill_batch(
         sm_maj = _get_sm_major(key.device)
         n_stages = 1 if ((0 < sm_maj < 8) or _is_rocm_hip()) else 2
         n_warps = 2 if D <= 128 else 4
-        rocm_extra = _rocm_triton_extra(key.device)
+        pf_store_extra = _triton_launch_extra(
+            key.device, num_stages=n_stages, num_warps=n_warps, head_dim=D, uses_dot=False
+        )
+        pf_fin_extra = _triton_launch_extra(
+            key.device, num_warps=n_warps, head_dim=D, uses_dot=False
+        )
 
         def _launch_pf_store(sm_arg: torch.Tensor) -> None:
             with _device_ctx(key.device):
@@ -17249,9 +17305,7 @@ def manifold_anchor_page_store_prefill_batch(
                     SKIP_SINKS_BLK0=bool(skip_sinks_blk0),
                     FRESH_CAUSAL_DC=False,
                     V_OLS_INV=v_ols_inv,
-                    num_warps=n_warps,
-                    num_stages=n_stages,
-                    **rocm_extra,
+                    **pf_store_extra,
                 )
 
         if not has_completing:
@@ -17310,8 +17364,7 @@ def manifold_anchor_page_store_prefill_batch(
                     SKIP_SINKS_BLK0=bool(skip_sinks_blk0),
                     USE_PHYS_LIST=True,
                     V_OLS_INV=v_ols_inv,
-                    num_warps=n_warps,
-                    **rocm_extra,
+                    **pf_fin_extra,
                 )
             # Phase 2.5: copy causal carry-forward anchor DCs after finalize_dc
             _apply_copy_anc()

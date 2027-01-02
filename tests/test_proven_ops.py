@@ -1011,3 +1011,140 @@ def test_272_264_271_env_bool_rocm_and_splitk_smooth_scaling(monkeypatch):
         vo._SM_SMEM_OPTIN_CACHE.clear()
         assert vo._get_smem_optin_bytes(torch.device("cuda", 0)) == 163840
         vo._SM_SMEM_OPTIN_CACHE.clear()
+
+
+@pytest.mark.skipif(not HAS_TRITON_CUDA, reason="requires CUDA + Triton")
+def test_304_p0_rocm_no_duplicate_num_stages_across_all_launchers(monkeypatch):
+    """Force _is_rocm_hip()=True (returning {'num_stages': 1}) and invoke all 7 Triton
+    launchers that previously passed both num_stages=n_stages and **rocm_extra."""
+    dev = torch.device("cuda")
+    monkeypatch.setattr(vo, "_is_rocm_hip", lambda: True)
+    monkeypatch.setattr(vo, "_rocm_gcn_arch", lambda _d=None: "gfx942")
+    monkeypatch.setattr(
+        vo,
+        "_rocm_triton_extra",
+        lambda _dev, **_kw: {"num_stages": 1},
+    )
+    preset = vo.get_manifold_preset("giga_4b4b")
+    D, Hq, Hk, bs, P = 64, 4, 2, 64, 16
+    R = torch.eye(D, device=dev, dtype=torch.float32)
+
+    # 1. _launch_planar_store via manifold_store
+    ss = vo.slot_size(D, preset, block_size=bs)
+    kv = torch.zeros((2, bs, Hk, ss), device=dev, dtype=torch.uint8)
+    k = torch.randn((bs, Hk, D), device=dev, dtype=torch.bfloat16)
+    v = torch.randn((bs, Hk, D), device=dev, dtype=torch.bfloat16)
+    vo.manifold_store(k, v, kv, torch.arange(bs, device=dev, dtype=torch.int64), R, preset, contig_hint=True)
+
+    # 2. manifold_unpack_paged_to_bf16
+    bt = torch.tensor([[0]], device=dev, dtype=torch.int32)
+    k_u = torch.empty((bs, Hk, D), device=dev, dtype=torch.bfloat16)
+    v_u = torch.empty((bs, Hk, D), device=dev, dtype=torch.bfloat16)
+    vo.manifold_unpack_paged_to_bf16(kv, bt[0], bs, D, preset, k_u, v_u)
+
+    # 3. _launch_tail_op via manifold_tail_update_and_flush + manifold_tail_write_verify
+    tbuf = torch.zeros((2, bs, 2 * Hk * D), device=dev, dtype=torch.bfloat16)
+    tbt = torch.tensor([[1]], device=dev, dtype=torch.int32)
+    sl = torch.tensor([1], device=dev, dtype=torch.int32)
+    vo.manifold_tail_update_and_flush(
+        k[:1], v[:1], kv, bt, sl, R, R, preset, tail_blk_table=tbt, tail_kv_buf=tbuf
+    )
+    vo.manifold_tail_write_verify(
+        k[:2].unsqueeze(0), v[:2].unsqueeze(0), kv, bt, torch.tensor([2], device=dev, dtype=torch.int32),
+        R, R, tail_blk_table=tbt, tail_kv_buf=tbuf,
+    )
+
+    # 4. manifold_paged_compressed_prefill_attention
+    q = torch.randn((4, Hq, D), device=dev, dtype=torch.bfloat16)
+    out_pf = vo.manifold_paged_compressed_prefill_attention(
+        q, k[:4], v[:4], kv, bt[0], bs, R, preset, D**-0.5
+    )
+    assert torch.isfinite(out_pf).all()
+
+    # 5 & 6. manifold_anchor_page_store_batch (use_pa=True AND use_pa=False)
+    ss16 = vo.anchor_page_slot_size(D, preset, page_size=P)
+    kv16 = torch.zeros((2, P, Hk, ss16), device=dev, dtype=torch.uint8)
+    adc = torch.zeros((2, Hk, 2, D), device=dev, dtype=torch.float16)
+    vo.manifold_anchor_page_store_batch(
+        k[:P], v[:P], kv16, torch.arange(P, device=dev, dtype=torch.int64),
+        torch.full((P,), -1, device=dev, dtype=torch.int64), R, preset, adc,
+    )
+    vo.manifold_anchor_page_store_batch(
+        k[:1], v[:1], kv16, torch.tensor([0], device=dev, dtype=torch.int64),
+        None, R, preset, adc, block_table=bt, seq_lens=sl, q_len=1,
+    )
+
+    # 7. manifold_anchor_page_store_prefill_batch
+    vo.manifold_anchor_page_store_prefill_batch(
+        k[:P], v[:P], kv16, torch.arange(P, device=dev, dtype=torch.int64),
+        torch.zeros((P,), device=dev, dtype=torch.int64),
+        torch.tensor([0], device=dev, dtype=torch.int64),
+        torch.tensor([0], device=dev, dtype=torch.int64),
+        torch.tensor([False], device=dev, dtype=torch.bool),
+        R, preset, adc,
+    )
+
+
+@pytest.mark.parametrize("dev_str", ["cpu"] + (["cuda"] if HAS_TRITON_CUDA else []))
+@pytest.mark.parametrize("tail_dtype", [torch.bfloat16, torch.float16])
+def test_304_p1_tail_absorbed_rv_nan_inf_fp16_overflow_sanitized(dev_str: str, tail_dtype: torch.dtype):
+    """Under absorbed_rv=True, NaN, +/-Inf, and BF16 >65504 values must be sanitized/clamped
+    before writing to tail_kv_buf and exact sinks on BOTH GPU and CPU."""
+    dev = torch.device(dev_str)
+    preset = vo.get_manifold_preset("giga_4b4b")
+    D, Hk, bs = 64, 2, 64
+    ss = vo.slot_size(D, preset, block_size=bs)
+    kv = torch.zeros((2, bs, Hk, ss), device=dev, dtype=torch.uint8)
+    bt = torch.tensor([[0]], device=dev, dtype=torch.int32)
+    tbt = torch.tensor([[1]], device=dev, dtype=torch.int32)
+    b2s = torch.tensor([0, -1], device=dev, dtype=torch.int32)
+    sk = torch.zeros((1, 4, Hk, D), device=dev, dtype=tail_dtype)
+    sv = torch.zeros((1, 4, Hk, D), device=dev, dtype=tail_dtype)
+    tbuf = torch.zeros((2, bs, 2 * Hk * D), device=dev, dtype=tail_dtype)
+    R = torch.eye(D, device=dev, dtype=torch.float32)
+
+    # 1. manifold_tail_update_and_flush with NaN, Inf, and 70000.0 (BF16 -> FP16 overflow test)
+    k1 = torch.full((1, Hk, D), 70000.0, device=dev, dtype=torch.bfloat16)
+    v1 = torch.full((1, Hk, D), 70000.0, device=dev, dtype=torch.bfloat16)
+    v1[0, 0, 0] = float("nan")
+    v1[0, 0, 1] = float("inf")
+    v1[0, 0, 2] = float("-inf")
+    vo.manifold_tail_update_and_flush(
+        k1, v1, kv, bt, torch.tensor([1], device=dev, dtype=torch.int32),
+        R, R, preset, tail_blk_table=tbt, blk_to_sink=b2s, sink_k=sk, sink_v=sv,
+        tail_kv_buf=tbuf, absorbed_rv=True,
+    )
+    assert torch.isfinite(tbuf[1, 0]).all(), f"Non-finite tail_kv_buf (update_and_flush, {dev_str}, {tail_dtype})"
+    assert torch.isfinite(sk[0, 0]).all() and torch.isfinite(sv[0, 0]).all()
+    v_slot0 = tbuf[1, 0, Hk * D :].view(Hk, D)
+    assert v_slot0[0, 0].item() == 0.0 and v_slot0[0, 1].item() == 0.0 and v_slot0[0, 2].item() == 0.0
+    if tail_dtype == torch.float16:
+        assert v_slot0[0, 3].item() == pytest.approx(65504.0, rel=1e-3)
+        assert sv[0, 0, 0, 3].item() == pytest.approx(65504.0, rel=1e-3)
+    else:
+        assert v_slot0[0, 3].item() == pytest.approx(70000.0, rel=2e-2)
+        assert sv[0, 0, 0, 3].item() == pytest.approx(70000.0, rel=2e-2)
+
+    # 2. manifold_tail_write_verify with NaN, Inf, and 70000.0 under absorbed_rv=True
+    tbuf2 = torch.zeros_like(tbuf)
+    sk2 = torch.zeros_like(sk)
+    sv2 = torch.zeros_like(sv)
+    k2 = torch.full((1, 2, Hk, D), 70000.0, device=dev, dtype=torch.bfloat16)
+    v2 = torch.full((1, 2, Hk, D), 70000.0, device=dev, dtype=torch.bfloat16)
+    v2[0, 1, 0, 0] = float("nan")
+    v2[0, 1, 0, 1] = float("inf")
+    vo.manifold_tail_write_verify(
+        k2, v2, kv, bt, torch.tensor([2], device=dev, dtype=torch.int32),
+        R, R, tail_blk_table=tbt, blk_to_sink=b2s, sink_k=sk2, sink_v=sv2,
+        tail_kv_buf=tbuf2, absorbed_rv=True,
+    )
+    assert torch.isfinite(tbuf2[1, :2]).all(), f"Non-finite tail_kv_buf (write_verify, {dev_str}, {tail_dtype})"
+    assert torch.isfinite(sk2[0, :2]).all() and torch.isfinite(sv2[0, :2]).all()
+    v_slot1 = tbuf2[1, 1, Hk * D :].view(Hk, D)
+    assert v_slot1[0, 0].item() == 0.0 and v_slot1[0, 1].item() == 0.0
+    if tail_dtype == torch.float16:
+        assert v_slot1[0, 2].item() == pytest.approx(65504.0, rel=1e-3)
+        assert sv2[0, 1, 0, 2].item() == pytest.approx(65504.0, rel=1e-3)
+    else:
+        assert v_slot1[0, 2].item() == pytest.approx(70000.0, rel=2e-2)
+        assert sv2[0, 1, 0, 2].item() == pytest.approx(70000.0, rel=2e-2)
