@@ -456,6 +456,7 @@ def test_serve_without_vllm_prints_hint_not_traceback(monkeypatch, capsys):
 
 
 def test_serve_launch_uses_vllm_cli(monkeypatch):
+    monkeypatch.setattr(os, "environ", dict(os.environ))
     seen = {}
 
     def fake_cli_main(argv):

@@ -1114,7 +1114,9 @@ def test_plugin_cleanup_real_backend_registries_and_vmm_sleep_wake(monkeypatch):
 
     fake_vab.reset_sidecars_for_cache_reset = _fake_reset
     fake_vab.unlock_cudagraph_workspaces = _fake_unlock
+    import gigakv as _gigakv_pkg
     monkeypatch.setitem(sys.modules, "gigakv.vllm_attn_backend", fake_vab)
+    monkeypatch.setattr(_gigakv_pkg, "vllm_attn_backend", fake_vab, raising=False)
 
     n = plugin.cleanup_gigakv_runtime_state(
         model=None,
@@ -2090,7 +2092,9 @@ def test_wave4_plugin_proofs(monkeypatch):
     fake_vab = types.ModuleType("gigakv.vllm_attn_backend")
     fake_vab.sync_sidecars_on_block_copy = lambda m: cow_log.append(m)
     fake_vab.invalidate_sidecars_on_block_zero = lambda b: zero_log.append(b)
+    import gigakv as _gigakv_pkg
     monkeypatch.setitem(sys.modules, "gigakv.vllm_attn_backend", fake_vab)
+    monkeypatch.setattr(_gigakv_pkg, "vllm_attn_backend", fake_vab, raising=False)
     wu_mod = types.ModuleType("vllm.v1.worker.utils")
     wu_mod.copy_kv_cache_blocks_inplace = lambda mapping, *a, **kw: "copied"
     class _FakeZeroer:

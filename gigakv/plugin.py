@@ -2316,6 +2316,18 @@ def _reconcile_xpu_gdn_block_size(vllm_config: Any) -> bool:
     return False
 
 
+def _get_vllm_attn_backend() -> Any:
+    """Resolve `gigakv.vllm_attn_backend` via `sys.modules` first so test stubs and
+    module replacement work even after an earlier test imported the real backend (#312).
+    """
+    if "gigakv.vllm_attn_backend" in sys.modules:
+        mod = sys.modules["gigakv.vllm_attn_backend"]
+        if mod is None:
+            raise ImportError("gigakv.vllm_attn_backend disabled in sys.modules")
+        return mod
+    return importlib.import_module("gigakv.vllm_attn_backend")
+
+
 def cleanup_gigakv_runtime_state(
     model: Any = None,
     *,
@@ -2339,9 +2351,10 @@ def cleanup_gigakv_runtime_state(
     """
     if clear_scratch:
         try:
-            from gigakv.vllm_attn_backend import clear_scratch_kv
-
-            clear_scratch_kv()
+            _vab_sc = _get_vllm_attn_backend()
+            clear_scratch_kv = getattr(_vab_sc, "clear_scratch_kv", None)
+            if callable(clear_scratch_kv):
+                clear_scratch_kv()
         except ImportError:
             pass
         except Exception as exc:  # noqa: BLE001
@@ -2390,7 +2403,7 @@ def cleanup_gigakv_runtime_state(
     delegated_count = 0
     if clear_sidecars or clear_demote:
         try:
-            import gigakv.vllm_attn_backend as _vab
+            _vab = _get_vllm_attn_backend()
 
             reset_fn = getattr(_vab, "reset_sidecars_for_cache_reset", None)
             if callable(reset_fn):
@@ -2443,10 +2456,30 @@ def cleanup_gigakv_runtime_state(
             _LOG.warning("GigaKV: reset_sidecars_for_cache_reset failed: %s", exc)
 
     if delegated and layers_to_clean:
-        # Also ensure any caller-passed non-registered test/custom layer attrs are clean
+        # Also ensure any caller-passed non-registered test/custom layer attrs are clean (#312)
         for lyr in layers_to_clean:
-            if clear_sidecars and getattr(lyr, "_mkv_dual_band_source", None) in ("block0", "case_b"):
-                lyr._mkv_dual_band_carrier = None
+            if clear_sidecars:
+                if getattr(lyr, "_mkv_dual_band_source", None) in ("block0", "case_b"):
+                    lyr._mkv_dual_band_carrier = None
+                sown = getattr(lyr, "_mkv_sink_owner", None)
+                if isinstance(sown, dict):
+                    sown.clear()
+            if clear_demote:
+                ctrl_alias = getattr(lyr, "_mkv_nested_ctrl", None)
+                if ctrl_alias is not None:
+                    reset_c = getattr(ctrl_alias, "reset", None)
+                    if callable(reset_c):
+                        reset_c()
+                    else:
+                        for attr in ("_pages", "_active_seq_pages", "_seq_turn_starts", "_registered_pages", "tiers"):
+                            cont = getattr(ctrl_alias, attr, None)
+                            if hasattr(cont, "clear"):
+                                cont.clear()
+                        if hasattr(ctrl_alias, "num_demoted_pages"):
+                            ctrl_alias.num_demoted_pages = 0
+                        notify = getattr(ctrl_alias, "_notify_demotion_state", None)
+                        if callable(notify):
+                            notify()
         return max(delegated_count, len(layers_to_clean))
     if delegated:
         return delegated_count
@@ -2539,7 +2572,7 @@ def _install_block_cow_and_zero_hooks() -> None:
             def _mkv_copy_kv_cache_blocks_inplace(src_to_dsts, *args, **kwargs):
                 res = orig_copy(src_to_dsts, *args, **kwargs)
                 try:
-                    import gigakv.vllm_attn_backend as _vab
+                    _vab = _get_vllm_attn_backend()
 
                     sync_fn = getattr(_vab, "sync_sidecars_on_block_copy", None)
                     if callable(sync_fn):
@@ -2572,7 +2605,7 @@ def _install_block_cow_and_zero_hooks() -> None:
             def _mkv_zero_block_ids(self, block_ids, *args, **kwargs):
                 res = _orig(self, block_ids, *args, **kwargs)
                 try:
-                    import gigakv.vllm_attn_backend as _vab
+                    _vab = _get_vllm_attn_backend()
 
                     inv_fn = getattr(_vab, "invalidate_sidecars_on_block_zero", None)
                     if callable(inv_fn):
@@ -2648,7 +2681,7 @@ def _install_worker_lifecycle_hooks() -> None:
                     if _mname in ("clear_cudagraph_cache", "release_graphs"):
                         res = _orig(self, *args, **kwargs)
                         try:
-                            import gigakv.vllm_attn_backend as _vab
+                            _vab = _get_vllm_attn_backend()
 
                             unlock_fn = getattr(_vab, "unlock_cudagraph_workspaces", None)
                             if callable(unlock_fn):
