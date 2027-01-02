@@ -454,17 +454,48 @@ def lloyd_max_codebook(
     if cached is not None:
         return cached
     if kind == "dp_e4m3" and bits in DP_E4M3_CENTROIDS:
-        centroids = torch.tensor(DP_E4M3_CENTROIDS[bits], dtype=torch.float32, device=dev)
-        alpha = float(DP_E4M3_ALPHA[bits])
-        thresholds = (0.5 * (centroids[:-1] + centroids[1:])) / alpha
+        with torch.inference_mode(False), torch.no_grad():
+            centroids = torch.tensor(DP_E4M3_CENTROIDS[bits], dtype=torch.float32, device=dev)
+            alpha = float(DP_E4M3_ALPHA[bits])
+            thresholds = (0.5 * (centroids[:-1] + centroids[1:])) / alpha
     else:
-        centroids = torch.tensor(LLOYD_MAX_CENTROIDS[bits], dtype=torch.float32, device=dev)
-        thresholds = 0.5 * (centroids[:-1] + centroids[1:])
+        with torch.inference_mode(False), torch.no_grad():
+            centroids = torch.tensor(LLOYD_MAX_CENTROIDS[bits], dtype=torch.float32, device=dev)
+            thresholds = 0.5 * (centroids[:-1] + centroids[1:])
     res = (centroids.contiguous(), thresholds.contiguous())
     if not _is_graph_capturing(dev):
         with _CACHE_LOCK:
             _CB_CACHE[key] = res
     return res
+
+
+def platform_fp8_dtype(
+    device: Optional[Union[torch.device, str]] = None,
+) -> Tuple[torch.dtype, float]:
+    """Return platform-native FP8 E4M3 dtype and max finite range (#264 P0-2).
+
+    - AMD ROCm CDNA3 MI300X/MI325X (``gfx94*``): ``(torch.float8_e4m3fnuz, 240.0)``
+    - NVIDIA CUDA / AMD CDNA4 MI355X (``gfx95*``) / XPU / CPU: ``(torch.float8_e4m3fn, 448.0)``
+    """
+    is_hip = getattr(torch.version, "hip", None) is not None
+    if is_hip and hasattr(torch, "float8_e4m3fnuz"):
+        try:
+            dev = None if device is None else torch.device(device)
+            if (dev is None or dev.type == "cuda") and torch.cuda.is_available():
+                idx = (
+                    dev.index
+                    if (dev is not None and dev.index is not None)
+                    else int(torch.cuda.current_device())
+                )
+                arch = str(
+                    getattr(torch.cuda.get_device_properties(idx), "gcnArchName", "") or ""
+                ).lower()
+                if "gfx94" in arch:
+                    return torch.float8_e4m3fnuz, 240.0
+        except Exception:  # noqa: BLE001
+            pass
+    dt = getattr(torch, "float8_e4m3fn", torch.uint8)
+    return dt, 448.0
 
 
 def quantize_lloyd_max(
@@ -514,13 +545,14 @@ def build_rotation(
         if cached is not None:
             _ROT_CACHE.move_to_end(key)
     if cached is None:
-        gen = torch.Generator(device="cpu").manual_seed(int(seed) + D)
-        m = torch.randn((D, D), generator=gen, dtype=torch.float64)
-        q, r = torch.linalg.qr(m)
-        signs = torch.sign(torch.diagonal(r))
-        signs[signs == 0] = 1.0
-        q = q * signs.unsqueeze(0)
-        cached = q.to(torch.float32).contiguous()
+        with torch.inference_mode(False), torch.no_grad():
+            gen = torch.Generator(device="cpu").manual_seed(int(seed) + D)
+            m = torch.randn((D, D), generator=gen, dtype=torch.float64)
+            q, r = torch.linalg.qr(m)
+            signs = torch.sign(torch.diagonal(r))
+            signs[signs == 0] = 1.0
+            q = q * signs.unsqueeze(0)
+            cached = q.to(torch.float32).contiguous()
         with _CACHE_LOCK:
             _ROT_CACHE[key] = cached
             while len(_ROT_CACHE) > _ROT_CACHE_MAX:
@@ -530,15 +562,21 @@ def build_rotation(
 
 
 def rotate(x: torch.Tensor, rotation: torch.Tensor) -> torch.Tensor:
-    """``x @ R`` — row-vector rotation into the codec basis."""
+    """``x @ R`` — row-vector rotation into the codec basis (supports 2D ``(D, D)`` & 3D ``(H, D, D)``)."""
     xf = torch.nan_to_num(x.float(), nan=0.0, posinf=_SCALE_CLAMP, neginf=-_SCALE_CLAMP)
-    return torch.matmul(xf, rotation.to(x.device))
+    rot = rotation.to(device=xf.device, dtype=torch.float32)
+    if rot.dim() == 3:
+        return torch.einsum("...hd,hde->...he", xf, rot)
+    return torch.matmul(xf, rot)
 
 
 def unrotate(x_rot: torch.Tensor, rotation: torch.Tensor) -> torch.Tensor:
-    """``x_rot @ R.T`` — inverse of :func:`rotate`."""
+    """``x_rot @ R.T`` — inverse of :func:`rotate` (supports 2D ``(D, D)`` & 3D ``(H, D, D)``)."""
     xf = torch.nan_to_num(x_rot.float(), nan=0.0, posinf=_SCALE_CLAMP, neginf=-_SCALE_CLAMP)
-    return torch.matmul(xf, rotation.to(x_rot.device).T)
+    rot = rotation.to(device=xf.device, dtype=torch.float32)
+    if rot.dim() == 3:
+        return torch.einsum("...hd,hed->...he", xf, rot)
+    return torch.matmul(xf, rot.transpose(-1, -2))
 
 
 # ---------------------------------------------------------------- DC mean / gate
@@ -622,12 +660,13 @@ def pack_scale_with_gate(
         )
         .clamp(0.0, _SCALE_CLAMP)
         .to(torch.float16)
+        .contiguous()
     ).view(torch.int16).to(torch.int32) & 0x7FFF
     if gate is None:
         packed = mag
     else:
-        packed = mag | ((gate.to(torch.int32) & 1) << 15)
-    return packed.to(torch.int16).view(torch.uint16)
+        packed = mag | ((gate.to(device=mag.device, dtype=torch.int32) & 1) << 15)
+    return packed.to(torch.int16).contiguous().view(torch.uint16)
 
 
 def unpack_scale_with_gate(packed: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -935,28 +974,34 @@ def decode_subblock(
     else:
         s4d_k = False
         s4d_v = False
-    if encoded.k_codes.shape[0] != n or encoded.v_codes.shape[0] != n:
+    if encoded.k_codes.shape[0] < n or encoded.v_codes.shape[0] < n:
         raise ValueError(
             f"sub-block holds {n} tokens but carries {encoded.k_codes.shape[0]}/"
             f"{encoded.v_codes.shape[0]} code rows"
         )
+    k_codes_n = encoded.k_codes[:n]
+    v_codes_n = encoded.v_codes[:n]
+    k_scale = k_scale[:n]
+    k_gate = k_gate[:n]
+    v_scale = v_scale[:n]
+    v_gate = v_gate[:n]
     if s4d_k:
-        k_q = s4d_decode(encoded.k_codes).reshape(n, encoded.num_heads, config.head_dim)
+        k_q = s4d_decode(k_codes_n).reshape(n, encoded.num_heads, config.head_dim)
         k_rot = k_q * k_scale.unsqueeze(-1) + torch.where(
             k_gate.unsqueeze(-1) > 0.0, encoded.k_mu.float().unsqueeze(0), 0.0
         )
     else:
-        k_codes = unpack_indices(encoded.k_codes, config.k_bits, config.head_dim)
+        k_codes = unpack_indices(k_codes_n, config.k_bits, config.head_dim)
         k_rot = dequant_torch(
             k_codes, k_scale, config.k_bits, mu=encoded.k_mu, gates=k_gate, codebook_kind=codebook
         )
     if s4d_v:
-        v_q = s4d_decode(encoded.v_codes).reshape(n, encoded.num_heads, config.head_dim)
+        v_q = s4d_decode(v_codes_n).reshape(n, encoded.num_heads, config.head_dim)
         v_rot = v_q * v_scale.unsqueeze(-1) + torch.where(
             v_gate.unsqueeze(-1) > 0.0, encoded.v_mu.float().unsqueeze(0), 0.0
         )
     else:
-        v_codes = unpack_indices(encoded.v_codes, config.v_bits, config.head_dim)
+        v_codes = unpack_indices(v_codes_n, config.v_bits, config.head_dim)
         v_rot = dequant_torch(
             v_codes, v_scale, config.v_bits, mu=encoded.v_mu, gates=v_gate, codebook_kind=codebook
         )
@@ -1103,11 +1148,21 @@ def subblock_from_bytes(
 ) -> SubblockEncoding:
     """Inverse of :func:`subblock_to_bytes` for one ``(H, sub_bytes)`` buffer."""
     D = config.head_dim
-    B = config.sub_block if length is None else int(length)
-    layout = subblock_layout(D, config, sub_blk=B)
-    if buf.shape[-1] < layout["total"][1]:
+    full_B = config.sub_block
+    req_len = full_B if length is None else int(length)
+    if req_len < 0 or req_len > full_B:
+        raise ValueError(f"length={req_len} out of range [0, {full_B}]")
+    full_layout = subblock_layout(D, config, sub_blk=full_B)
+    compact_layout = subblock_layout(D, config, sub_blk=req_len) if (0 < req_len < full_B) else full_layout
+    if buf.shape[-1] >= full_layout["total"][1]:
+        layout = full_layout
+        stride_B = full_B
+    elif 0 < req_len < full_B and buf.shape[-1] >= compact_layout["total"][1]:
+        layout = compact_layout
+        stride_B = req_len
+    else:
         raise ValueError(
-            f"buffer has {buf.shape[-1]} B, layout needs {layout['total'][1]} B"
+            f"buffer has {buf.shape[-1]} B, layout needs {full_layout['total'][1]} B"
         )
     k_pack = (D * config.k_bits) // 8
     v_pack = (D * config.v_bits) // 8
@@ -1118,13 +1173,13 @@ def subblock_from_bytes(
         return buf[:, start:end].contiguous()
 
     return SubblockEncoding(
-        k_codes=cut("k_codes").reshape(H, B, k_pack).permute(1, 0, 2).contiguous(),
-        v_codes=cut("v_codes").reshape(H, B, v_pack).permute(1, 0, 2).contiguous(),
-        k_sc=cut("k_sc").view(torch.uint16).reshape(H, B).permute(1, 0).contiguous(),
-        v_sc=cut("v_sc").view(torch.uint16).reshape(H, B).permute(1, 0).contiguous(),
+        k_codes=cut("k_codes").reshape(H, stride_B, k_pack).permute(1, 0, 2)[:req_len].contiguous(),
+        v_codes=cut("v_codes").reshape(H, stride_B, v_pack).permute(1, 0, 2)[:req_len].contiguous(),
+        k_sc=cut("k_sc").view(torch.uint16).reshape(H, stride_B).permute(1, 0)[:req_len].contiguous(),
+        v_sc=cut("v_sc").view(torch.uint16).reshape(H, stride_B).permute(1, 0)[:req_len].contiguous(),
         k_mu=cut("k_mu").view(torch.float16).reshape(H, D),
         v_mu=cut("v_mu").view(torch.float16).reshape(H, D),
-        length=B,
+        length=req_len,
     )
 
 
@@ -1237,12 +1292,28 @@ def compute_weight_cs_precond(
     wk_norm = torch.linalg.vector_norm(wk, dim=-1)  # (D,) or (H_kv, D)
     wq_norm = torch.linalg.vector_norm(wq, dim=-1)  # (D,) or (H_q, D)
 
+    lo, hi = float(clamp_range[0]), float(clamp_range[1])
+    if not (math.isfinite(lo) and math.isfinite(hi) and 0.0 < lo <= hi):
+        raise ValueError(f"clamp_range must satisfy 0 < lo <= hi, got {clamp_range!r}")
+
     if k_norm_w is not None:
         kn = torch.nan_to_num(k_norm_w.detach().float().to(wk.device), nan=0.0, posinf=0.0, neginf=0.0)
         wk_norm = torch.nan_to_num(wk_norm * kn.abs(), nan=0.0, posinf=0.0, neginf=0.0)
+
+    # Apply (D,) or (H_q, D) q_norm_w BEFORE GQA pooling; defer (H_kv, D) q_norm_w until AFTER pooling (#280 P1-1)
+    q_norm_after_pool = None
     if q_norm_w is not None:
         qn = torch.nan_to_num(q_norm_w.detach().float().to(wq.device), nan=0.0, posinf=0.0, neginf=0.0)
-        wq_norm = torch.nan_to_num(wq_norm * qn.abs(), nan=0.0, posinf=0.0, neginf=0.0)
+        if (
+            wk_norm.dim() == 2
+            and wq_norm.dim() == 2
+            and qn.dim() == 2
+            and qn.shape[0] == wk_norm.shape[0]
+            and qn.shape[0] != wq_norm.shape[0]
+        ):
+            q_norm_after_pool = qn
+        else:
+            wq_norm = torch.nan_to_num(wq_norm * qn.abs(), nan=0.0, posinf=0.0, neginf=0.0)
 
     # Align GQA head dimensions if w_k is (H_kv, D) and w_q is (H_q, D)
     if wk_norm.dim() == 2 and wq_norm.dim() == 2:
@@ -1254,6 +1325,8 @@ def compute_weight_cs_precond(
                 raise ValueError(f"H_q={h_q} must be divisible by H_kv={h_kv}")
             g = h_q // h_kv
             wq_norm = torch.linalg.vector_norm(wq_norm.reshape(h_kv, g, D), dim=1) / math.sqrt(float(g))
+        if q_norm_after_pool is not None:
+            wq_norm = torch.nan_to_num(wq_norm * q_norm_after_pool.abs(), nan=0.0, posinf=0.0, neginf=0.0)
     elif wk_norm.dim() == 1 and wq_norm.dim() == 2:
         if wq_norm.shape[0] <= 0:
             raise ValueError(f"H_q={wq_norm.shape[0]} must be > 0")
@@ -1279,7 +1352,6 @@ def compute_weight_cs_precond(
         rope_dim_offset=rope_dim_offset,
     )
 
-    lo, hi = float(clamp_range[0]), float(clamp_range[1])
     active_k = bar_gk > 1e-8
     active_both = active_k & (bar_gq > 1e-8)
     ratio = bar_gk.clamp_min(1e-8) / bar_gq.clamp_min(1e-8)
@@ -1354,6 +1426,11 @@ def compute_online_value_coherence_scale(
 
     yv = torch.nan_to_num(yv.float(), nan=0.0, posinf=0.0, neginf=0.0)
     yh = torch.nan_to_num(yh.float(), nan=0.0, posinf=0.0, neginf=0.0)
+    # Rescale per head by amax before squaring so large BF16/FP32 inputs (>= 1e19) cannot overflow (#280 P1-1)
+    h_amax = torch.maximum(yv.abs().amax(dim=(0, 2)), yh.abs().amax(dim=(0, 2)))
+    h_scale = h_amax.clamp_min(1e-12).view(1, -1, 1)
+    yv = torch.where(h_amax.view(1, -1, 1) > 0.0, yv / h_scale, torch.zeros_like(yv))
+    yh = torch.where(h_amax.view(1, -1, 1) > 0.0, yh / h_scale, torch.zeros_like(yh))
 
     # Empirical block distortion delta_b in [0, 0.99] per head
     sig_energy = yv.square().sum(dim=(0, 2))  # (H,)
@@ -1934,6 +2011,7 @@ def encode_subblock_dual_band(
     use_s4d: Optional[bool] = None,
     s4d_cosine_search: bool = True,
     online_value_coherence: bool = True,
+    codebook: str = "lm",
 ) -> DualBandSubblockEncoding:
     """Encode one sub-block with fast-band pre-RoPE carrier removal + gated post-RoPE DC."""
     B = k_block.shape[0]
@@ -1949,6 +2027,7 @@ def encode_subblock_dual_band(
         use_s4d=s4d_flag,
         s4d_cosine_search=s4d_cosine_search,
         online_value_coherence=online_value_coherence,
+        codebook=codebook,
     )
     return DualBandSubblockEncoding(subblock=sub, start_pos=int(start_pos), carrier=carrier)
 
@@ -1960,11 +2039,17 @@ def decode_subblock_dual_band(
     out_dtype: torch.dtype = torch.float32,
     *,
     use_s4d: Optional[bool] = None,
+    codebook: str = "lm",
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Reconstruct ``(K, V)`` from a :class:`DualBandSubblockEncoding` including carrier add-back."""
     s4d_flag = config.uses_s4d if use_s4d is None else bool(use_s4d)
     k_stripped, v_hat = decode_subblock(
-        encoded.subblock, config, rotation=rotation, out_dtype=torch.float32, use_s4d=s4d_flag
+        encoded.subblock,
+        config,
+        rotation=rotation,
+        out_dtype=torch.float32,
+        use_s4d=s4d_flag,
+        codebook=codebook,
     )
     B = k_stripped.shape[0]
     positions = torch.arange(
@@ -2023,6 +2108,7 @@ def encode_causal_anchor_pages(
     *,
     s4d_cosine_search: bool = True,
     online_value_coherence: bool = True,
+    codebook: str = "lm",
 ) -> CausalAnchorSequence:
     """Encode ``(T, H, D)`` into homogeneous ``P=16`` pages with causal anchor DC (``M=4``).
 
@@ -2066,7 +2152,7 @@ def encode_causal_anchor_pages(
             sink_mask = None
             if p_idx == 0 and sink_count > 0:
                 sink_mask = torch.zeros(P, dtype=torch.bool, device=k.device)
-                sink_mask[: min(int(sink_count), P - 1)] = True
+                sink_mask[: min(int(sink_count), P)] = True
             k_mu = dc_subblock_mean(k_rot, sink_mask=sink_mask)
             v_mu = dc_subblock_mean(v_rot, sink_mask=sink_mask)
             anchor_k_mu[anc_idx] = k_mu
@@ -2097,7 +2183,7 @@ def encode_causal_anchor_pages(
             k_sc = k_sc_f16.float()
         else:
             k_codes, k_sc = _quantize_rows(
-                k_res, anchor_cfg.k_bits, anchor_cfg.use_proj_exact, unbiased=True
+                k_res, anchor_cfg.k_bits, anchor_cfg.use_proj_exact, unbiased=True, codebook=codebook
             )
             k_packed = pack_indices(k_codes, anchor_cfg.k_bits)
 
@@ -2126,15 +2212,15 @@ def encode_causal_anchor_pages(
         else:
             if online_value_coherence:
                 v_codes, v_sc_ols = _quantize_rows(
-                    v_res, anchor_cfg.v_bits, use_proj_exact=False, unbiased=False
+                    v_res, anchor_cfg.v_bits, use_proj_exact=False, unbiased=False, codebook=codebook
                 )
-                cb_v, _ = lloyd_max_codebook(anchor_cfg.v_bits, v_res.device)
+                cb_v, _ = lloyd_max_codebook(anchor_cfg.v_bits, v_res.device, codebook=codebook)
                 v_hat_ols = cb_v[v_codes.long()] * v_sc_ols.unsqueeze(-1)
                 c_b = compute_online_value_coherence_scale(v_res, v_hat_ols)
                 v_sc = v_sc_ols * c_b.unsqueeze(0)
             else:
                 v_codes, v_sc = _quantize_rows(
-                    v_res, anchor_cfg.v_bits, anchor_cfg.v_use_proj_exact, unbiased=False
+                    v_res, anchor_cfg.v_bits, anchor_cfg.v_use_proj_exact, unbiased=False, codebook=codebook
                 )
             v_packed = pack_indices(v_codes, anchor_cfg.v_bits)
 
@@ -2162,6 +2248,8 @@ def decode_causal_anchor_pages(
     seq: CausalAnchorSequence,
     rotation: Optional[torch.Tensor] = None,
     out_dtype: torch.dtype = torch.float32,
+    *,
+    codebook: str = "lm",
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Decode a :class:`CausalAnchorSequence` back to ``(K, V)`` of shape ``(T, H, D)``."""
     cfg = seq.config
@@ -2183,21 +2271,21 @@ def decode_causal_anchor_pages(
         v_mu = seq.anchor_v_mu[page.anchor_page_idx]
         P, H = page.length, page.num_heads
         if cfg.k_use_s4d:
-            kq = s4d_decode(page.k_codes).reshape(P, H, cfg.head_dim)
-            k_rot = kq * k_sc.unsqueeze(-1) + torch.where(
-                k_g.unsqueeze(-1) > 0.0, k_mu.float().unsqueeze(0), 0.0
+            kq = s4d_decode(page.k_codes[:P]).reshape(P, H, cfg.head_dim)
+            k_rot = kq * k_sc[:P].unsqueeze(-1) + torch.where(
+                k_g[:P].unsqueeze(-1) > 0.0, k_mu.float().unsqueeze(0), 0.0
             )
         else:
-            k_idx = unpack_indices(page.k_codes, cfg.k_bits, cfg.head_dim)
-            k_rot = dequant_torch(k_idx, k_sc, cfg.k_bits, mu=k_mu, gates=k_g)
+            k_idx = unpack_indices(page.k_codes[:P], cfg.k_bits, cfg.head_dim)
+            k_rot = dequant_torch(k_idx, k_sc[:P], cfg.k_bits, mu=k_mu, gates=k_g[:P], codebook_kind=codebook)
         if cfg.v_use_s4d:
-            vq = s4d_decode(page.v_codes).reshape(P, H, cfg.head_dim)
-            v_rot = vq * v_sc.unsqueeze(-1) + torch.where(
-                v_g.unsqueeze(-1) > 0.0, v_mu.float().unsqueeze(0), 0.0
+            vq = s4d_decode(page.v_codes[:P]).reshape(P, H, cfg.head_dim)
+            v_rot = vq * v_sc[:P].unsqueeze(-1) + torch.where(
+                v_g[:P].unsqueeze(-1) > 0.0, v_mu.float().unsqueeze(0), 0.0
             )
         else:
-            v_idx = unpack_indices(page.v_codes, cfg.v_bits, cfg.head_dim)
-            v_rot = dequant_torch(v_idx, v_sc, cfg.v_bits, mu=v_mu, gates=v_g)
+            v_idx = unpack_indices(page.v_codes[:P], cfg.v_bits, cfg.head_dim)
+            v_rot = dequant_torch(v_idx, v_sc[:P], cfg.v_bits, mu=v_mu, gates=v_g[:P], codebook_kind=codebook)
         ks.append(unrotate(k_rot, R).to(out_dtype))
         vs.append(unrotate(v_rot, R).to(out_dtype))
     return torch.cat(ks, dim=0), torch.cat(vs, dim=0)
@@ -2236,7 +2324,10 @@ def causal_anchor_page_from_bytes(
     if buf.shape[-1] < offs["total"][1]:
         raise ValueError(f"buffer has {buf.shape[-1]} B, page needs {offs['total'][1]} B")
     H = buf.shape[0]
-    P = anchor_cfg.page_size if length is None else int(length)
+    full_P = anchor_cfg.page_size
+    req_len = full_P if length is None else int(length)
+    if req_len < 0 or req_len > full_P:
+        raise ValueError(f"length={req_len} out of range [0, {full_P}]")
 
     def _cut(name: str) -> torch.Tensor:
         s, e = offs[name]
@@ -2245,11 +2336,11 @@ def causal_anchor_page_from_bytes(
     return CausalAnchorPageEncoding(
         page_idx=int(page_idx),
         anchor_page_idx=anchor_cfg.anchor_page_index(int(page_idx)),
-        k_codes=_cut("k_codes").reshape(H, P, anchor_cfg.k_pack_bytes).permute(1, 0, 2).contiguous(),
-        v_codes=_cut("v_codes").reshape(H, P, anchor_cfg.v_pack_bytes).permute(1, 0, 2).contiguous(),
-        k_sc=_cut("k_sc").view(torch.uint16).reshape(H, P).permute(1, 0).contiguous(),
-        v_sc=_cut("v_sc").view(torch.uint16).reshape(H, P).permute(1, 0).contiguous(),
-        length=P,
+        k_codes=_cut("k_codes").reshape(H, full_P, anchor_cfg.k_pack_bytes).permute(1, 0, 2)[:req_len].contiguous(),
+        v_codes=_cut("v_codes").reshape(H, full_P, anchor_cfg.v_pack_bytes).permute(1, 0, 2)[:req_len].contiguous(),
+        k_sc=_cut("k_sc").view(torch.uint16).reshape(H, full_P).permute(1, 0)[:req_len].contiguous(),
+        v_sc=_cut("v_sc").view(torch.uint16).reshape(H, full_P).permute(1, 0)[:req_len].contiguous(),
+        length=req_len,
     )
 
 
@@ -2865,8 +2956,9 @@ def encode_mla_subblock(
             raise ValueError(f"expected k_rope of shape {(B, cfg.rope_dim)}")
         krf = torch.nan_to_num(k_rope.float(), nan=0.0, posinf=_SCALE_CLAMP, neginf=-_SCALE_CLAMP)
         if cfg.rope_fp8:
+            fp8_dt, fp8_max = platform_fp8_dtype(krf.device)
             amax = krf.abs().amax(dim=-1)
-            sc_raw = amax / 448.0
+            sc_raw = amax / fp8_max
             sc = torch.where(
                 amax > 0.0,
                 sc_raw.clamp(_FP16_MIN_SUBNORMAL, _SCALE_CLAMP),
@@ -2875,9 +2967,9 @@ def encode_mla_subblock(
             sc_f32 = sc.float()
             kr_codes = torch.where(
                 (sc_f32 > 0.0).unsqueeze(-1),
-                (krf / sc_f32.clamp_min(_FP16_MIN_SUBNORMAL).unsqueeze(-1)).clamp(-448.0, 448.0),
+                (krf / sc_f32.clamp_min(_FP16_MIN_SUBNORMAL).unsqueeze(-1)).clamp(-fp8_max, fp8_max),
                 torch.zeros_like(krf),
-            ).to(torch.float8_e4m3fn)
+            ).to(fp8_dt)
             kr_sc = sc
             kr_mu = None
         else:
@@ -3088,7 +3180,12 @@ def compute_weight_gram_precond(
         raise ValueError(f"w_q must be 2D or 3D, got {tuple(w_q.shape)}")
     G, D, d_in = wf.shape
     if q_norm_w is not None:
-        gn = torch.nan_to_num(q_norm_w.detach().float(), nan=1.0, posinf=1e4, neginf=-1e4)
+        gn = torch.nan_to_num(
+            q_norm_w.detach().to(device=wf.device, dtype=torch.float32),
+            nan=1.0,
+            posinf=1e4,
+            neginf=-1e4,
+        )
         if gn.dim() == 1:
             if gn.shape[0] != D:
                 raise ValueError(f"q_norm_w shape {tuple(gn.shape)} != head_dim {D}")
@@ -3279,11 +3376,12 @@ class DynamicOutlierSinkSideband:
 
     def _cast_store(self, x: torch.Tensor) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         xf = torch.nan_to_num(x.detach().float(), nan=0.0, posinf=1e30, neginf=-1e30)
-        if self.store_dtype == "fp8" and hasattr(torch, "float8_e4m3fn"):
-            # Per-token/per-head dynamic FP8 scale so outliers > 448 (e.g. 2000..10000) never clip!
+        fp8_dt, fp8_max = platform_fp8_dtype(xf.device)
+        if self.store_dtype == "fp8" and fp8_dt != torch.uint8:
+            # Per-token/per-head dynamic FP8 scale so outliers > fp8_max never clip!
             amax = xf.abs().amax(dim=-1, keepdim=True)
-            scale = (amax / 448.0).clamp_min(1e-30)
-            q_fp8 = (xf / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous()
+            scale = (amax / fp8_max).clamp_min(1e-30)
+            q_fp8 = (xf / scale).clamp(-fp8_max, fp8_max).to(fp8_dt).contiguous()
             return q_fp8, scale.contiguous()
         return xf.clamp(-65504.0, 65504.0).to(torch.bfloat16).contiguous(), None
 
@@ -3433,13 +3531,23 @@ class CompactGDNRollbackLog:
         af = alpha_t.float()
         bf = beta_t.float()
         # Explicit broadcast alignment for arbitrary leading batch dims (#280 P1-1)
+        H_dim = sf.shape[-3]
+        lead_ndim = sf.dim() - 3
         if af.shape == sf.shape[:-2]:
             af = af.unsqueeze(-1)
+        elif af.dim() == 1 and af.shape[0] == H_dim:
+            af = af.reshape(*([1] * lead_ndim), H_dim, 1)
+        elif af.dim() == 0:
+            af = af.reshape(*([1] * (sf.dim() - 1)))
         else:
             while af.dim() < sf.dim() - 1:
                 af = af.unsqueeze(-1)
         if bf.shape == vf.shape[:-1]:
             bf = bf.unsqueeze(-1)
+        elif bf.dim() == 1 and bf.shape[0] == H_dim:
+            bf = bf.reshape(*([1] * lead_ndim), H_dim, 1)
+        elif bf.dim() == 0:
+            bf = bf.reshape(*([1] * vf.dim()))
         else:
             while bf.dim() < vf.dim():
                 bf = bf.unsqueeze(-1)

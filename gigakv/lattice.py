@@ -191,6 +191,9 @@ def voronoi_encode(
     Projects any overloaded point radially onto ``m * V(Λ)`` before computing
     ``k = round(p @ G^{-1}) mod m`` so decode is 100% collision-free and algebraic.
     """
+    if not (1 <= int(bits) <= 8):
+        raise ValueError(f"voronoi_encode requires 1 <= bits <= 8, got {bits}")
+    bits = int(bits)
     n, nearest_fn, _, inv_g, off = _lattice_spec(lattice, y.device)
     if y.shape[-1] != n:
         raise ValueError(f"lattice {lattice} requires last dim {n}, got {y.shape[-1]}")
@@ -198,20 +201,29 @@ def voronoi_encode(
     m_int = 1 << bits
 
     # Shift by tiny asymmetric offset so tie-breaking on Voronoi facets is unique
-    y_work = y.float()
-    p = nearest_fn(y_work + off)
+    y_work = torch.nan_to_num(y.float(), nan=0.0, posinf=0.0, neginf=0.0)
+    # Pre-scale extreme outliers into a safe radial envelope before Voronoi check so
+    # 8-step binary shrink always converges inside m * V(Λ) instead of modulo wrapping (#280 P1-3).
+    y_norm = torch.linalg.vector_norm(y_work, dim=-1, keepdim=True)
+    max_env = m * 2.0
+    y_env = torch.where(
+        y_norm > max_env,
+        y_work * (max_env / y_norm.clamp_min(1e-12)),
+        y_work,
+    )
+    p = nearest_fn(y_env + off)
     # Check Voronoi containment: p_mod == p iff p - off lies inside m * V(Λ)
     p_mod = p - m * nearest_fn((p - off) / m)
     overloaded = (p_mod - p).abs().amax(dim=-1, keepdim=True) > 1e-4
 
     # Binary-shrink only overloaded blocks back inside m * V(Λ) (rare when r_max is well-chosen)
     if overloaded.any():
-        lo = torch.zeros_like(y_work[..., :1])
-        hi = torch.ones_like(y_work[..., :1])
-        best_p = p_mod
-        for _ in range(8):
+        lo = torch.zeros_like(y_env[..., :1])
+        hi = torch.ones_like(y_env[..., :1])
+        best_p = nearest_fn(off.expand_as(y_env))
+        for _ in range(10):
             mid = 0.5 * (lo + hi)
-            cand = nearest_fn(y_work * mid + off)
+            cand = nearest_fn(y_env * mid + off)
             cand_mod = cand - m * nearest_fn((cand - off) / m)
             inside = (cand_mod - cand).abs().amax(dim=-1, keepdim=True) <= 1e-4
             lo = torch.where(overloaded & inside, mid, lo)
@@ -275,33 +287,52 @@ def quantize_lattice_rows(
         per-token positive FP16 magnitude scale (Key-``s_t*`` or Value-OLS), and ``y_hat``
         is the reconstructed residual.
     """
+    if lattice not in ("d4", "e8"):
+        raise ValueError(f"unknown lattice {lattice!r}; expected 'd4' or 'e8'")
+    if not (1 <= int(bits) <= 8):
+        raise ValueError(f"quantize_lattice_rows requires 1 <= bits <= 8, got {bits}")
+    bits = int(bits)
     n = 4 if lattice == "d4" else 8
     D = y.shape[-1]
     if D % n != 0:
         raise ValueError(f"head_dim {D} must be divisible by lattice dim {n}")
 
-    yf = y.float()
-    rms = yf.square().mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-12)
-    y_norm = yf / rms  # per-coord std = 1, so each n-D block ~ N(0, I_n)
+    yf = torch.nan_to_num(y.float(), nan=0.0, posinf=65504.0, neginf=-65504.0).clamp(-65504.0, 65504.0)
+    amax = yf.abs().amax(dim=-1, keepdim=True)
+    amax_safe = amax.clamp_min(1e-12)
+    u = yf / amax_safe
+    u_rms = u.square().mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-12)
+    y_norm = torch.where(amax > 0.0, u / u_rms, torch.zeros_like(u))
     blocks = y_norm.reshape(*yf.shape[:-1], D // n, n)
 
     m = float(1 << bits)
-    default_r, default_g = _DEFAULT_VORONOI_PARAMS[(lattice, bits)]
-    rm = (default_r if r_max_mult is None else r_max_mult) * m
-    gm = default_g if gamma is None else gamma
-
     if compand:
+        if r_max_mult is None or gamma is None:
+            if (lattice, bits) not in _DEFAULT_VORONOI_PARAMS:
+                raise ValueError(
+                    f"no default Voronoi compand params for lattice={lattice!r}, bits={bits}; "
+                    f"pass explicit r_max_mult and gamma or use bits in (2, 3, 4)"
+                )
+            default_r, default_g = _DEFAULT_VORONOI_PARAMS[(lattice, bits)]
+        else:
+            default_r, default_g = r_max_mult, gamma
+        rm = (default_r if r_max_mult is None else float(r_max_mult)) * m
+        gm = default_g if gamma is None else float(gamma)
         warped = radial_compand(blocks, r_max=rm, gamma=gm)
         codes = voronoi_encode(warped, bits=bits, lattice=lattice)
         q_warped = voronoi_decode(codes, bits=bits, lattice=lattice)
         q_blocks = radial_uncompand(q_warped, r_max=rm, gamma=gm)
     else:
         # Pure uncompanded Voronoi lattice scaled into m * V(Λ)
-        beta = (
-            _DEFAULT_UNCOMP_BETA[(lattice, bits)] * m
-            if r_max_mult is None
-            else (r_max_mult * m / math.sqrt(float(n) * 2.2))
-        )
+        if r_max_mult is None:
+            if (lattice, bits) not in _DEFAULT_UNCOMP_BETA:
+                raise ValueError(
+                    f"no default uncompanded beta for lattice={lattice!r}, bits={bits}; "
+                    f"pass explicit r_max_mult or use bits in (2, 3, 4)"
+                )
+            beta = _DEFAULT_UNCOMP_BETA[(lattice, bits)] * m
+        else:
+            beta = float(r_max_mult) * m / math.sqrt(float(n) * 2.2)
         codes = voronoi_encode(blocks * beta, bits=bits, lattice=lattice)
         q_blocks = voronoi_decode(codes, bits=bits, lattice=lattice) / beta
 
@@ -441,7 +472,7 @@ def s4d_decode_swar_fp8(byte_codes: torch.Tensor) -> torch.Tensor:
 
     Bit-exact with ``s4d_2b_lut_fp8()[byte_codes.long()]`` on all 256 byte values ``0..255``.
     """
-    b = byte_codes.to(torch.int64)
+    b = byte_codes.to(torch.int64) & 0xFF
     shapes16 = s4d_shapes16_u32(device=b.device).to(torch.int64) & 0xFFFFFFFF
     shape_idx = b & 0x0F
     s4 = (b >> 4) & 0x0F
@@ -546,7 +577,7 @@ def s4d_encode_cosine_optimal(
 
 def s4d_decode(byte_codes: torch.Tensor) -> torch.Tensor:
     """Decode ``(...,)`` uint8 S4D-2b byte codes into ``(..., 4)`` float32 coordinates."""
-    b = byte_codes.to(torch.int64)
+    b = byte_codes.to(torch.int64) & 0xFF
     shapes = S4D_SHAPES_16.to(b.device)
     shape_idx = b & 15
     s0 = torch.where(((b >> 4) & 1) == 1, -1.0, 1.0)
@@ -683,7 +714,7 @@ def s4d_asymmetric_dot(q_lut: torch.Tensor, k_byte_codes: torch.Tensor) -> torch
     Returns:
         ``(..., T)`` float32 exact dot products (zero per-token dequant ALU).
     """
-    b = k_byte_codes.to(torch.int64)
+    b = k_byte_codes.to(torch.int64) & 0xFF
     flip = (b & 0x80) != 0
     # Flipping all 4 sign bits (XOR 0xF0) maps [128..255] -> [0..127] with exact negation
     idx = torch.where(flip, b ^ 0xF0, b)  # in [0, 127]

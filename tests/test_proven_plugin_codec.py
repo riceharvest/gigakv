@@ -1711,3 +1711,530 @@ def test_kernels_batch2_narrow_except_runtime_splits_neg_phys_and_fp32_rv():
         after = len(getattr(kernels._mkv_v2_decode_kernel, "cache", {}))
         # At most 1-2 specializations (never 4 separate compilations for ns=1,2,4,8!)
         assert (after - before) <= 2, f"NUM_SPLITS still recompiled: +{after - before}"
+
+
+# ==============================================================================
+# Wave 4 Mechanistic Proofs (#263-#286) across all 8 owned modules
+# ==============================================================================
+
+
+def test_wave4_layout_lattice_and_conformance_proofs(tmp_path):
+    """Mechanistic proofs for layout.py, lattice.py, and conformance.py (#264, #269, #272, #275, #280, #286)."""
+    from gigakv import conformance, lattice, layout
+
+    # 1. layout.normalize_preset_name + get_preset aliases
+    assert layout.normalize_preset_name("gkv-4b4b") == "giga_4b4b"
+    assert layout.normalize_preset_name("manifold-5b5b") == "manifold_5b5b_fp16"
+    assert layout.normalize_preset_name("giga_kv_5b4b") == "giga_5b4b_fp16"
+    assert layout.normalize_preset_name("mkv-4b-s4d2b") == "manifold_4b_s4d2b"
+    assert layout.get_preset("gkv-4b4b") == layout.PRESETS["giga_4b4b"]
+    assert layout.get_preset("manifold_5b5b") == layout.PRESETS["manifold_5b5b_fp16"]
+
+    # 2. layout.py geometry/alignment validation (#280 P1-2)
+    with pytest.raises(ValueError):
+        layout.dc_subblock_size(0)
+    with pytest.raises(ValueError):
+        layout.subblock_layout(-8, layout.PRESETS["giga_4b4b"])
+    with pytest.raises(ValueError):
+        layout.MLALayoutConfig(rope_dim=48, rope_fp8=False)
+    with pytest.raises(ValueError):
+        layout.CausalAnchorConfig(head_dim=8, k_bits=1, v_bits=2, page_size=1)
+
+    # 3. lattice.voronoi_encode 2000.0 outlier no wrap-around (#280 P1-3)
+    g = torch.Generator().manual_seed(7)
+    y_out = torch.randn((4, 8), generator=g) * 2000.0
+    codes = lattice.voronoi_encode(y_out, bits=4, lattice="e8")
+    x_hat = lattice.voronoi_decode(codes, bits=4, lattice="e8")
+    assert torch.isfinite(x_hat).all()
+    cos_out = torch.nn.functional.cosine_similarity(y_out, x_hat, dim=-1).mean().item()
+    assert cos_out > 0.90, f"Voronoi outlier wrap-around: cosine={cos_out}"
+
+    # 4. lattice.quantize_lattice_rows NaN/Inf + ValueError on bits=5 + explicit params (#275 P1-3, #280 P1-3)
+    y_bad = torch.tensor([[float("nan"), float("inf"), -float("inf"), 1.0, 2.0, -3.0, 0.5, -0.5]])
+    _, sc_q, yh_q = lattice.quantize_lattice_rows(y_bad, bits=4, lattice="e8")
+    assert torch.isfinite(sc_q).all() and torch.isfinite(yh_q).all()
+    with pytest.raises(ValueError):
+        lattice.quantize_lattice_rows(torch.randn(2, 16), bits=5, lattice="e8")
+    _, _, yh_5 = lattice.quantize_lattice_rows(
+        torch.randn(2, 16, generator=g), bits=5, lattice="e8", r_max_mult=4.0, gamma=0.35
+    )
+    assert torch.isfinite(yh_5).all()
+
+    # 5. lattice.s4d_asymmetric_dot / s4d_decode signed int8 (-128..127) bit-exact with uint8
+    u8 = torch.arange(256, dtype=torch.uint8).reshape(8, 32)
+    i8 = u8.view(torch.int8)
+    assert torch.equal(lattice.s4d_decode(u8), lattice.s4d_decode(i8))
+    q_lut = lattice.build_s4d_query_lut(torch.randn((128,), generator=g))
+    assert torch.allclose(
+        lattice.s4d_asymmetric_dot(q_lut, u8),
+        lattice.s4d_asymmetric_dot(q_lut, i8),
+        atol=0.0,
+    )
+
+    # 6. conformance.py codebook threading, attn_atol check, shape mismatch, S4D, manifest.json (#272 P1-5, #280 P2-1)
+    res_ok = conformance.verify_engine_conformance("giga_4b4b", head_dim=64, codebook="vllm")
+    assert res_ok.passed and res_ok.apc_prefix_exact
+    res_s4d = conformance.verify_engine_conformance("giga_4b_s4d2b", head_dim=64)
+    assert res_s4d.passed and res_s4d.apc_prefix_exact
+    # Hardcoded passed=True regression guard: negative attn_atol must fail
+    with pytest.raises(AssertionError, match="attention parity err"):
+        conformance.verify_engine_conformance("giga_4b4b", head_dim=64, codebook="vllm", attn_atol=-1.0)
+    # Shape mismatch raises clean AssertionError
+    with pytest.raises(AssertionError, match="external encoder wire shape"):
+        conformance.verify_engine_conformance(
+            "giga_4b4b",
+            head_dim=64,
+            codebook="vllm",
+            engine_encode_fn=lambda k, v, cfg, sm: torch.zeros((1, 1), dtype=torch.uint8),
+        )
+    # export_golden_vectors records codebook in manifest.json
+    import json
+
+    out_dir = tmp_path / "golden_vllm"
+    conformance.export_golden_vectors(out_dir, presets=("giga_4b4b",), head_dims=(64,), codebook="vllm")
+    manifest = json.loads((out_dir / "manifest.json").read_text())
+    assert manifest["codebook"] == "vllm"
+
+
+def test_wave4_vllm_backend_and_codec_proofs(monkeypatch):
+    """Mechanistic proofs for vllm_backend.py & codec.py (#263, #264, #272, #274, #275, #279, #280, #286)."""
+    from gigakv import codec, layout, vllm_backend
+
+    # 1. vllm_backend empty tail dtype, B=32 tail_blocks_per_seq, alias handler_for, page_geometry
+    monkeypatch.setenv("VLLM_MANIFOLD_TAIL_DTYPE", "   ")
+    assert vllm_backend.resolve_tail_dtype() == "bf16"
+    assert vllm_backend.tail_blocks_per_seq("giga_4b4b", head_dim=128, block_size=32, exact_tail=64) >= 1
+    assert vllm_backend.handler_for("gkv-4b4b").dtype == "giga_4b4b"
+    assert vllm_backend.handler_for("manifold_5b5b").dtype == "manifold_5b5b_fp16"
+    pg_nosink = vllm_backend.page_geometry(8, "giga_4b4b", include_sinks_per_page=False)
+    assert pg_nosink["page_bytes"] == pg_nosink["non_block0_page_bytes"]
+    assert pg_nosink["non_block0_page_bytes"] < vllm_backend.page_geometry(8, "giga_4b4b")["page_bytes"]
+
+    # 2. ManifoldNestedDemotionController fixes (#274 P1-3)
+    notified: list[bool] = []
+    ctrl = vllm_backend.ManifoldNestedDemotionController(
+        max_pages=100, protected_recent_turns=2, protected_recent_pages=0,
+        on_demotion_state_change=lambda active: notified.append(active),
+    )
+    ctrl.register_page(10, tier=vllm_backend.TIER_K4V2)
+    assert notified and notified[-1] is True
+    ctrl.register_page(10, tier=vllm_backend.TIER_K4V4, page_obj=None)
+    assert 10 not in ctrl._pages
+    # Decode track_batch must not advance turn counter and evict old prefill turns
+    ctrl.track_batch(torch.tensor([[0, 1]], dtype=torch.int32), torch.tensor([128], dtype=torch.int32), 64, num_blocks=100, is_prefill=True)
+    t0 = len(ctrl._seq_turn_starts[0])
+    ctrl.track_batch(torch.tensor([[0, 1, 2]], dtype=torch.int32), torch.tensor([192], dtype=torch.int32), 64, num_blocks=100, is_prefill=False)
+    assert len(ctrl._seq_turn_starts[0]) == t0
+    # bt_list max scan when max_blk is None auto-expands capacity
+    ctrl.track_batch(torch.tensor([[150]], dtype=torch.int32), torch.tensor([64], dtype=torch.int32), 64, num_blocks=100, bt_list=[[150]], sl_list=[64])
+    assert ctrl.max_pages >= 151
+    # Monotonic reclaimed count > 4096 (no wrap)
+    ctrl.total_reclaimed_plane1_blocks = 5000
+    assert ctrl.stats()["reclaimed_plane1_blocks"] == 5000
+
+    # 3. codec.platform_fp8_dtype mocked ROCm gfx942 -> (float8_e4m3fnuz, 240.0) (#264 P0-2)
+    if hasattr(torch, "float8_e4m3fnuz"):
+        monkeypatch.setattr(codec.torch.version, "hip", "6.2.0", raising=False)
+        monkeypatch.setattr(
+            codec.torch.cuda,
+            "get_device_properties",
+            lambda _idx: types.SimpleNamespace(gcnArchName="gfx942:sramecc+:xnack-"),
+        )
+        fp8_dt, fp8_max = codec.platform_fp8_dtype(torch.device("cuda:0"))
+        assert fp8_dt == torch.float8_e4m3fnuz and fp8_max == 240.0
+        monkeypatch.undo()
+
+    # 4. codec.rotate / unrotate 3D (H, D, D) per-head rotation (#280 P1-1)
+    g = torch.Generator().manual_seed(11)
+    H, D = 3, 16
+    R3 = torch.stack([torch.linalg.qr(torch.randn(D, D, generator=g))[0] for _ in range(H)], dim=0)
+    x3 = torch.randn((5, H, D), generator=g)
+    xr = codec.rotate(x3, R3)
+    xu = codec.unrotate(xr, R3)
+    assert torch.allclose(xu, x3, atol=1e-5)
+
+    # 5. compute_weight_cs_precond with (H_kv, D) q_norm_w + 1e20 online value coherence (#280 P1-1)
+    w_k = torch.randn((2, 16, 16), generator=g)
+    w_q = torch.randn((4, 16, 16), generator=g)
+    qn_hk = torch.ones((2, 16)) * 1.5
+    dq, dk = codec.compute_weight_cs_precond(w_k, w_q, q_norm_w=qn_hk, rotary_dim=16)
+    assert torch.isfinite(dq).all() and torch.isfinite(dk).all()
+    big_v = (torch.randn((16, 2, 16), generator=g) * 1e20).to(torch.bfloat16)
+    coh = codec.compute_online_value_coherence_scale(big_v, big_v * 0.9)
+    assert torch.isfinite(coh).all()
+
+    # 6. subblock_from_bytes & causal_anchor_page_from_bytes length < full (#280 P0-5)
+    cfg = layout.ManifoldKVConfig(name="test", k_bits=4, v_bits=4, head_dim=16, sub_block=16)
+    k_s = torch.randn((16, 2, 16), generator=g)
+    v_s = torch.randn((16, 2, 16), generator=g)
+    enc_s = codec.encode_subblock(k_s, v_s, cfg)
+    raw_s = codec.subblock_to_bytes(enc_s, cfg)
+    dec_s = codec.subblock_from_bytes(raw_s, cfg, length=10)
+    assert dec_s.length == 10 and dec_s.k_codes.shape[0] == 10
+
+    acfg = layout.CausalAnchorConfig(head_dim=16, k_bits=4, v_bits=4, page_size=4, macro_period=2)
+    seq_a = codec.encode_causal_anchor_pages(
+        torch.randn((8, 2, 16), generator=g),
+        torch.randn((8, 2, 16), generator=g),
+        acfg,
+        sink_count=4,
+        codebook="dp_e4m3",
+    )
+    # P=4, sink_count=4 -> all tokens on page 0 are sinks -> anchor_k_mu[0] == 0
+    assert (seq_a.anchor_k_mu[0] == 0.0).all()
+    raw_p0 = codec.causal_anchor_page_to_bytes(seq_a.pages[0], acfg)
+    p0_back = codec.causal_anchor_page_from_bytes(raw_p0, acfg, page_idx=0, length=2)
+    assert p0_back.length == 2 and p0_back.k_codes.shape[0] == 2
+
+    # 7. CompactGDNRollbackLog 4D (B, H, Dk, Dv) with 1D (H,) alpha_t/beta_t (#280 P1-1)
+    log = codec.CompactGDNRollbackLog()
+    S0 = torch.randn((2, 3, 8, 8), generator=g)
+    S1 = log.step_forward(
+        S0, torch.randn(2, 3, 8, generator=g), torch.randn(2, 3, 8, generator=g),
+        torch.full((3,), 0.8), torch.full((3,), 0.2),
+    )
+    assert S1.shape == S0.shape and torch.allclose(log.rollback(S1, 1), S0, atol=1e-4)
+
+    # 8. torch.inference_mode() must NOT poison codec._CB_CACHE / _ROT_CACHE (#275 P0-3)
+    codec.clear_device_caches()
+    with torch.inference_mode():
+        cb_t, _ = codec.lloyd_max_codebook(4, torch.device("cpu"))
+        r_t = codec.build_rotation(16, seed=99, device=torch.device("cpu"))
+    assert not cb_t.is_inference() and not r_t.is_inference()
+
+
+def test_wave4_kernels_and_hopper_proofs():
+    """Mechanistic proofs for kernels.py & kernels_hopper.py (#263, #271, #275, #280, #285, #286)."""
+    from gigakv import codec, kernels, kernels_hopper, layout
+
+    # 1. RecordSpec validation & auto-fit sub_blk (#280 P1-2, #286 P1-1)
+    sp16 = kernels.RecordSpec.from_config("giga_4b4b", block_size=16)
+    assert sp16.sub_blk == 16 and sp16.block_size == 16
+    with pytest.raises(ValueError):
+        kernels.RecordSpec.from_config("giga_4b4b_lm4")
+    with pytest.raises(ValueError):
+        kernels.RecordSpec(head_dim=64, k_bits=4, v_bits=4, k_pack="sliced5").validate()
+
+    # 2. pack_scale_gate_torch non-contiguous + gate & 1 (#280 P0-5)
+    sc_nc = torch.tensor([[1.0, 2.0], [3.0, 4.0]]).t()
+    gt_nc = torch.tensor([[2, 3], [0, 1]], dtype=torch.int32).t()
+    packed_sg = kernels.pack_scale_gate_torch(sc_nc, gt_nc)
+    sc_u, gt_u = kernels.unpack_scale_gate_torch(packed_sg)
+    assert torch.equal(gt_u, torch.tensor([[0.0, 0.0], [1.0, 1.0]]))
+    assert torch.allclose(sc_u, sc_nc, atol=1e-2)
+
+    # 3. Split-K & GPB heuristics (#271 P1-3)
+    assert kernels._gpb_and_groups(8) == (8, 1)
+    assert kernels._gpb_and_groups(5) == (8, 1)
+    assert kernels._gpb_and_groups(20) == (16, 2)
+    ns_b1 = kernels._choose_splits_v2(1, 4, 1, 512, 32768, None, torch.device("cpu"))
+    ns_b32 = kernels._choose_splits_v2(32, 8, 1, 256, 16384, None, torch.device("cpu"))
+    assert ns_b1 >= 32 and ns_b32 == 1
+
+    # 4. _torch decoders: B==0, L=-1, 1D block_table, codebook="dp_e4m3", scatter mismatched lengths
+    sp = kernels.RecordSpec(head_dim=16, k_bits=4, v_bits=4, sub_blk=16, block_size=16)
+    kv_e = torch.zeros((2, 2, sp.record_bytes), dtype=torch.uint8)
+    out0 = kernels.decode_manifold_v2_torch(
+        torch.empty((0, 4, 16)), kv_e, torch.zeros((0, 2), dtype=torch.int32), torch.zeros((0,), dtype=torch.int32), sp
+    )
+    assert out0.shape == (0, 4, 16)
+    out_1d = kernels.decode_manifold_v2_torch(
+        torch.randn((1, 4, 16)), kv_e, torch.tensor([0, 1], dtype=torch.int32), torch.tensor([-1], dtype=torch.int32),
+        sp, codebook="dp_e4m3",
+    )
+    assert out_1d.shape == (1, 4, 16) and (out_1d == 0).all()
+
+    dst_k = torch.zeros((2, 4, 2, 16))
+    dst_v = torch.zeros((2, 4, 2, 16))
+    kernels.scatter_exact_tokens(
+        torch.ones((5, 2, 16)), torch.ones((3, 2, 16)), dst_k, dst_v,
+        torch.tensor([0, 1], dtype=torch.int32), torch.tensor([0, 1, 2, 3], dtype=torch.int32),
+    )
+    assert float(dst_k[0, 2].mean().item()) == 1.0 and float(dst_k[0, 3].mean().item()) == 0.0
+
+    # 5. GPU Triton proofs (#280 P0-1/P0-2/P0-3/P0-4, #271 P1-3, #285 P1-2)
+    if torch.cuda.is_available() and kernels.HAVE_TRITON:
+        dev = torch.device("cuda:0")
+        g = torch.Generator().manual_seed(23)
+
+        # 5a. Causal anchor 1-page dc_slab.shape[0] == 1 (#280 P0-1)
+        acfg = layout.CausalAnchorConfig(head_dim=64, k_bits=4, v_bits=4, page_size=16, macro_period=4)
+        k_p = torch.randn((16, 2, 64), generator=g)
+        v_p = torch.randn((16, 2, 64), generator=g)
+        seq_1p = codec.encode_causal_anchor_pages(k_p, v_p, acfg, sink_count=0)
+        kv_1p = codec.causal_anchor_page_to_bytes(seq_1p.pages[0], acfg).unsqueeze(0).to(dev)
+        dc_1p = torch.stack([seq_1p.anchor_k_mu[0], seq_1p.anchor_v_mu[0]], dim=1).unsqueeze(0).to(dev)
+        q_1p = torch.randn((1, 10, 64), generator=g).to(dev)  # G=5 odd GQA (#271 P1-3)!
+        bt_1p = torch.tensor([0], dtype=torch.int32, device=dev)  # 1D block_table for B==1!
+        sl_1p = torch.tensor([16], dtype=torch.int32, device=dev)
+        out_ca_gpu = kernels.decode_manifold_causal_anchor(q_1p, kv_1p, dc_1p, bt_1p, sl_1p, acfg, out_dtype=torch.float32)
+        out_ca_ref = kernels.decode_manifold_causal_anchor_torch(q_1p, kv_1p, dc_1p, bt_1p, sl_1p, acfg, out_dtype=torch.float32)
+        assert torch.allclose(out_ca_gpu, out_ca_ref, atol=2e-3, rtol=2e-3)
+
+        # 5b. decode_manifold_v2 with odd G=5 (GPB=8 + g_mask) + CPU LUT moved to GPU (#280 P0-3, #271 P1-3)
+        sp64 = kernels.RecordSpec(head_dim=64, k_bits=4, v_bits=4, sub_blk=16, block_size=16)
+        kv_g5 = torch.zeros((2, 2, sp64.record_bytes), dtype=torch.uint8, device=dev)
+        cpu_cb = kernels.default_codebook(4, "cpu")
+        out_g5 = kernels.decode_manifold_v2(
+            q_1p, kv_g5, torch.tensor([0, 1], dtype=torch.int32, device=dev),
+            torch.tensor([32], dtype=torch.int32, device=dev), spec=sp64, codebooks=(cpu_cb, cpu_cb),
+            out_dtype=torch.float32,
+        )
+        assert out_g5.shape == (1, 10, 64) and torch.isfinite(out_g5).all()
+
+        # 5c. decode_manifold_dual_band sub_blk=16 + H_c=1 carrier + CG capture (#280 P0-2)
+        omega64 = codec.rope_inv_freq(64, base=10000.0, dtype=torch.float64)
+        carrier_1h = codec.DualBandCarrier(
+            omega_fast=omega64[:4],
+            fast_pair_indices=torch.arange(4, dtype=torch.long),
+            c_fast=torch.randn((1, 4, 2), generator=g),  # H_c == 1 broadcast!
+            active_mask=torch.ones(1, dtype=torch.bool),
+            rotary_dim=64,
+            is_neox_style=True,
+        )
+        kernels.prewarm_dual_band_carrier_tensors(carrier_1h, dev)
+        out_db = kernels.decode_manifold_dual_band(
+            q_1p, q_1p, kv_g5, torch.tensor([0, 1], dtype=torch.int32, device=dev),
+            torch.tensor([32], dtype=torch.int32, device=dev), carrier_1h, spec=sp64,
+            tile_t=64, out_dtype=torch.float32, max_seq_len=32,
+        )
+        assert out_db.shape == (1, 10, 64) and torch.isfinite(out_db).all()
+
+        # 5d. kernels_hopper: reject float32 q, D=8; prewarm + CG capture (#280 P0-4, #285 P1-2)
+        kc_h = torch.zeros((1, 2, 64, 32), dtype=torch.uint8, device=dev)
+        vc_h = torch.zeros((1, 2, 64, 32), dtype=torch.uint8, device=dev)
+        ks_h = torch.ones((1, 2, 64), dtype=torch.float16, device=dev)
+        vs_h = torch.ones((1, 2, 64), dtype=torch.float16, device=dev)
+        bt_h = torch.tensor([[0]], dtype=torch.int32, device=dev)
+        sl_h = torch.tensor([16], dtype=torch.int32, device=dev)
+        with pytest.raises(ValueError):
+            kernels_hopper.decode_tq4_bf16_hopper(
+                torch.randn((1, 2, 2, 64), dtype=torch.float32, device=dev),
+                kc_h, vc_h, ks_h, vs_h, bt_h, sl_h,
+            )
+        with pytest.raises(ValueError):
+            kernels_hopper.decode_tq4_bf16_hopper(
+                torch.randn((1, 2, 2, 8), dtype=torch.bfloat16, device=dev),
+                torch.zeros((1, 2, 64, 4), dtype=torch.uint8, device=dev),
+                torch.zeros((1, 2, 64, 4), dtype=torch.uint8, device=dev),
+                ks_h, vs_h, bt_h, sl_h,
+            )
+        kernels_hopper.prewarm_hopper_device_caches(dev)
+        q_bf16 = torch.randn((1, 2, 2, 64), dtype=torch.bfloat16, device=dev)
+        # Warmup once, then capture inside CUDA graph
+        _ = kernels_hopper.decode_tq4_bf16_hopper(q_bf16, kc_h, vc_h, ks_h, vs_h, bt_h, sl_h, max_seq_len=64)
+        torch.cuda.synchronize()
+        gr = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(gr):
+            out_cg = kernels_hopper.decode_tq4_bf16_hopper(q_bf16, kc_h, vc_h, ks_h, vs_h, bt_h, sl_h, max_seq_len=64)
+        gr.replay()
+        torch.cuda.synchronize()
+        assert out_cg.shape == (1, 2, 2, 64) and torch.isfinite(out_cg).all()
+
+
+def test_wave4_plugin_proofs(monkeypatch):
+    """Mechanistic proofs for plugin.py (#264, #265, #267, #268, #269, #270, #272, #274, #279, #284)."""
+    from gigakv import plugin, vllm_ops
+
+    # 1. apply_profile atomic on invalid override + preserved dtype + legacy alias clearing (#274 P1-2)
+    env_a = {"GIGAKV_DTYPE": "giga_4b4b", "VLLM_MANIFOLD_AUTO_ABSORB_RV": "0"}
+    with pytest.raises(ValueError):
+        plugin.apply_profile("enterprise", environ=env_a, kv_cache_dtype_override="bogus_dtype")
+    assert env_a == {"GIGAKV_DTYPE": "giga_4b4b", "VLLM_MANIFOLD_AUTO_ABSORB_RV": "0"}
+    res_no_ow = plugin.apply_profile("enterprise", environ=dict(env_a), overwrite=False)
+    assert res_no_ow["kv_cache_dtype"] == "giga_4b4b"
+    env_ow = dict(env_a)
+    plugin.apply_profile("enterprise", environ=env_ow, overwrite=True)
+    assert "VLLM_MANIFOLD_AUTO_ABSORB_RV" not in env_ow
+
+    # 2. kv_capacity_report(p16=True) & shared_prefix clamp (#279 P2-1, #274 P1-2)
+    rep_p16 = plugin.kv_capacity_report("manifold_4b_s4d2b", p16=True, shared_prefix_tokens=999999, context_lengths=(65536,))
+    assert rep_p16["p16_active"] is True
+    assert rep_p16["bytes_per_head_per_token"] == pytest.approx(132.0)
+    assert rep_p16["concurrency"][65536]["manifold_agents_with_apc"] >= 0
+
+    # 3. _call_hook *args wrapper & narrow TypeError retry (#274 P2-1)
+    seen_var: list[tuple] = []
+    plugin._call_hook(lambda *a, **kw: seen_var.append(a), "giga_4b4b", object(), None)
+    assert len(seen_var) == 1 and len(seen_var[0]) == 2
+    def _raise_val(name):
+        raise ValueError("duplicate_dtype")
+    with pytest.raises(ValueError, match="duplicate_dtype"):
+        plugin._call_hook(_raise_val, "giga_4b4b", object(), None)
+
+    # 4. _enumerate_model_kv_geometries: per_layer_config & get_nemotron_h_config_for_layer (#270 P1-1)
+    nh_cfg = types.SimpleNamespace(
+        num_hidden_layers=2,
+        per_layer_config=[{"num_key_value_heads": 4, "head_dim": 256}],
+        get_nemotron_h_config_for_layer=lambda i: {"num_key_value_heads": 2, "head_dim": 512} if i == 1 else None,
+    )
+    mc_nh = types.SimpleNamespace(
+        get_num_kv_heads=lambda _pc: 8,
+        get_head_size=lambda: 128,
+        hf_text_config=nh_cfg,
+        hf_config=nh_cfg,
+    )
+    geoms = plugin._enumerate_model_kv_geometries(mc_nh, types.SimpleNamespace(tensor_parallel_size=1))
+    assert (4, 256) in geoms and (2, 512) in geoms
+
+    # 5. _fallback_str_dtype_map populates QUANTIZED_KV_CACHE_DTYPES (#268 P0-3)
+    kv_iface = types.ModuleType("vllm.v1.kv_cache_interface")
+    kv_iface.QUANTIZED_KV_CACHE_DTYPES = ("fp8",)
+    monkeypatch.setitem(sys.modules, "vllm.v1.kv_cache_interface", kv_iface)
+    plugin._fallback_str_dtype_map(["giga_5b5b"])
+    assert "giga_5b5b" in kv_iface.QUANTIZED_KV_CACHE_DTYPES
+
+    # 6. _install_block_cow_and_zero_hooks & Worker.discard (#265 P0-1, #274 P0-3)
+    cow_log: list = []
+    zero_log: list = []
+    fake_vab = types.ModuleType("gigakv.vllm_attn_backend")
+    fake_vab.sync_sidecars_on_block_copy = lambda m: cow_log.append(m)
+    fake_vab.invalidate_sidecars_on_block_zero = lambda b: zero_log.append(b)
+    monkeypatch.setitem(sys.modules, "gigakv.vllm_attn_backend", fake_vab)
+    wu_mod = types.ModuleType("vllm.v1.worker.utils")
+    wu_mod.copy_kv_cache_blocks_inplace = lambda mapping, *a, **kw: "copied"
+    class _FakeZeroer:
+        def zero_block_ids(self, block_ids):
+            return "zeroed"
+    wu_mod.KVBlockZeroer = _FakeZeroer
+    monkeypatch.setitem(sys.modules, "vllm.v1.worker.utils", wu_mod)
+    plugin._install_block_cow_and_zero_hooks()
+    assert wu_mod.copy_kv_cache_blocks_inplace({0: [1]}) == "copied"
+    assert cow_log == [{0: [1]}]
+    assert _FakeZeroer().zero_block_ids([2, 3]) == "zeroed"
+    assert zero_log == [[2, 3]]
+
+    gw_mod = types.ModuleType("vllm.v1.worker.gpu_worker")
+    discard_cleaned: list[bool] = []
+    class _FakeWorker:
+        def __init__(self):
+            self.model = None
+        def discard(self, tags=None):
+            return tags
+    gw_mod.Worker = _FakeWorker
+    monkeypatch.setitem(sys.modules, "vllm.v1.worker.gpu_worker", gw_mod)
+    monkeypatch.setattr(
+        plugin, "cleanup_gigakv_runtime_state",
+        lambda *a, **kw: (discard_cleaned.append(bool(kw.get("drop_p16_alias"))) or 0),
+    )
+    plugin._install_worker_lifecycle_hooks()
+    _FakeWorker().discard(tags=["kv_cache"])
+    assert discard_cleaned == [True]
+
+    # 7. DraftModelSpeculator.load_model structural hook for future parallel drafter (#269 P0-1)
+    monkeypatch.setenv("GIGAKV_NON_CAUSAL_NATIVE", "0")
+    spec_base_mod = types.ModuleType("vllm.v1.worker.gpu.spec_decode.speculator")
+    seen_draft_dt: list[str] = []
+    class _FakeDraftBase:
+        def load_model(self, target_model):
+            seen_draft_dt.append(self.vllm_config.cache_config.cache_dtype)
+    spec_base_mod.DraftModelSpeculator = _FakeDraftBase
+    monkeypatch.setitem(sys.modules, "vllm.v1.worker.gpu.spec_decode.speculator", spec_base_mod)
+    plugin._install_non_causal_drafter_hooks()
+    class _FutureNeuroDraft(_FakeDraftBase):
+        def __init__(self):
+            self.vllm_config = types.SimpleNamespace(
+                cache_config=types.SimpleNamespace(cache_dtype="giga_5b5b"),
+                speculative_config=types.SimpleNamespace(
+                    kv_cache_dtype=None, parallel_drafting=True,
+                    draft_model_config=types.SimpleNamespace(hf_config=None),
+                ),
+            )
+    _FutureNeuroDraft().load_model(None)
+    assert seen_draft_dt == ["auto"]
+    monkeypatch.setenv("GIGAKV_NON_CAUSAL_NATIVE", "1")
+
+    # 8. _mkv_attention_init: explicit attn_backend, KV-sharing mismatch, use_non_causal=True not clobbering is_causal (#268 P0-3, #270 P0-2, #284 P1-1)
+    attn_mod = types.ModuleType("vllm.model_executor.layers.attention.attention")
+    class _FakeAttn:
+        def __init__(self, num_heads, head_size, cache_config=None, attn_backend=None, kv_sharing_target_layer_name=None, use_non_causal=False, causal=True):
+            self.seen_dt = getattr(cache_config, "cache_dtype", None)
+            self.is_causal = causal
+    attn_mod.Attention = _FakeAttn
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.layers.attention.attention", attn_mod)
+    sfc = {
+        "layer_auto": types.SimpleNamespace(kv_cache_dtype="auto"),
+        "layer_mkv": types.SimpleNamespace(kv_cache_dtype="giga_5b5b"),
+    }
+    cfg_mod = types.ModuleType("vllm.config")
+    cfg_mod.get_current_vllm_config = lambda: types.SimpleNamespace(
+        cache_config=types.SimpleNamespace(cache_dtype="giga_5b5b"),
+        compilation_config=types.SimpleNamespace(static_forward_context=sfc),
+    )
+    monkeypatch.setitem(sys.modules, "vllm.config", cfg_mod)
+    plugin._install_attention_layer_fallback_hook()
+    a_exp = _FakeAttn(8, 128, cache_config=types.SimpleNamespace(cache_dtype="giga_5b5b"), attn_backend="FLASH_ATTN")
+    assert a_exp.seen_dt == "auto"
+    a_share_auto = _FakeAttn(8, 128, cache_config=types.SimpleNamespace(cache_dtype="giga_5b5b"), kv_sharing_target_layer_name="layer_auto")
+    assert a_share_auto.seen_dt == "auto"
+    with pytest.raises(ValueError, match="KV-sharing"):
+        _FakeAttn(8, 80, cache_config=types.SimpleNamespace(cache_dtype="giga_5b5b"), kv_sharing_target_layer_name="layer_mkv")
+    a_nc_cap = _FakeAttn(8, 128, cache_config=types.SimpleNamespace(cache_dtype="giga_5b5b"), use_non_causal=True, causal=True)
+    assert a_nc_cap.use_non_causal is True and a_nc_cap.is_causal is True
+
+    # 9. Platform routing ROCM_AITER_FA override + fail-closed unknown use_* + get_model_loader + ModuleList + DeepSeek-V4 pre-downgrade (#264, #269, #270, #284)
+    reg_mod = types.ModuleType("vllm.v1.attention.backends.registry")
+    class _FakeEnumW4:
+        ROCM_AITER_FA = types.SimpleNamespace(name="ROCM_AITER_FA", get_path=lambda: "ROCM_AITER_FA")
+        @classmethod
+        def register(cls, name, path):
+            obj = types.SimpleNamespace(name=name, get_path=lambda p=path: p)
+            setattr(cls, name, obj)
+            return obj
+    reg_mod.AttentionBackendEnum = _FakeEnumW4
+    monkeypatch.setitem(sys.modules, "vllm.v1.attention.backends.registry", reg_mod)
+    rocm_mod = types.ModuleType("vllm.platforms.rocm")
+    class _FakeRocm:
+        @classmethod
+        def get_attn_backend_cls(cls, selected_backend, attn_selector_config, *args, **kwargs):
+            return selected_backend.get_path() if selected_backend is not None else "AUTO_FB"
+    rocm_mod.RocmPlatformBase = _FakeRocm
+    monkeypatch.setitem(sys.modules, "vllm.platforms.rocm", rocm_mod)
+
+    ml_pkg = types.ModuleType("vllm.model_executor.model_loader")
+    class _LeafAttn(torch.nn.Module):
+        def __init__(self, dt):
+            super().__init__()
+            self.kv_cache_dtype = dt
+    class _CustomRegLoader:
+        def load_model(self, vllm_config, model_config):
+            self.seen_dt = vllm_config.cache_config.cache_dtype
+            class _LoopMod(torch.nn.Module):
+                def __init__(self):
+                    super().__init__()
+                    self.attn = torch.nn.ModuleList([_LeafAttn("giga_5b5b"), _LeafAttn("auto")])
+                    self._mkv_absorbed_rv = True
+            return _LoopMod()
+    ml_pkg.get_model_loader = lambda *_a, **_kw: _CustomRegLoader()
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.model_loader", ml_pkg)
+    monkeypatch.setattr(vllm_ops, "attach_manifold_qk_norm_weights", lambda m: 0)
+    monkeypatch.setattr(vllm_ops, "attach_manifold_dual_band_carriers", lambda m, **kw: 0)
+    monkeypatch.setattr(vllm_ops, "absorb_value_rotation_into_model", lambda m: 0)
+
+    plugin._install_vllm_backend_and_hooks()
+    # ROCM_AITER_FA overridden to Giga5B5B; unknown use_future_flag=True fails closed!
+    assert "Giga5B5B" in _FakeRocm.get_attn_backend_cls(
+        _FakeEnumW4.ROCM_AITER_FA, types.SimpleNamespace(kv_cache_dtype="giga_5b5b", head_size=128)
+    )
+    assert _FakeRocm.get_attn_backend_cls(
+        None, types.SimpleNamespace(kv_cache_dtype="giga_5b5b", head_size=128, use_future_flag=True)
+    ) == "AUTO_FB"
+
+    # Custom @register_model_loader intercepted + DeepSeek-V4 pre-downgraded + mixed ModuleList sets _mkv_absorbed_rv=False
+    ldr = ml_pkg.get_model_loader()
+    ds_cfg = types.SimpleNamespace(
+        cache_config=types.SimpleNamespace(cache_dtype="giga_5b5b", block_size=64),
+        model_config=types.SimpleNamespace(use_mla=False, hf_config=types.SimpleNamespace(model_type="deepseek_v4")),
+        speculative_config=None, lora_config=None, kv_transfer_config=None,
+    )
+    ldr.load_model(ds_cfg, ds_cfg.model_config)
+    assert ldr.seen_dt == "auto"
+
+    norm_cfg = types.SimpleNamespace(
+        cache_config=types.SimpleNamespace(cache_dtype="giga_5b5b", block_size=64),
+        model_config=types.SimpleNamespace(use_mla=False, hf_config=types.SimpleNamespace(model_type="qwen3")),
+        speculative_config=None, lora_config=None, kv_transfer_config=None,
+    )
+    m_loop = ldr.load_model(norm_cfg, norm_cfg.model_config)
+    assert m_loop.attn[0]._mkv_absorbed_rv is False
+    assert not hasattr(m_loop.attn[1], "_mkv_absorbed_rv")

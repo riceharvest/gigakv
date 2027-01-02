@@ -93,6 +93,8 @@ def resolve_tail_dtype(tail_dtype: Optional[str] = None) -> str:
 
     raw = (tail_dtype if tail_dtype is not None else os.environ.get(TAIL_DTYPE_ENV_VAR, "bf16"))
     norm = raw.strip().lower()
+    if not norm:
+        return "bf16"
     if norm not in SUPPORTED_TAIL_DTYPES:
         raise ValueError(
             f"unsupported tail_dtype {raw!r}; expected one of {', '.join(SUPPORTED_TAIL_DTYPES)}"
@@ -100,11 +102,17 @@ def resolve_tail_dtype(tail_dtype: Optional[str] = None) -> str:
     return norm
 
 
-def tail_torch_dtype(tail_dtype: Optional[str] = None) -> torch.dtype:
-    """Map resolved `tail_dtype` (`"bf16"` / `"fp8"`) to its torch dtype."""
+def tail_torch_dtype(tail_dtype: Optional[str] = None, device: Optional[torch.device | str] = None) -> torch.dtype:
+    """Map resolved `tail_dtype` (`"bf16"` / `"fp8"`) to its platform torch dtype (#264 P0-2)."""
     norm = resolve_tail_dtype(tail_dtype)
     if norm == "fp8":
-        return getattr(torch, "float8_e4m3fn", torch.uint8)
+        try:
+            from .codec import platform_fp8_dtype
+
+            dt, _ = platform_fp8_dtype(device)
+            return dt
+        except Exception:
+            return getattr(torch, "float8_e4m3fn", torch.uint8)
     return torch.bfloat16
 
 
@@ -126,19 +134,29 @@ def tail_blocks_per_seq(
     D = int(cfg.head_dim) if head_dim is None else int(head_dim)
     B = _cfg_sub_block(cfg) if block_size is None else int(block_size)
     tail_tokens = _cfg_exact_tail(cfg) if exact_tail is None else int(exact_tail)
+    if D <= 0 or D % 8 != 0:
+        raise ValueError(f"head_dim must be a positive multiple of 8, got {D}")
+    if B <= 0:
+        raise ValueError(f"block_size must be > 0, got {B}")
+    if tail_tokens < 0:
+        raise ValueError(f"exact_tail must be >= 0, got {tail_tokens}")
+    if tail_tokens == 0:
+        return 0
     norm_tail = resolve_tail_dtype(tail_dtype)
 
     if D == int(cfg.head_dim) and block_size is None:
         block_bytes_per_head = int(round(h.bytes_per_head_per_token() * B))
     else:
         from dataclasses import replace as _replace
+        from .layout import dc_subblock_size
 
         if block_size == 16:
             # Causal Anchor-Page P=16: DC lives in anchor_dc_slab (4 B/h/t amortized)
             per_tok = (D * int(cfg.k_bits)) // 8 + (D * int(cfg.v_bits)) // 8 + 4
             block_bytes_per_head = per_tok * B
         else:
-            cfg_d = _replace(cfg, head_dim=D)
+            sb_eff = dc_subblock_size(B)
+            cfg_d = _replace(cfg, head_dim=D, sub_block=sb_eff)
             block_bytes_per_head = int(round(cfg_d.bytes_per_head_per_token * B))
 
     tail_bytes_per_tok = (2 * D) if norm_tail == "fp8" else (4 * D)
@@ -271,6 +289,7 @@ class ManifoldNestedDemotionController:
         self._seq_turn_starts: Dict[int, List[int]] = {}
         self._registered_pages: set[int] = set()
         self.freed_block_ids: List[int] = []
+        self.total_reclaimed_plane1_blocks: int = 0
         self.num_demoted_pages: int = 0
         self.total_demotions_k4v2: int = 0
         self.total_demotions_k2v2: int = 0
@@ -281,12 +300,18 @@ class ManifoldNestedDemotionController:
         if num_pages <= self.max_pages:
             return
         new_cap = max(int(num_pages), self.max_pages * 2)
-        new_tiers = torch.full((new_cap,), TIER_K4V4, device=self.device, dtype=torch.int32)
-        new_k1 = torch.full((new_cap,), -1, device=self.device, dtype=torch.int32)
-        new_v1 = torch.full((new_cap,), -1, device=self.device, dtype=torch.int32)
-        new_tiers[: self.max_pages].copy_(self.tiers)
-        new_k1[: self.max_pages].copy_(self.k1_blocks)
-        new_v1[: self.max_pages].copy_(self.v1_blocks)
+        with torch.inference_mode(False), torch.no_grad():
+            new_tiers = torch.full((new_cap,), TIER_K4V4, device=self.device, dtype=torch.int32)
+            new_k1 = torch.full((new_cap,), -1, device=self.device, dtype=torch.int32)
+            new_v1 = torch.full((new_cap,), -1, device=self.device, dtype=torch.int32)
+            new_tiers[: self.max_pages].copy_(self.tiers)
+            new_k1[: self.max_pages].copy_(self.k1_blocks)
+            new_v1[: self.max_pages].copy_(self.v1_blocks)
+        if self.device.type == "cuda":
+            cur_s = torch.cuda.current_stream(self.device)
+            self.tiers.record_stream(cur_s)
+            self.k1_blocks.record_stream(cur_s)
+            self.v1_blocks.record_stream(cur_s)
         self.tiers = new_tiers
         self.k1_blocks = new_k1
         self.v1_blocks = new_v1
@@ -307,8 +332,10 @@ class ManifoldNestedDemotionController:
     ) -> None:
         if not (0 <= page_idx < self.max_pages):
             raise IndexError(f"page_idx={page_idx} out of range [0, {self.max_pages})")
-        prev_t = self._tiers_py[page_idx]
         new_t = int(tier)
+        if new_t not in (TIER_K4V4, TIER_K4V2, TIER_K2V2):
+            raise ValueError(f"invalid tier {tier!r}; expected 0 (K4V4), 1 (K4V2), or 2 (K2V2)")
+        prev_t = self._tiers_py[page_idx]
         if prev_t != TIER_K4V4 and new_t == TIER_K4V4:
             self.num_demoted_pages = max(0, self.num_demoted_pages - 1)
         elif prev_t == TIER_K4V4 and new_t != TIER_K4V4:
@@ -322,6 +349,9 @@ class ManifoldNestedDemotionController:
         self._registered_pages.add(int(page_idx))
         if page_obj is not None:
             self._pages[page_idx] = page_obj
+        elif new_t == TIER_K4V4:
+            self._pages.pop(page_idx, None)
+        self._notify_demotion_state()
 
     def get_tier(self, page_idx: int) -> int:
         return self._tiers_py[int(page_idx)]
@@ -435,8 +465,18 @@ class ManifoldNestedDemotionController:
         if block_table.numel() == 0 or seq_lens.numel() == 0 or block_size <= 0:
             return {}
         req_cap = num_blocks if max_blk is None else max(num_blocks, int(max_blk) + 1)
-        if max_blk is None and bt_list is None:
-            req_cap = max(num_blocks, int(block_table.max().item()) + 1)
+        if max_blk is None:
+            if bt_list is None:
+                req_cap = max(num_blocks, int(block_table.max().item()) + 1)
+            else:
+                bt_max = -1
+                for row in bt_list:
+                    for p in row:
+                        ip = int(p)
+                        if ip > bt_max:
+                            bt_max = ip
+                if bt_max >= 0:
+                    req_cap = max(req_cap, bt_max + 1)
         self.ensure_capacity(req_cap)
         B = min(int(block_table.shape[0]), int(seq_lens.shape[0]))
         max_cols = int(block_table.shape[1])
@@ -475,7 +515,7 @@ class ManifoldNestedDemotionController:
                         tier=TIER_K4V4,
                     )
             self._active_seq_pages[skey] = pids
-            if is_prefill or not prev or len(pids) > len(prev):
+            if is_prefill or not prev:
                 self.record_turn(skey, pids)
             batch_pages[skey] = pids
         if seq_keys is None:
@@ -598,6 +638,7 @@ class ManifoldNestedDemotionController:
                         page_obj.plane1_k = None
                 page_obj = None
         if freed:
+            self.total_reclaimed_plane1_blocks += len(freed)
             self.freed_block_ids.extend(freed)
             if len(self.freed_block_ids) > 4096:
                 del self.freed_block_ids[:-2048]
@@ -637,12 +678,13 @@ class ManifoldNestedDemotionController:
             target = min(target, self.max_demote_tier)
         if target <= TIER_K4V4:
             return []
+        prev_d = self.total_demotions_k4v2 + self.total_demotions_k2v2
         freed = self.demote_old_turns(
             seq_page_indices,
             protect_recent_pages=protect_recent_pages,
             target_tier=target,
         )
-        if freed:
+        if freed or (self.total_demotions_k4v2 + self.total_demotions_k2v2) > prev_d:
             self.demotion_events += 1
             self.preemptions_avoided += 1
         return freed
@@ -694,8 +736,9 @@ class ManifoldNestedDemotionController:
                 if cnt >= 2:
                     protected.add(pid)
         demote_list = [pid for pid in candidates if pid not in protected]
+        prev_d = self.total_demotions_k4v2 + self.total_demotions_k2v2
         freed = self.demote_pages(demote_list, target)
-        if freed:
+        if freed or (self.total_demotions_k4v2 + self.total_demotions_k2v2) > prev_d:
             self.demotion_events += 1
             self.preemptions_avoided += 1
         return freed
@@ -724,7 +767,7 @@ class ManifoldNestedDemotionController:
             "total_demotions_k2v2": self.total_demotions_k2v2,
             "demotion_events": self.demotion_events,
             "preemptions_avoided": self.preemptions_avoided,
-            "reclaimed_plane1_blocks": len(self.freed_block_ids),
+            "reclaimed_plane1_blocks": self.total_reclaimed_plane1_blocks,
             "high_water_mark": self.high_water_mark,
             "critical_water_mark": self.critical_water_mark,
             "protected_recent_turns": self.protected_recent_turns,
@@ -873,13 +916,12 @@ class ManifoldKVDTypeHandler:
 
 
 def handler_for(dtype: str) -> ManifoldKVDTypeHandler:
-    """Build a handler for a canonical preset name (no vLLM required)."""
-    key = dtype.strip().lower().replace("-", "_")
+    """Build a handler for any canonical preset name or alias (no vLLM required; #286 P1-1)."""
+    from .layout import normalize_preset_name
+
+    key = normalize_preset_name(dtype)
     if key in PRESETS:
         return ManifoldKVDTypeHandler(dtype=key, cfg=PRESETS[key])
-    if key == "manifold_4b_s4d2b":
-        cfg = ManifoldKVConfig("manifold_4b_s4d2b", 4, 2)
-        return ManifoldKVDTypeHandler(dtype=key, cfg=cfg)
     raise ValueError(
         "unknown ManifoldKV preset %r; expected one of %s"
         % (dtype, ", ".join(sorted(PRESETS)))
@@ -892,12 +934,15 @@ def page_geometry(
     sub_blocks_per_page: int = SUB_BLOCKS_PER_PAGE,
     num_sinks: Optional[int] = None,
     tail_dtype: Optional[str] = None,
+    *,
+    include_sinks_per_page: bool = True,
 ) -> Dict[str, Any]:
     """Exact page geometry for one ManifoldKV page, in bytes.
 
     One page holds `sub_blocks_per_page` v2 sub-blocks of `cfg.sub_block_size`
-    tokens, packed at the advertised rate, plus the exact BF16 sink rows that live
-    outside the packed region.
+    tokens, packed at the advertised rate. `sink_bytes` is the block-0 per-sequence
+    exact-sink reference size; pass `include_sinks_per_page=False` (or inspect
+    `non_block0_page_bytes`) for steady-state non-block-0 page accounting (#279 P2-1).
     """
     h = handler_for(dtype)
     cfg = h.cfg
@@ -907,8 +952,8 @@ def page_geometry(
     k_tail = tail_blocks_per_seq(dtype, tail_dtype=resolved_tail)
     tokens_per_page = sub_block * sub_blocks_per_page
     packed_bytes = h.bytes_per_token(num_kv_heads) * tokens_per_page
-    sink_bytes = sinks * 2 * num_kv_heads * int(cfg.head_dim) * 2  # K+V in BF16
-    total = packed_bytes + sink_bytes
+    sink_bytes = sinks * 2 * num_kv_heads * int(cfg.head_dim) * 2  # K+V in BF16 (block 0 only)
+    total = packed_bytes + (sink_bytes if include_sinks_per_page else 0.0)
     # vLLM unifies page sizes across attention groups; round up to 4 KiB.
     padded = math.ceil(total / 4096.0) * 4096
     return {
@@ -922,8 +967,10 @@ def page_geometry(
         "packed_bytes": packed_bytes,
         "sink_bytes": float(sink_bytes),
         "page_bytes": total,
+        "non_block0_page_bytes": packed_bytes,
         "page_bytes_padded": int(padded),
         "effective_bytes_per_token": padded / tokens_per_page,
+        "non_block0_effective_bytes_per_token": packed_bytes / tokens_per_page,
     }
 
 

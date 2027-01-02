@@ -37,13 +37,14 @@ from .codec import (
     encode,
     encode_subblock,
     lloyd_max_codebook,
+    resolve_vllm_codebook_kind,
     rotate,
     subblock_from_bytes,
     subblock_to_bytes,
     unpack_indices,
     unpack_scale_with_gate,
 )
-from .layout import PRESETS, SUB_BLOCK, ManifoldKVConfig
+from .layout import PRESETS, SUB_BLOCK, ManifoldKVConfig, get_preset
 
 __all__ = [
     "CONFORMANCE_HEAD_DIMS",
@@ -187,12 +188,14 @@ def fp8_mma_attention_reference(
     encoded: SubblockEncoding,
     config: ManifoldKVConfig,
     rotation: Optional[torch.Tensor] = None,
+    *,
+    codebook: str = "lm",
 ) -> Tuple[torch.Tensor, torch.Tensor, float]:
     """Reference simulation of Theorem 8c: FP8-E4M3 normalized-residual MMA + FP32 DC.
 
-    Unpacks normalized codewords ``q_code`` directly into ``float8_e4m3fn`` for the
-    inner dot product while keeping per-token scale ``s_t`` and gated FP16 DC term
-    ``g_t * <q_rot, mu_tilde>`` in exact FP32.
+    Unpacks normalized codewords ``q_code`` directly into the platform FP8 E4M3 dtype
+    for the inner dot product while keeping per-token scale ``s_t`` and gated FP16 DC
+    term ``g_t * <q_rot, mu_tilde>`` in exact FP32.
 
     Returns:
         ``(logits_fp8_mma, logits_exact_fp32, max_bound_ratio)`` where
@@ -209,7 +212,7 @@ def fp8_mma_attention_reference(
 
     k_idx = unpack_indices(encoded.k_codes, config.k_bits, D)  # (B, H, D)
     k_scale, k_gate = unpack_scale_with_gate(encoded.k_sc)  # (B, H)
-    cb, _ = lloyd_max_codebook(config.k_bits, device=q.device)
+    cb, _ = lloyd_max_codebook(config.k_bits, device=q.device, codebook=codebook)
     cb = cb.float()
     q_code = cb[k_idx.long()]  # (B, H, D)
 
@@ -222,8 +225,14 @@ def fp8_mma_attention_reference(
     logits_exact = scale_f * dot_exact + gate_f * dc_term
 
     # FP8 E4M3 MMA on normalized codewords only (q_code in [-3.3, +3.3])
-    if hasattr(torch, "float8_e4m3fn"):
-        q_code_fp8 = q_code.to(torch.float8_e4m3fn).float()
+    fp8_dt = None
+    try:
+        from .codec import platform_fp8_dtype
+        fp8_dt, _ = platform_fp8_dtype(q.device)
+    except Exception:
+        fp8_dt = getattr(torch, "float8_e4m3fn", None)
+    if fp8_dt is not None:
+        q_code_fp8 = q_code.to(fp8_dt).float()
     else:
         # Software E4M3 round-to-nearest fallback (3 mantissa bits -> eps <= 2^-4)
         exp = torch.floor(torch.log2(q_code.abs().clamp_min(2.0 ** -9)))
@@ -254,19 +263,25 @@ def verify_engine_conformance(
         Callable[[torch.Tensor, ManifoldKVConfig], Tuple[torch.Tensor, torch.Tensor]]
     ] = None,
     decode_atol: float = 1e-5,
+    *,
+    codebook: str = "lm",
+    attn_atol: float = 1e-2,
 ) -> ConformanceReport:
     """Verify an engine (or the reference codec itself) against all 3 conformance gates.
 
     Args:
-        preset_name: key in :data:`manifold_kv.layout.PRESETS`.
+        preset_name: key/alias resolved via :func:`gigakv.layout.get_preset`.
         head_dim: head dimension (128, 256, or 512).
         engine_encode_fn: optional ``(k, v, cfg, sink_mask) -> wire_bytes (H, sub_bytes)``
             to test an external engine's encoder for **0-byte wire diff**.
         engine_decode_fn: optional ``(wire_bytes, cfg) -> (k_hat, v_hat)`` to test
             an external engine's decoder for numerical parity.
         decode_atol: maximum allowed absolute decode error vs reference.
+        codebook: ``"lm"`` (canonical Lloyd-Max), ``"dp_e4m3"``, or ``"vllm"``
+            (matches active vLLM serving codebook, e.g. DP4/DP2 by default; #272 P1-5).
+        attn_atol: maximum allowed rotated-space vs original-space attention parity error.
     """
-    base_cfg = PRESETS[preset_name]
+    base_cfg = get_preset(preset_name)
     cfg = replace(base_cfg, head_dim=head_dim)
     R = build_rotation(head_dim, cfg.rotation_seed)
     cases = build_conformance_cases(head_dim=head_dim)
@@ -277,7 +292,9 @@ def verify_engine_conformance(
     max_fp8_ratio = 0.0
 
     for case in cases:
-        ref_enc = encode_subblock(case.k, case.v, cfg, rotation=R, sink_mask=case.sink_mask)
+        ref_enc = encode_subblock(
+            case.k, case.v, cfg, rotation=R, sink_mask=case.sink_mask, codebook=codebook
+        )
         ref_wire = subblock_to_bytes(ref_enc, cfg)
         wire_digests[case.name] = wire_sha256(ref_wire)
 
@@ -289,26 +306,50 @@ def verify_engine_conformance(
 
         if engine_encode_fn is not None:
             eng_wire = engine_encode_fn(case.k, case.v, cfg, case.sink_mask)
-            if not torch.equal(ref_wire, eng_wire.to(ref_wire.device, dtype=torch.uint8)):
-                diff_bytes = int((ref_wire != eng_wire.to(ref_wire.device)).sum().item())
+            eng_u8 = eng_wire.to(ref_wire.device, dtype=torch.uint8)
+            if eng_u8.shape != ref_wire.shape:
+                raise AssertionError(
+                    f"{preset_name}/D={head_dim}/{case.name}: external encoder wire shape "
+                    f"{tuple(eng_u8.shape)} != canonical {tuple(ref_wire.shape)}"
+                )
+            if not torch.equal(ref_wire, eng_u8):
+                diff_bytes = int((ref_wire != eng_u8).sum().item())
                 raise AssertionError(
                     f"{preset_name}/D={head_dim}/{case.name}: external encoder diverged by "
                     f"{diff_bytes} bytes from canonical wire format"
                 )
 
         # Gate 2: decode & attention numerical parity
-        k_ref, v_ref = decode_subblock(ref_enc, cfg, rotation=R)
+        k_ref, v_ref = decode_subblock(ref_enc, cfg, rotation=R, codebook=codebook)
         if not (torch.isfinite(k_ref).all() and torch.isfinite(v_ref).all()):
             raise AssertionError(f"{preset_name}/D={head_dim}/{case.name}: non-finite decoded KV")
 
         # Verify Theorem 3(2) single-Q^T rotated-space attention identity numerically
         q_rot = case.q.float() @ R.float()
-        k_idx = unpack_indices(ref_enc.k_codes, cfg.k_bits, head_dim)
-        v_idx = unpack_indices(ref_enc.v_codes, cfg.v_bits, head_dim)
         k_sc, k_g = unpack_scale_with_gate(ref_enc.k_sc)
         v_sc, v_g = unpack_scale_with_gate(ref_enc.v_sc)
-        k_rot_hat = dequant_torch(k_idx, k_sc, cfg.k_bits, mu=ref_enc.k_mu, gates=k_g)
-        v_rot_hat = dequant_torch(v_idx, v_sc, cfg.v_bits, mu=ref_enc.v_mu, gates=v_g)
+        if cfg.k_use_s4d:
+            from .lattice import s4d_decode
+            k_q = s4d_decode(ref_enc.k_codes).reshape(case.k.shape[0], case.k.shape[1], head_dim)
+            k_rot_hat = k_q * k_sc.float().unsqueeze(-1) + torch.where(
+                k_g.unsqueeze(-1) > 0.0, ref_enc.k_mu.float().unsqueeze(0), 0.0
+            )
+        else:
+            k_idx = unpack_indices(ref_enc.k_codes, cfg.k_bits, head_dim)
+            k_rot_hat = dequant_torch(
+                k_idx, k_sc, cfg.k_bits, mu=ref_enc.k_mu, gates=k_g, codebook_kind=codebook
+            )
+        if cfg.v_use_s4d:
+            from .lattice import s4d_decode
+            v_q = s4d_decode(ref_enc.v_codes).reshape(case.v.shape[0], case.v.shape[1], head_dim)
+            v_rot_hat = v_q * v_sc.float().unsqueeze(-1) + torch.where(
+                v_g.unsqueeze(-1) > 0.0, ref_enc.v_mu.float().unsqueeze(0), 0.0
+            )
+        else:
+            v_idx = unpack_indices(ref_enc.v_codes, cfg.v_bits, head_dim)
+            v_rot_hat = dequant_torch(
+                v_idx, v_sc, cfg.v_bits, mu=ref_enc.v_mu, gates=v_g, codebook_kind=codebook
+            )
 
         logits_rot = torch.einsum("hd,bhd->bh", q_rot, k_rot_hat) / (head_dim ** 0.5)
         logits_orig = torch.einsum("hd,bhd->bh", case.q.float(), k_ref) / (head_dim ** 0.5)
@@ -318,6 +359,10 @@ def verify_engine_conformance(
         out_orig = torch.einsum("bh,bhd->hd", probs_orig, v_ref)
         attn_err = float((out_rot - out_orig).abs().max().item())
         max_attn_err = max(max_attn_err, attn_err)
+        if attn_err > attn_atol:
+            raise AssertionError(
+                f"{preset_name}/D={head_dim}/{case.name}: rotated attention parity err {attn_err} > {attn_atol}"
+            )
 
         if engine_decode_fn is not None:
             k_eng, v_eng = engine_decode_fn(ref_wire, cfg)
@@ -331,13 +376,16 @@ def verify_engine_conformance(
                     f"{preset_name}/D={head_dim}/{case.name}: decode err {dec_err} > {decode_atol}"
                 )
 
-        # Gate 2b: Theorem 8c FP8-MMA normalized-residual bias immunity
-        _, _, fp8_ratio = fp8_mma_attention_reference(case.q, ref_enc, cfg, rotation=R)
-        max_fp8_ratio = max(max_fp8_ratio, fp8_ratio)
-        if fp8_ratio > 1.0001:
-            raise AssertionError(
-                f"{preset_name}/D={head_dim}/{case.name}: FP8-MMA error ratio {fp8_ratio:.4f} > 1.0"
+        # Gate 2b: Theorem 8c FP8-MMA normalized-residual bias immunity (scalar K only)
+        if not cfg.k_use_s4d:
+            _, _, fp8_ratio = fp8_mma_attention_reference(
+                case.q, ref_enc, cfg, rotation=R, codebook=codebook
             )
+            max_fp8_ratio = max(max_fp8_ratio, fp8_ratio)
+            if fp8_ratio > 1.0001:
+                raise AssertionError(
+                    f"{preset_name}/D={head_dim}/{case.name}: FP8-MMA error ratio {fp8_ratio:.4f} > 1.0"
+                )
 
     # Gate 3: Theorem 6a APC prefix-cache bit-exactness across distinct suffixes
     g_apc = torch.Generator(device="cpu").manual_seed(999 + head_dim)
@@ -349,16 +397,29 @@ def verify_engine_conformance(
     suf2_k = torch.randn((B, 2, head_dim), generator=g_apc) * 0.1 - 250.0
     suf2_v = torch.randn((B, 2, head_dim), generator=g_apc) * 0.1
 
-    enc1 = encode(torch.cat([prefix_k, suf1_k], dim=0), torch.cat([prefix_v, suf1_v], dim=0), cfg, rotation=R)
-    enc2 = encode(torch.cat([prefix_k, suf2_k], dim=0), torch.cat([prefix_v, suf2_v], dim=0), cfg, rotation=R)
+    enc1 = encode(
+        torch.cat([prefix_k, suf1_k], dim=0),
+        torch.cat([prefix_v, suf1_v], dim=0),
+        cfg,
+        rotation=R,
+        codebook=codebook,
+    )
+    enc2 = encode(
+        torch.cat([prefix_k, suf2_k], dim=0),
+        torch.cat([prefix_v, suf2_v], dim=0),
+        cfg,
+        rotation=R,
+        codebook=codebook,
+    )
     w1 = subblock_to_bytes(enc1[0], cfg)
     w2 = subblock_to_bytes(enc2[0], cfg)
     apc_exact = bool(torch.equal(w1, w2))
     if not apc_exact:
         raise AssertionError(f"{preset_name}/D={head_dim}: APC prefix block 0 is not suffix-invariant")
 
+    passed = bool(apc_exact and max_attn_err <= attn_atol and max_dec_err <= decode_atol and max_fp8_ratio <= 1.0001)
     return ConformanceReport(
-        preset=preset_name,
+        preset=cfg.name,
         head_dim=head_dim,
         cases_checked=len(cases),
         wire_digests=wire_digests,
@@ -366,7 +427,7 @@ def verify_engine_conformance(
         max_attn_abs_err=max_attn_err,
         max_fp8_mma_logit_ratio=max_fp8_ratio,
         apc_prefix_exact=apc_exact,
-        passed=True,
+        passed=passed,
     )
 
 
@@ -374,34 +435,51 @@ def export_golden_vectors(
     out_dir: Path | str,
     presets: Sequence[str] = tuple(PRESETS.keys()),
     head_dims: Iterable[int] = CONFORMANCE_HEAD_DIMS,
+    *,
+    codebook: str = "lm",
 ) -> Path:
     """Export canonical SHA-256 manifest + raw binary wire vectors for C++/Zig/SYCL/CUDA engines."""
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
+    cb_req = str(codebook).strip().lower()
     manifest: Dict[str, object] = {
         "schema": "manifoldkv-v2-conformance-v1",
         "sub_block": SUB_BLOCK,
+        "codebook": cb_req,
         "entries": [],
     }
     entries: List[Dict[str, object]] = []
     for D in head_dims:
         cases = build_conformance_cases(head_dim=D)
         for preset_name in presets:
-            cfg = replace(PRESETS[preset_name], head_dim=D)
+            cfg = replace(get_preset(preset_name), head_dim=D)
+            resolved_k_cb = (
+                resolve_vllm_codebook_kind(cfg.k_bits)
+                if cb_req in ("vllm", "auto")
+                else cb_req
+            )
+            resolved_v_cb = (
+                resolve_vllm_codebook_kind(cfg.v_bits)
+                if cb_req in ("vllm", "auto")
+                else cb_req
+            )
             R = build_rotation(D, cfg.rotation_seed)
             for case in cases:
-                enc = encode_subblock(case.k, case.v, cfg, rotation=R, sink_mask=case.sink_mask)
+                enc = encode_subblock(
+                    case.k, case.v, cfg, rotation=R, sink_mask=case.sink_mask, codebook=codebook
+                )
                 wire = subblock_to_bytes(enc, cfg)
                 digest = wire_sha256(wire)
-                rel_name = f"{preset_name}_D{D}_{case.name}.bin"
+                rel_name = f"{cfg.name}_D{D}_{case.name}.bin"
                 (out / rel_name).write_bytes(
                     wire.detach().to("cpu", dtype=torch.uint8).contiguous().numpy().tobytes()
                 )
                 entries.append(
                     {
-                        "preset": preset_name,
+                        "preset": cfg.name,
                         "head_dim": D,
                         "case": case.name,
+                        "codebook": resolved_k_cb if resolved_k_cb == resolved_v_cb else f"{resolved_k_cb}/{resolved_v_cb}",
                         "bytes_per_head_per_token": float(cfg.bytes_per_head_per_token),
                         "wire_shape": list(wire.shape),
                         "sha256": digest,

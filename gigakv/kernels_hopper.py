@@ -506,9 +506,9 @@ if HAVE_TRITON:
         lse = tl.load(
             PartLSE_ptr + b_idx * stride_plb + h_idx * stride_plh + g_idx * stride_plg + offs_s * stride_pls
         )
-        valid_s = (lse > -1e20) & (lse < 1e29)
+        valid_s = (lse > -1e29) & (lse < 1e29)
         m_max = tl.max(tl.where(valid_s, lse, -1e30), axis=0)
-        m_ok = (m_max > -1e20) & (m_max < 1e29)
+        m_ok = (m_max > -1e29) & (m_max < 1e29)
         w = tl.where(valid_s & m_ok, tl.math.exp2((lse - m_max) * _LOG2E), 0.0)
         w_sum = tl.maximum(tl.sum(w, axis=0), 1e-30)
         w_norm = w / w_sum
@@ -642,7 +642,7 @@ if HAVE_TRITON:
 
             acc = acc * alpha[:, None]
             pw = p * v_sc[None, :]
-            pw_sc = tl.maximum(tl.max(pw, axis=1) / 448.0, 1e-30)
+            pw_sc = tl.maximum(tl.max(tl.abs(pw), axis=1) / 448.0, 1e-30)
             acc += tl.dot((pw / pw_sc[:, None]).to(tl.float8e4nv), v_fp8, out_dtype=tl.float32, max_num_imprecise_acc=32) * pw_sc[:, None]
 
             l_i = l_i * alpha + tl.sum(p, axis=1)
@@ -869,7 +869,16 @@ def _is_rocm_hip() -> bool:
 
 def _check_fp8_mma_supported(device: torch.device, fn_name: str) -> None:
     if _is_rocm_hip():
-        raise RuntimeError(f"{fn_name} uses NVIDIA E4M3FN FP8-MMA and is unsupported on ROCm/HIP")
+        # Allow AMD CDNA4 MI355X (gfx95*) which supports OCP float8_e4m3fn (#264 P0-2)
+        if device.type == "cuda":
+            try:
+                idx = device.index if device.index is not None else int(torch.cuda.current_device())
+                arch = str(getattr(torch.cuda.get_device_properties(idx), "gcnArchName", "") or "").lower()
+                if "gfx95" in arch:
+                    return
+            except Exception:
+                pass
+        raise RuntimeError(f"{fn_name} uses OCP E4M3FN FP8-MMA and is unsupported on ROCm CDNA3/pre-gfx950")
     if device.type == "cuda":
         idx = device.index if device.index is not None else int(torch.cuda.current_device())
         cap = torch.cuda.get_device_capability(idx)
@@ -1036,8 +1045,9 @@ def _get_cb4_fp8(device: torch.device, codebook: str = "lm") -> torch.Tensor:
     with _CACHE_LOCK:
         t = _CB4_FP8_CACHE.get(key)
     if t is None:
-        vals = get_codebook_centroids(4, ck)
-        t = torch.tensor(vals, device=device, dtype=torch.float32).to(torch.float8_e4m3fn)
+        with torch.inference_mode(False), torch.no_grad():
+            vals = get_codebook_centroids(4, ck)
+            t = torch.tensor(vals, device=device, dtype=torch.float32).to(torch.float8_e4m3fn)
         if not _is_cuda_capturing(device):
             with _CACHE_LOCK:
                 _CB4_FP8_CACHE[key] = t
@@ -1057,8 +1067,9 @@ def _get_cb4_bf16(
     with _CACHE_LOCK:
         t = _CB4_BF16_CACHE.get(key)
     if t is None:
-        vals = get_codebook_centroids(4, ck)
-        t = torch.tensor(vals, device=device, dtype=dtype)
+        with torch.inference_mode(False), torch.no_grad():
+            vals = get_codebook_centroids(4, ck)
+            t = torch.tensor(vals, device=device, dtype=dtype)
         if not _is_cuda_capturing(device):
             with _CACHE_LOCK:
                 _CB4_BF16_CACHE[key] = t
@@ -1070,7 +1081,8 @@ def _get_e8_off(device: torch.device) -> torch.Tensor:
     with _CACHE_LOCK:
         t = _E8_OFF_CACHE.get(dk)
     if t is None:
-        t = torch.tensor([0.11, 0.07, 0.05, 0.03, 0.02, 0.013, 0.007, 0.003], device=device, dtype=torch.float32)
+        with torch.inference_mode(False), torch.no_grad():
+            t = torch.tensor([0.11, 0.07, 0.05, 0.03, 0.02, 0.013, 0.007, 0.003], device=device, dtype=torch.float32)
         if not _is_cuda_capturing(device):
             with _CACHE_LOCK:
                 _E8_OFF_CACHE[dk] = t
@@ -1082,7 +1094,8 @@ def _get_s4d_lut_fp8(device: torch.device) -> torch.Tensor:
     with _CACHE_LOCK:
         t = _S4D_LUT_CACHE.get(dk)
     if t is None:
-        t = s4d_2b_lut_fp8(device=device)
+        with torch.inference_mode(False), torch.no_grad():
+            t = s4d_2b_lut_fp8(device=device)
         if not _is_cuda_capturing(device):
             with _CACHE_LOCK:
                 _S4D_LUT_CACHE[dk] = t
@@ -1094,11 +1107,53 @@ def _get_s4d_shapes16_u32(device: torch.device) -> torch.Tensor:
     with _CACHE_LOCK:
         t = _S4D_SHAPES16_U32_CACHE.get(dk)
     if t is None:
-        t = s4d_shapes16_u32(device=device)
+        with torch.inference_mode(False), torch.no_grad():
+            t = s4d_shapes16_u32(device=device)
         if not _is_cuda_capturing(device):
             with _CACHE_LOCK:
                 _S4D_SHAPES16_U32_CACHE[dk] = t
     return t
+
+
+def prewarm_hopper_device_caches(
+    device: torch.device | str,
+    *,
+    codebook: str = "lm",
+) -> None:
+    """Prewarm all Hopper/Ada/Blackwell GPU LUT & device-property caches before CUDA graph capture (#263 P1-2)."""
+    dev = torch.device(device)
+    with torch.inference_mode(False), torch.no_grad():
+        _get_sm_count(dev)
+        _get_smem_optin_bytes(dev)
+        _get_e8_off(dev)
+        _get_s4d_lut_fp8(dev)
+        _get_s4d_shapes16_u32(dev)
+        for ck in {str(codebook).strip().lower(), "lm", "dp_e4m3"}:
+            _get_cb4_fp8(dev, codebook=ck)
+            _get_cb4_bf16(dev, codebook=ck, dtype=torch.bfloat16)
+            _get_cb4_bf16(dev, codebook=ck, dtype=torch.float16)
+
+
+def _normalize_hopper_bt_sl(
+    block_tables: torch.Tensor,
+    seq_lens: torch.Tensor,
+    B: int,
+    device: torch.device,
+) -> Tuple[torch.Tensor, torch.Tensor, int]:
+    bt = block_tables.to(device=device, dtype=torch.int32)
+    if bt.dim() == 1:
+        if B != 1:
+            raise ValueError(f"1D block_tables only valid for B=1, got B={B}")
+        bt = bt.unsqueeze(0)
+    elif bt.dim() != 2:
+        raise ValueError(f"block_tables must be 1D or 2D, got shape {tuple(bt.shape)}")
+    bt = bt.contiguous()
+    sl = seq_lens.reshape(-1).to(device=device, dtype=torch.int32).contiguous()
+    if bt.shape[0] < B:
+        raise ValueError(f"block_tables has {bt.shape[0]} rows for batch B={B}")
+    if sl.numel() < B:
+        raise ValueError(f"seq_lens has {sl.numel()} entries for batch B={B}")
+    return bt, sl, int(bt.shape[1])
 
 
 def _block_h_and_tiles(G: int) -> Tuple[int, int]:
@@ -1132,11 +1187,15 @@ def _decode_manifold_hopper_impl(
     if (is_s4d_k and config.k_bits != 2) or (is_s4d_v and config.v_bits != 2):
         raise ValueError("Fused 1-KB S4D LUT unpack targets 2-bit K/V")
 
+    if config.sub_block != SUB_BLOCK:
+        raise ValueError(f"Hopper FP8-MMA kernel requires config.sub_block == {SUB_BLOCK}, got {config.sub_block}")
     B, H_kv, G, D = q_rot.shape
     if H_kv <= 0 or G <= 0:
         raise ValueError(f"Hopper FP8-MMA decode requires H_kv > 0 and G > 0, got H_kv={H_kv}, G={G}")
     if D < 32 or (D & (D - 1)) != 0:
         raise ValueError(f"Hopper FP8-MMA decode requires power-of-two head_dim >= 32, got {D}")
+    if q_rot.dtype not in (torch.bfloat16, torch.float16):
+        raise ValueError(f"Hopper FP8-MMA decode requires float16/bfloat16 q_rot (not {q_rot.dtype})")
     _check_fp8_mma_supported(q_rot.device, "decode_manifold_hopper_fp8mma")
     out_dtype = torch.bfloat16 if q_rot.dtype == torch.bfloat16 else torch.float16
     out_bf16 = 1 if out_dtype == torch.bfloat16 else 0
@@ -1145,12 +1204,14 @@ def _decode_manifold_hopper_impl(
     sm_scale = (D ** -0.5) if scale is None else float(scale)
     layout = subblock_layout(D, config, sub_blk=SUB_BLOCK)
 
+    if kv_cache.dim() != 3 or kv_cache.shape[1] < H_kv or kv_cache.shape[2] != layout["total"][1]:
+        raise ValueError(
+            f"kv_cache must be [num_blocks, >=H_kv({H_kv}), {layout['total'][1]}] uint8, got {tuple(kv_cache.shape)}"
+        )
     if kv_cache.stride(-1) != 1:
         kv_cache = kv_cache.contiguous()
-    bt = block_tables.to(device=q_rot.device, dtype=torch.int32).contiguous()
-    sl = seq_lens.reshape(-1).to(device=q_rot.device, dtype=torch.int32).contiguous()
+    bt, sl, max_bt_cols = _normalize_hopper_bt_sl(block_tables, seq_lens, B, q_rot.device)
     num_kv_blks = int(kv_cache.shape[0])
-    max_bt_cols = int(bt.shape[1]) if bt.dim() >= 2 else 0
 
     if num_splits is None:
         if max_seq_len is not None:
@@ -1343,21 +1404,26 @@ def decode_fp8_kv_hopper(
     max_seq_len: int | None = None,
 ) -> torch.Tensor:
     """Matched Hopper FP8 Tensor Core KV decode baseline (256 B/h/t)."""
+    if not HAVE_TRITON:
+        raise RuntimeError("Triton is required for decode_fp8_kv_hopper")
     B, H_kv, G, D = q.shape
     if H_kv <= 0 or G <= 0:
         raise ValueError(f"decode_fp8_kv_hopper requires H_kv > 0 and G > 0, got H_kv={H_kv}, G={G}")
     if D < 32 or (D & (D - 1)) != 0:
         raise ValueError(f"decode_fp8_kv_hopper requires power-of-two head_dim >= 32, got {D}")
+    if q.dtype not in (torch.bfloat16, torch.float16):
+        raise ValueError(f"decode_fp8_kv_hopper requires float16/bfloat16 q (not {q.dtype})")
+    fnuz_dt = getattr(torch, "float8_e4m3fnuz", None)
+    if fnuz_dt is not None and (k_fp8.dtype == fnuz_dt or v_fp8.dtype == fnuz_dt):
+        raise ValueError("decode_fp8_kv_hopper expects OCP float8_e4m3fn KV (float8_e4m3fnuz is unsupported)")
     _check_fp8_mma_supported(q.device, "decode_fp8_kv_hopper")
     out_dtype = torch.bfloat16 if q.dtype == torch.bfloat16 else torch.float16
     out_bf16 = 1 if out_dtype == torch.bfloat16 else 0
     if B == 0:
         return torch.empty((0, H_kv, G, D), device=q.device, dtype=out_dtype)
     sm_scale = (D ** -0.5) if scale is None else float(scale)
-    bt = block_tables.to(device=q.device, dtype=torch.int32).contiguous()
-    sl = seq_lens.reshape(-1).to(device=q.device, dtype=torch.int32).contiguous()
-    num_kv_blks = min(int(k_fp8.shape[0]), int(v_fp8.shape[0]))
-    max_bt_cols = int(bt.shape[1]) if bt.dim() >= 2 else 0
+    bt, sl, max_bt_cols = _normalize_hopper_bt_sl(block_tables, seq_lens, B, q.device)
+    num_kv_blks = min(int(k_fp8.shape[0]), int(v_fp8.shape[0]), int(k_sc.shape[0]), int(v_sc.shape[0]))
     if num_splits is None:
         if max_seq_len is not None:
             max_seq = int(max_seq_len)
@@ -1453,11 +1519,15 @@ def decode_tq4_bf16_hopper(
     codebook: str = "lm",
 ) -> torch.Tensor:
     """TurboQuant 4-bit dequant-to-BF16/FP16 baseline (132 B/h/t, BF16/FP16 Tensor Cores)."""
+    if not HAVE_TRITON:
+        raise RuntimeError("Triton is required for decode_tq4_bf16_hopper")
     B, H_kv, G, D = q.shape
     if H_kv <= 0 or G <= 0:
         raise ValueError(f"decode_tq4_bf16_hopper requires H_kv > 0 and G > 0, got H_kv={H_kv}, G={G}")
-    if D < 8 or (D & (D - 1)) != 0:
-        raise ValueError(f"decode_tq4_bf16_hopper requires power-of-two head_dim >= 8, got {D}")
+    if D < 16 or (D & (D - 1)) != 0:
+        raise ValueError(f"decode_tq4_bf16_hopper requires power-of-two head_dim >= 16, got {D}")
+    if q.dtype not in (torch.bfloat16, torch.float16):
+        raise ValueError(f"decode_tq4_bf16_hopper requires float16/bfloat16 q (not {q.dtype})")
     use_fp16_mma = 0
     if q.device.type == "cuda" and not _is_rocm_hip():
         try:
@@ -1475,10 +1545,8 @@ def decode_tq4_bf16_hopper(
     if B == 0:
         return torch.empty((0, H_kv, G, D), device=q.device, dtype=out_dtype)
     sm_scale = (D ** -0.5) if scale is None else float(scale)
-    bt = block_tables.to(device=q.device, dtype=torch.int32).contiguous()
-    sl = seq_lens.reshape(-1).to(device=q.device, dtype=torch.int32).contiguous()
-    num_kv_blks = min(int(k_codes.shape[0]), int(v_codes.shape[0]))
-    max_bt_cols = int(bt.shape[1]) if bt.dim() >= 2 else 0
+    bt, sl, max_bt_cols = _normalize_hopper_bt_sl(block_tables, seq_lens, B, q.device)
+    num_kv_blks = min(int(k_codes.shape[0]), int(v_codes.shape[0]), int(k_sc.shape[0]), int(v_sc.shape[0]))
     if num_splits is None:
         if max_seq_len is not None:
             max_seq = int(max_seq_len)

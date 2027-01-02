@@ -241,8 +241,10 @@ class ManifoldKVConfig:
         """Integer byte count at an explicit ``(D, B)`` geometry."""
         D = self.head_dim if head_dim is None else int(head_dim)
         B = self.sub_block if sub_block is None else int(sub_block)
-        if D % 8:
-            raise ValueError(f"head_dim must be a multiple of 8, got {D}")
+        if D <= 0 or D % 8:
+            raise ValueError(f"head_dim must be a positive multiple of 8, got {D}")
+        if B <= 0:
+            raise ValueError(f"sub_block must be > 0, got {B}")
         per_token = (
             (D * self.k_bits) // 8
             + (D * self.v_bits) // 8
@@ -257,6 +259,10 @@ class ManifoldKVConfig:
         """Same as :meth:`bytes_per_head_per_token_at` without the ceil on DC bytes."""
         D = self.head_dim if head_dim is None else int(head_dim)
         B = self.sub_block if sub_block is None else int(sub_block)
+        if D <= 0 or D % 8:
+            raise ValueError(f"head_dim must be a positive multiple of 8, got {D}")
+        if B <= 0:
+            raise ValueError(f"sub_block must be > 0, got {B}")
         per_token = (D * self.k_bits) // 8 + (D * self.v_bits) // 8 + 2 * self.scale_bytes
         return float(per_token) + 4.0 * D / B
 
@@ -334,9 +340,37 @@ PRESETS: Dict[str, ManifoldKVConfig] = {
 }
 
 
+_PRESET_PREFIX_ALIASES: Tuple[Tuple[str, str], ...] = (
+    ("manifold_kv_", "manifold_"),
+    ("manifoldkv_", "manifold_"),
+    ("giga_kv_", "giga_"),
+    ("gigakv_", "giga_"),
+    ("mkv_", "manifold_"),
+    ("gkv_", "giga_"),
+)
+
+_PRESET_EXACT_ALIASES: Dict[str, str] = {
+    "manifold_5b5b": "manifold_5b5b_fp16",
+    "giga_5b4b": "giga_5b4b_fp16",
+    "manifold_5b4b": "manifold_5b4b_fp16",
+}
+
+
+def normalize_preset_name(name: str) -> str:
+    """Canonicalize any GigaKV / ManifoldKV preset alias (#269 P1-5, #272 P1-3, #286 P1-1)."""
+    if not isinstance(name, str):
+        raise TypeError(f"preset name must be str, got {type(name).__name__}")
+    key = name.strip().lower().replace("-", "_")
+    for alias, canon in _PRESET_PREFIX_ALIASES:
+        if key.startswith(alias):
+            key = canon + key[len(alias) :]
+            break
+    return _PRESET_EXACT_ALIASES.get(key, key)
+
+
 def get_preset(name: str) -> ManifoldKVConfig:
-    """Look up a preset by KV-cache dtype name (case-insensitive)."""
-    key = str(name).lower()
+    """Look up a preset by KV-cache dtype name (case- and alias-insensitive)."""
+    key = normalize_preset_name(str(name))
     try:
         return PRESETS[key]
     except KeyError:
@@ -358,10 +392,13 @@ def dc_subblock_size(block_size: int) -> int:
     64 for every production block size (64, 128, 256, ...); 32/16 only for the tiny
     blocks used in unit tests.
     """
+    bs = int(block_size)
+    if bs <= 0:
+        raise ValueError(f"block_size must be > 0, got {block_size}")
     for sb in (64, 32, 16):
-        if block_size >= sb and block_size % sb == 0:
+        if bs >= sb and bs % sb == 0:
             return sb
-    return int(block_size)
+    return bs
 
 
 def subblock_layout(
@@ -373,8 +410,12 @@ def subblock_layout(
     ``k_codes`` rows per stride; ``k_mu``/``v_mu`` come last because they are shared
     by all 64 tokens of the sub-block.
     """
-    if head_dim % 8:
-        raise ValueError(f"ManifoldKV requires head_dim % 8 == 0, got {head_dim}")
+    head_dim = int(head_dim)
+    sub_blk = int(sub_blk)
+    if head_dim <= 0 or head_dim % 8:
+        raise ValueError(f"ManifoldKV requires positive head_dim % 8 == 0, got {head_dim}")
+    if sub_blk <= 0:
+        raise ValueError(f"ManifoldKV requires sub_blk > 0, got {sub_blk}")
     k_pack = (head_dim * config.k_bits) // 8
     v_pack = (head_dim * config.v_bits) // 8
     out: Dict[str, Tuple[int, int]] = {}
@@ -613,6 +654,11 @@ class CausalAnchorConfig:
             raise ValueError(f"page_size must be a power of two, got {self.page_size}")
         if self.macro_period < 1:
             raise ValueError(f"macro_period must be >= 1, got {self.macro_period}")
+        if (self.page_size * (self.k_pack_bytes + self.v_pack_bytes)) % 2 != 0:
+            raise ValueError(
+                f"CausalAnchorConfig requires 2-byte aligned scale offsets "
+                f"(page_size={self.page_size}, k_pack={self.k_pack_bytes}, v_pack={self.v_pack_bytes})"
+            )
 
     @classmethod
     def from_preset(
@@ -808,6 +854,10 @@ class MLALayoutConfig:
             raise ValueError(f"latent_dim must be a power of two >= 8, got {self.latent_dim}")
         if self.rope_dim < 0 or (self.rope_dim > 0 and self.rope_dim % 8 != 0):
             raise ValueError(f"rope_dim must be 0 or a multiple of 8, got {self.rope_dim}")
+        if self.rope_dim > 0 and not self.rope_fp8 and (self.rope_dim & (self.rope_dim - 1)) != 0:
+            raise ValueError(
+                f"MLALayoutConfig with rope_fp8=False requires power-of-two rope_dim for rotation, got {self.rope_dim}"
+            )
         if self.latent_bits not in SUPPORTED_BITS:
             raise ValueError(f"latent_bits={self.latent_bits} unsupported")
         if self.latent_use_s4d and self.latent_bits != 2:
