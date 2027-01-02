@@ -139,6 +139,7 @@ from gigakv.vllm_ops import (
     _is_graph_capturing,
     _rotate_kv_pair,
     _strip_dual_band_keys,
+    _tensor_version,
     anchor_page_slot_size,
     bp_tail_read_slice,
     bp_tail_write_slice,
@@ -486,7 +487,7 @@ def _extract_layer_kv_tensor(layer: Any) -> torch.Tensor | None:
 
 def _resolve_p16_kernel_ratio(layer: Any) -> int:
     """Return kernel-blocks-per-manager-block ratio (`manager_bs // 16 >= 1`) for a P=16 layer."""
-    for _attr in ("_mkv_p16_kernel_ratio", "_mkv_block_ratio"):
+    for _attr in ("_mkv_p16_kernel_ratio", "_mkv_p16_block_ratio", "_mkv_block_ratio"):
         r_attr = getattr(layer, _attr, None)
         if r_attr is not None and int(r_attr) > 0:
             return max(1, int(r_attr))
@@ -2676,6 +2677,8 @@ class ManifoldAttentionMetadataBuilder(TurboQuantMetadataBuilder):
             ):
                 layer._mkv_dual_band_carrier = None
                 layer._mkv_dual_band_source = None
+            layer._mkv_dual_band_tainted = False
+            layer._mkv_stored_stripped = False
             layer._mkv_stored_unstripped = False
             # Size _mkv_anchor_dc_slab to the exact real KV block count BEFORE graph capture
             # using THIS layer's own (num_kv_heads, head_size) and only when THIS layer's
@@ -3612,24 +3615,28 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
         if layer is not None:
             cached = getattr(layer, "_mkv_sinks_f32", None)
             cached_meta = getattr(layer, "_mkv_sinks_f32_meta", None)
-            cur_meta = (int(self.sinks.data_ptr()), int(getattr(self.sinks, "_version", 0)), dev)
+            cur_meta = (int(self.sinks.data_ptr()), _tensor_version(self.sinks), dev)
             if (
                 isinstance(cached, torch.Tensor)
                 and cached.device == dev
                 and cached.dtype == torch.float32
                 and cached.is_contiguous()
+                and not cached.is_inference()
                 and (cached_meta == cur_meta or _is_graph_capturing(dev))
             ):
                 return cached
             if not _is_graph_capturing(dev):
                 with torch.inference_mode(False), torch.no_grad():
                     s_new = self.sinks.to(device=dev, dtype=torch.float32).contiguous()
+                    if s_new.is_inference():
+                        s_new = s_new.clone()
                     if (
                         isinstance(cached, torch.Tensor)
                         and cached.device == dev
                         and cached.dtype == torch.float32
                         and cached.shape == s_new.shape
                         and cached.is_contiguous()
+                        and not cached.is_inference()
                     ):
                         cached.copy_(s_new)
                         layer._mkv_sinks_f32_meta = cur_meta
@@ -4663,7 +4670,9 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             if isinstance(_cand, torch.Tensor) and _cand.device.type != "cpu":
                 dev_chk = _cand.device
                 break
-        if bool(getattr(layer, "_mkv_dual_band_tainted", False)):
+        if bool(getattr(layer, "_mkv_dual_band_tainted", False)) or bool(
+            getattr(layer, "_mkv_stored_unstripped", False)
+        ):
             return None
         if require_meta_contiguous:
             if not self._positions_contiguous_for_dual_band(meta, dev_chk):
@@ -4673,7 +4682,9 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                     # stripped sequences!
                     pass
                 else:
-                    if meta is not None and getattr(meta, "positions", None) is not None:
+                    if (
+                        meta is None or getattr(meta, "positions", None) is not None
+                    ) and not _is_graph_capturing(dev_chk):
                         layer._mkv_dual_band_tainted = True
                     return None
         if not bool(getattr(layer, "_mkv_rope_is_standard", True)):
@@ -6385,9 +6396,24 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             meta=meta,
             require_meta_contiguous=True,
         )
+        if (
+            carrier is not None
+            and positions is None
+            and k.shape[0] > 0
+            and not in_cg_cap
+        ):
+            raise RuntimeError(
+                "ManifoldKV Dual-Band DC is active on this layer (_mkv_stored_stripped=True), "
+                "so do_kv_cache_update() with attn_metadata=None (positions=None) cannot strip "
+                "incoming keys safely without double-counting R_t * c_fast on attention reads. "
+                "Run inside a live ForwardContext / ManifoldMetadata or call "
+                "reset_sidecars_for_cache_reset() first."
+            )
         if layer is not None and k.shape[0] > 0:
             if carrier is None:
                 layer._mkv_stored_unstripped = True
+                if meta is None and not in_cg_cap:
+                    layer._mkv_dual_band_tainted = True
             else:
                 layer._mkv_stored_stripped = True
         absorbed_rv = is_absorbed_rv_enabled(layer)

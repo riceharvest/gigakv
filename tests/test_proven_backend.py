@@ -3819,3 +3819,109 @@ def test_wave10_extensible_p16_ratio_unscaled_pad_tensor_causal_live_seq_keys_pr
     )
     impl_p._maybe_auto_demote(lay_p, kv_p, m_none_keys)
     assert 4 in ctrl_p._active_seq_pages and 5 in ctrl_p._active_seq_pages
+
+
+# ---------------------------------------------------------------------------
+# 23. Wave 11: _resolve_sinks_f32 inference_mode() + RLHF reload (#487 P0/P1 #1)
+#     & Dual-Band DC meta=None unstripped/stripped invariants (#487 P1 #2)
+# ---------------------------------------------------------------------------
+def test_wave11_sinks_inference_mode_and_dual_band_meta_none_invariants(monkeypatch):
+    dev = _need_cuda()
+    vab, fwd_ctx, cfg_box, Spec = _load_vab(monkeypatch, decoupled=True)
+    Hq, Hk, D, bs = 8, 2, 128, 64
+    scale = D**-0.5
+    ss4 = slot_size(D, "giga_4b4b", block_size=bs)
+
+    # (1) #487 P0/P1 #1: _resolve_sinks_f32 with inference-mode FP32 GPU self.sinks
+    #     (a) MUST NOT crash on ._version inside or outside inference_mode(),
+    #     (b) MUST NOT cache an inference tensor in layer._mkv_sinks_f32, and
+    #     (c) MUST copy in-place at identical CG GPU data_ptr() on RLHF reload!
+    with torch.inference_mode():
+        sinks_inf1 = torch.linspace(-1.0, 1.0, Hq, device=dev, dtype=torch.float32)
+        assert sinks_inf1.is_inference()
+    impl_s = vab.ManifoldAttentionImpl(
+        Hq, D, scale, num_kv_heads=Hk, kv_cache_dtype="giga_4b4b", sinks=sinks_inf1
+    )
+    lay_s = nn.Module()
+    with torch.inference_mode():
+        c1 = impl_s._resolve_sinks_f32(lay_s, dev)
+    assert c1 is not None and not c1.is_inference()
+    assert torch.allclose(c1, sinks_inf1)
+    ptr_s = c1.data_ptr()
+    # RLHF replaces self.sinks with a new inference-mode FP32 tensor on dev:
+    with torch.inference_mode():
+        sinks_inf2 = torch.linspace(2.0, 4.0, Hq, device=dev, dtype=torch.float32)
+        assert sinks_inf2.is_inference()
+    impl_s.sinks = sinks_inf2
+    c2 = impl_s._resolve_sinks_f32(lay_s, dev)
+    assert c2 is not None and not c2.is_inference()
+    assert c2.data_ptr() == ptr_s, "RLHF reload reallocated CG-pinned _mkv_sinks_f32!"
+    assert torch.allclose(c2, sinks_inf2)
+
+    # (2) #487 P1 #2 (Repro B): Eager meta=None do_kv_cache_update on a layer with
+    #     pre-attached carrier OR Case-A k_proj.bias MUST store unstripped, taint Dual-Band,
+    #     and keep Dual-Band OFF on subsequent meta!=None forward() (0 double-count)!
+    torch.manual_seed(1102)
+    from gigakv.codec import estimate_fast_carrier_from_bias
+
+    strong_bias = torch.randn((Hk, D), device=dev, dtype=torch.float32) * 5.0
+    carrier_str = estimate_fast_carrier_from_bias(
+        strong_bias, rotary_dim=D, block_size=bs, base=10000.0, is_neox_style=True
+    )
+    impl_db = vab.ManifoldAttentionImpl(Hq, D, scale, num_kv_heads=Hk, kv_cache_dtype="giga_4b4b")
+    lay_b = nn.Module()
+    kv_b = _alloc_vllm_kv(4, Hk, bs, ss4, dev)
+    impl_db.attach_dual_band_carrier(lay_b, carrier_str)
+    lay_b._mkv_k_proj_bias = strong_bias
+    k_b = torch.randn((17, Hk, D), device=dev, dtype=torch.bfloat16) * 0.25
+    v_b = torch.randn((17, Hk, D), device=dev, dtype=torch.bfloat16) * 0.25
+    q_b = torch.randn((1, Hq, D), device=dev, dtype=torch.bfloat16) * 0.25
+    fwd_ctx.attn_metadata = None
+    impl_db.do_kv_cache_update(
+        lay_b, k_b[:16].reshape(16, -1), v_b[:16].reshape(16, -1), kv_b,
+        torch.arange(16, device=dev, dtype=torch.int64),
+    )
+    assert getattr(lay_b, "_mkv_stored_unstripped", False) is True
+    assert getattr(lay_b, "_mkv_dual_band_tainted", False) is True
+    m_dec = vab.ManifoldMetadata(
+        seq_lens=torch.tensor([17], device=dev, dtype=torch.int32),
+        slot_mapping=torch.tensor([16], device=dev, dtype=torch.int64),
+        block_table=torch.tensor([[0]], device=dev, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 1], device=dev, dtype=torch.int32),
+        num_actual_tokens=1, max_query_len=1, max_seq_len=17, is_prefill=False,
+        num_decodes=1, num_decode_tokens=1,
+    )
+    assert impl_db._resolve_dual_band_carrier(lay_b, meta=m_dec, require_meta_contiguous=True) is None
+    fwd_ctx.attn_metadata = m_dec
+    impl_db.do_kv_cache_update(
+        lay_b, k_b[16:17].reshape(1, -1), v_b[16:17].reshape(1, -1), kv_b, m_dec.slot_mapping
+    )
+    out_b = impl_db.forward(lay_b, q_b.reshape(1, -1), None, None, kv_b, m_dec)
+    fwd_ctx.attn_metadata = None
+    assert _cos_sim(out_b.view(1, Hq, D), _fp64_attn(q_b, k_b[:17], v_b[:17], scale=scale)) > 0.99
+
+    # (3) #487 P1 #2 (Repro A): Once a layer has stored stripped KV (_mkv_stored_stripped=True),
+    #     eager meta=None do_kv_cache_update MUST refuse silent unstripped writes (RuntimeError)!
+    lay_a = nn.Module()
+    kv_a = _alloc_vllm_kv(4, Hk, bs, ss4, dev)
+    impl_db.attach_dual_band_carrier(lay_a, carrier_str)
+    m_pre = vab.ManifoldMetadata(
+        seq_lens=torch.tensor([16], device=dev, dtype=torch.int32),
+        slot_mapping=torch.arange(16, device=dev, dtype=torch.int64),
+        block_table=torch.tensor([[0]], device=dev, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 16], device=dev, dtype=torch.int32),
+        query_start_loc_cpu=torch.tensor([0, 16], dtype=torch.int32),
+        seq_lens_cpu=torch.tensor([16], dtype=torch.int32),
+        num_actual_tokens=16, max_query_len=16, max_seq_len=16, is_prefill=True,
+    )
+    fwd_ctx.attn_metadata = m_pre
+    impl_db.do_kv_cache_update(
+        lay_a, k_b[:16].reshape(16, -1), v_b[:16].reshape(16, -1), kv_a, m_pre.slot_mapping
+    )
+    assert getattr(lay_a, "_mkv_stored_stripped", False) is True
+    fwd_ctx.attn_metadata = None
+    with pytest.raises(RuntimeError, match="Dual-Band DC is active"):
+        impl_db.do_kv_cache_update(
+            lay_a, k_b[16:17].reshape(1, -1), v_b[16:17].reshape(1, -1), kv_a,
+            torch.tensor([16], device=dev, dtype=torch.int64),
+        )
