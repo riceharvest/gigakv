@@ -13445,6 +13445,14 @@ def manifold_unpack_paged_to_bf16(
     has_anchor_dc = anchor_dc_slab is not None
     sub_blk = block_size if has_anchor_dc else dc_subblock_size(block_size)
     kv_sub4d = as_planar_subblocks(kv_cache, sub_blk)
+    if kv_cache.shape[0] == 0:
+        # Guard unmasked _ld32(kmu/vmu) from dereferencing NULL when kv_cache has 0 blocks
+        # while still passing num_kv_blks=0 to the kernel so blk_ok remains False everywhere.
+        kv_sub4d = torch.zeros(
+            (1, int(kv_sub4d.shape[1]), Hk, int(kv_sub4d.shape[3])),
+            device=kv_cache.device,
+            dtype=torch.uint8,
+        )
     bt = (
         block_table_row
         if block_table_row.dtype == torch.int32 and block_table_row.is_contiguous()
@@ -14518,6 +14526,14 @@ def _launch_splitk(
             )
     sub_blk = block_size if has_anchor_dc else dc_subblock_size(block_size)
     kv_sub4d = as_planar_subblocks(kv_cache, sub_blk)
+    if kv_cache.shape[0] == 0:
+        # Guard unmasked _ld32(kmu/vmu) from dereferencing NULL when kv_cache has 0 blocks
+        # while still passing num_kv_blks=0 to the kernel so blk_ok remains False everywhere.
+        kv_sub4d = torch.zeros(
+            (1, int(kv_sub4d.shape[1]), Hk, int(kv_sub4d.shape[3])),
+            device=kv_cache.device,
+            dtype=torch.uint8,
+        )
     bt = (
         block_table
         if block_table.dtype == torch.int32 and block_table.is_contiguous()

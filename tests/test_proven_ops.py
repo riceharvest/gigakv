@@ -1188,3 +1188,27 @@ def test_316_p0_decode_occupancy_5b5b_num_stages3_and_4b4b_128regs():
         assert c.metadata.num_stages >= 3, f"{preset_name} regressed to num_stages={c.metadata.num_stages}"
         assert c.n_spills == 0, f"{preset_name} spilled {c.n_spills} bytes"
         assert c.n_regs <= max_regs, f"{preset_name} regressed to n_regs={c.n_regs} > {max_regs}"
+
+
+@pytest.mark.skipif(not HAS_TRITON_CUDA, reason="requires CUDA + Triton")
+@pytest.mark.parametrize("preset_name", ["giga_4b4b", "giga_5b5b", "giga_2b2b"])
+def test_324_zero_block_kv_cache_no_null_deref(preset_name: str):
+    """0-block kv_cache (NULL data_ptr) with bt=[[-1]], sl=[64] must NOT trigger CUDA
+    illegal memory access and must leave the CUDA context unpoisoned."""
+    dev = torch.device("cuda")
+    p = vo.get_manifold_preset(preset_name)
+    D, Hq, Hk, bs = 128, 4, 2, 64
+    ss = vo.slot_size(D, p, block_size=bs)
+    kv_empty = torch.zeros((0, bs, Hk, ss), device=dev, dtype=torch.uint8)
+    bt = torch.tensor([[-1]], device=dev, dtype=torch.int32)
+    sl = torch.tensor([bs], device=dev, dtype=torch.int32)
+    q = torch.randn((1, Hq, D), device=dev, dtype=torch.bfloat16)
+    R = torch.eye(D, device=dev, dtype=torch.float32)
+    out = vo.manifold_paged_decode_attention(q, kv_empty, bt, sl, R, p, scale=D**-0.5)
+    torch.cuda.synchronize()
+    assert torch.isfinite(out).all()
+    assert out.abs().max().item() == 0.0
+    # Verify CUDA context / cuBLAS is completely unpoisoned afterward
+    chk = torch.matmul(q.float(), R)
+    torch.cuda.synchronize()
+    assert torch.isfinite(chk).all()
