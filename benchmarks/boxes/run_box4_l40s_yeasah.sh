@@ -350,6 +350,9 @@ for arm in ("auto", "fp8", "giga_5b5b", "giga_4b4b"):
     env = dict(os.environ)
     if arm.startswith("giga_"):
         env.update({"GIGAKV_PROFILE": "enterprise", "VLLM_MANIFOLD_AUTO_DEMOTE": "0", "GIGAKV_AUTO_ABSORB_RV": "1", "GIGAKV_5B_FP8_MMA": "0"})
+    else:
+        for _k in ("GIGAKV_PROFILE", "MANIFOLD_KV_PROFILE", "GIGAKV_DTYPE", "MANIFOLD_KV", "GIGA_KV", "GIGAKV_AUTO_ABSORB_RV"):
+            env.pop(_k, None)
     cmd = [
         lm_eval_bin, "--model", "vllm",
         "--model_args", f"pretrained={q14_hf},tensor_parallel_size=1,kv_cache_dtype={arm},gpu_memory_utilization=0.88,max_model_len=8192",

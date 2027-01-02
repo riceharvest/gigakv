@@ -129,6 +129,14 @@ def test_serve_cli_flag_before_model_and_model_opt_and_double_dash(monkeypatch, 
         "MANIFOLD_KV=giga_5b5b vllm serve Qwen/Qwen3-8B "
         "--kv-cache-dtype giga_5b5b --served-model-name alias_a alias_b"
     )
+    # `#223` catch #1: plain candidate before variadic flag MUST NOT be stolen by trailing alias
+    assert serve.main(
+        ["--dry-run", "--port", "8000", "Qwen/Qwen3-8B", "--served-model-name", "alias1", "alias2"]
+    ) == 0
+    assert capsys.readouterr().out.strip() == (
+        "MANIFOLD_KV=giga_5b5b vllm serve Qwen/Qwen3-8B "
+        "--kv-cache-dtype giga_5b5b --port 8000 --served-model-name alias1 alias2"
+    )
 
     # `#208` P1-5: conflicting `--kv-cache-dtype` after `--` rejected with exit code 2
     assert serve.main(["--dry-run", "Qwen/Qwen3-8B", "--", "--kv-cache-dtype", "fp8"]) == 2
@@ -290,8 +298,8 @@ def test_serve_env_precedence_whitespace_profile_leak_and_absorbed_rv(monkeypatc
     assert os.environ.get("VLLM_MANIFOLD_AUTO_DEMOTE") == "0"
     assert os.environ.get("VLLM_MANIFOLD_ANCHOR_PAGE_16") is None
 
-    # `#208` P1-5: Switching from `agent-parallel-longctx` to `--profile enterprise` clears
-    # mutually-exclusive stale knobs (`VLLM_MANIFOLD_ANCHOR_PAGE_16`, `VLLM_MANIFOLD_DUAL_BAND_DC`, etc.)
+    # `#208` P1-5 & `#223` catch #3: Switching from `agent-parallel-longctx` to `--profile enterprise`
+    # clears mutually-exclusive stale knobs in BOTH dry-run AND real non-dry-run `os.environ`
     _clean_gigakv_env(monkeypatch)
     plugin.apply_profile("agent-parallel-longctx", environ=os.environ)
     assert os.environ.get("VLLM_MANIFOLD_ANCHOR_PAGE_16") == "1"
@@ -300,9 +308,23 @@ def test_serve_env_precedence_whitespace_profile_leak_and_absorbed_rv(monkeypatc
     out_sw = capsys.readouterr().out
     assert "VLLM_MANIFOLD_ANCHOR_PAGE_16=1" not in out_sw
     assert "VLLM_MANIFOLD_DUAL_BAND_DC=1" not in out_sw
+    # Non-dry-run launch MUST pop stale agent-parallel-longctx knobs from live `os.environ`
+    fake_cli2 = types.ModuleType("vllm.entrypoints.cli.main")
+    fake_cli2.main = lambda argv: 0
+    monkeypatch.setitem(sys.modules, "vllm.entrypoints.cli.main", fake_cli2)
+    monkeypatch.setattr(serve, "have_vllm", lambda: True)
+    assert serve.main(["Qwen/Qwen3-8B", "--profile", "enterprise"]) == 0
+    assert "VLLM_MANIFOLD_ANCHOR_PAGE_16" not in os.environ
+    assert "VLLM_MANIFOLD_DUAL_BAND_DC" not in os.environ
+    assert os.environ.get("VLLM_MANIFOLD_AUTO_DEMOTE") == "0"
+    _ = capsys.readouterr()
 
-    # `#208` P1-2: Typo env var emits close-match warning on stderr
+    # `#208` P1-2 & `#223` catch #3: Typo env var emits close-match warning; known `GIGAKV_2B_CODEBOOK` does NOT
     _clean_gigakv_env(monkeypatch)
+    monkeypatch.setattr(serve, "have_vllm", lambda: False)
+    monkeypatch.setenv("GIGAKV_2B_CODEBOOK", "lm2")
+    assert serve.main(["--dry-run", "Qwen/Qwen3-8B"]) == 0
+    assert "unrecognized" not in capsys.readouterr().err
     monkeypatch.setenv("GIGAKV_AUTO_DEMOTE", "0")
     assert serve.main(["--dry-run", "Qwen/Qwen3-8B"]) == 0
     err_typo = capsys.readouterr().err
@@ -760,15 +782,19 @@ def test_benchmark_scripts_and_notebook_contracts(monkeypatch, tmp_path):
     assert "assert _should_use_fp8_mma(p4, dev, tile_t=64, m_act=32) is True" in b1_txt
     assert "ACTIVE_SERVER_PID" in b1_txt
 
-    # (f) Box 3 MRCR chat-template parsing + max_tokens >= 1024 + globstar/find
+    # (f) Box 3 MRCR chat-template parsing + max_tokens >= 1024 + globstar/find + baseline env cleanup
     b3_txt = (BOXES_DIR / "run_box3_pro6000_acc.sh").read_text(encoding="utf-8")
     assert "apply_chat_template" in b3_txt
     assert "max_tokens=2048" in b3_txt
     assert "shopt -s globstar" in b3_txt
+    assert "os.environ.pop(_k, None)" in b3_txt
+    assert "-u GIGAKV_PROFILE -u MANIFOLD_KV_PROFILE" in b3_txt
+    assert b3_txt.count("env.pop(_k, None)") >= 1
 
-    # (g) Box 4 installs `lm-eval` BEFORE `command -v lm_eval`
+    # (g) Box 4 installs `lm-eval` BEFORE `command -v lm_eval` + baseline arm env cleanup
     b4_txt = (BOXES_DIR / "run_box4_l40s_yeasah.sh").read_text(encoding="utf-8")
     assert b4_txt.index("pip install -q hf_transfer lm-eval datasets") < b4_txt.index('LM_EVAL_BIN="$(command -v lm_eval)"')
+    assert "env.pop(_k, None)" in b4_txt
 
     # (h) Live subprocess tests: `repro_redhat.sh --dry-run` (incl. `vllm-0.36.0`), Box 2 & Box 4 HF_TOKEN gate
     p_rh = subprocess.run(

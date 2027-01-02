@@ -76,6 +76,18 @@ _KNOWN_VLLM_BOOL_FLAGS = frozenset(
     }
 )
 
+_KNOWN_VLLM_MULTI_VAL_FLAGS = frozenset(
+    {
+        "--allowed-headers",
+        "--allowed-methods",
+        "--allowed-origins",
+        "--api-key",
+        "--lora-modules",
+        "--prompt-adapters",
+        "--served-model-name",
+    }
+)
+
 _KNOWN_GIGAKV_ENV_VARS = frozenset(
     {
         "GIGAKV_DTYPE",
@@ -93,6 +105,7 @@ _KNOWN_GIGAKV_ENV_VARS = frozenset(
         "VLLM_MANIFOLD_DISABLE_FP8_MMA",
         "GIGAKV_5B_FP8_MMA",
         "GIGAKV_4B_CODEBOOK",
+        "GIGAKV_2B_CODEBOOK",
         "GIGAKV_NON_CAUSAL_NATIVE",
         "VLLM_MANIFOLD_ANCHOR_PAGE_16",
         "VLLM_MANIFOLD_ANCHOR_MACRO_PERIOD",
@@ -268,12 +281,16 @@ def _extract_model_and_passthrough(
     # Fast path: MODEL given first before any unknown vLLM flags
     if unknown_pre and not unknown_pre[0].startswith("-"):
         return unknown_pre[0], [*unknown_pre[1:], *post_sep]
-    # Otherwise pick the LAST free positional token (handles multi-value flags like
-    # `--served-model-name a b MODEL` as well as `--host 0.0.0.0 --port 8000 MODEL`
-    # and boolean flags like `--headless MODEL`).
-    candidates: List[int] = []
+    # Prefer plain (non-variadic) free positional candidates first (so `--port 8000 MODEL
+    # --served-model-name alias1 alias2` picks MODEL, not alias2); only fall back to the
+    # last trailing token of a known multi-value flag (`--served-model-name a b MODEL`)
+    # when no plain candidate exists.
+    plain_candidates: List[int] = []
+    variadic_candidates: List[int] = []
+    cur_flag: Optional[str] = None
     for i, tok in enumerate(unknown_pre):
         if tok.startswith("-"):
+            cur_flag = None if ("=" in tok or _is_known_vllm_bool_flag(tok)) else tok
             continue
         if (
             i == 0
@@ -281,11 +298,18 @@ def _extract_model_and_passthrough(
             or "=" in unknown_pre[i - 1]
             or _is_known_vllm_bool_flag(unknown_pre[i - 1])
         ):
-            candidates.append(i)
-    if candidates:
-        idx = candidates[-1]
-        passthrough = [*unknown_pre[:idx], *unknown_pre[idx + 1 :], *post_sep]
-        return unknown_pre[idx], passthrough
+            if cur_flag in _KNOWN_VLLM_MULTI_VAL_FLAGS:
+                variadic_candidates.append(i)
+            else:
+                plain_candidates.append(i)
+    chosen_idx: Optional[int] = None
+    if plain_candidates:
+        chosen_idx = plain_candidates[0]
+    elif variadic_candidates:
+        chosen_idx = variadic_candidates[-1]
+    if chosen_idx is not None:
+        passthrough = [*unknown_pre[:chosen_idx], *unknown_pre[chosen_idx + 1 :], *post_sep]
+        return unknown_pre[chosen_idx], passthrough
     if post_sep and not post_sep[0].startswith("-"):
         return post_sep[0], [*unknown_pre, *post_sep[1:]]
     return None, [*unknown_pre, *post_sep]

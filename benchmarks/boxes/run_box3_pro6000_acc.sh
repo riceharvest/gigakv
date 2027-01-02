@@ -194,6 +194,18 @@ for arm in arms_csv.split(","):
         os.environ["VLLM_MANIFOLD_AUTO_DEMOTE"] = "0"
         os.environ["GIGAKV_AUTO_ABSORB_RV"] = "1"
         os.environ["GIGAKV_5B_FP8_MMA"] = "0"
+    else:
+        for _k in (
+            "GIGAKV_PROFILE",
+            "MANIFOLD_KV_PROFILE",
+            "GIGAKV_DTYPE",
+            "MANIFOLD_KV",
+            "GIGA_KV",
+            "GIGAKV_AUTO_ABSORB_RV",
+            "VLLM_MANIFOLD_AUTO_DEMOTE",
+            "GIGAKV_5B_FP8_MMA",
+        ):
+            os.environ.pop(_k, None)
     llm = LLM(
         model=model_id,
         tensor_parallel_size=1,
@@ -299,9 +311,10 @@ IFS=',' read -r -a t_arms <<< "${THINKING_ARMS}"
 for arm in "${t_arms[@]}"; do
   t_dir="${OUT_DIR}/thinking_neyman_bplus/${arm}"
   mkdir -p "${t_dir}"
-  env_prefix=""
   if [[ "${arm}" == giga_* || "${arm}" == manifold_* ]]; then
     env_prefix="GIGAKV_PROFILE=enterprise VLLM_MANIFOLD_AUTO_DEMOTE=0 GIGAKV_AUTO_ABSORB_RV=1 GIGAKV_5B_FP8_MMA=0"
+  else
+    env_prefix="-u GIGAKV_PROFILE -u MANIFOLD_KV_PROFILE -u GIGAKV_DTYPE -u MANIFOLD_KV -u GIGA_KV -u GIGAKV_AUTO_ABSORB_RV"
   fi
   for spec in "aime25:10:1" "gpqa_diamond_zeroshot:2:2" "hendrycks_math500:2:3" "livecodebench_v6:2:4"; do
     IFS=':' read -r task n_reps bid <<< "${spec}"
@@ -340,6 +353,9 @@ for arm in ("fp8", "giga_5b5b", "giga_4b4b", "giga_2b2b"):
     env = dict(os.environ)
     if arm.startswith("giga_"):
         env.update({"GIGAKV_PROFILE": "enterprise", "VLLM_MANIFOLD_AUTO_DEMOTE": "0", "GIGAKV_AUTO_ABSORB_RV": "1", "GIGAKV_5B_FP8_MMA": "0"})
+    else:
+        for _k in ("GIGAKV_PROFILE", "MANIFOLD_KV_PROFILE", "GIGAKV_DTYPE", "MANIFOLD_KV", "GIGA_KV", "GIGAKV_AUTO_ABSORB_RV"):
+            env.pop(_k, None)
     log_p = out_p.parent / f"qwen38_mtp_{arm}.log"
     cmd = [
         vllm_bin, "serve", model_hf,
