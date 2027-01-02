@@ -933,10 +933,15 @@ def test_serve_known_env_vars_ast_zero_drift(monkeypatch, capsys):
         _walk(tree)
 
     known = set(serve._KNOWN_GIGAKV_ENV_VARS)
+    plugin_known = set(plugin.KNOWN_ENV_VARS)
     missing = sorted(discovered - known)
     phantoms = sorted(known - discovered)
     assert missing == [], f"Real gigakv/*.py env vars missing from serve._KNOWN_GIGAKV_ENV_VARS: {missing}"
     assert phantoms == [], f"Unread phantom env vars in serve._KNOWN_GIGAKV_ENV_VARS: {phantoms}"
+    assert known == plugin_known, (
+        f"Drift between serve._KNOWN_GIGAKV_ENV_VARS and plugin.KNOWN_ENV_VARS: "
+        f"only_serve={sorted(known - plugin_known)}, only_plugin={sorted(plugin_known - known)}"
+    )
 
     # Verify the 8 real vars emit zero warnings and the old typo suggests the real var
     real_eight = {
@@ -1294,5 +1299,32 @@ def test_rocm_arm64_portability_benchmarks_dockerfile_pyproject():
     assert not any("nvidia-ml-py" in d for d in opt_deps["bench"]), opt_deps["bench"]
     assert any("nvidia-ml-py" in d and "sys_platform" in d for d in opt_deps["nvidia"]), opt_deps["nvidia"]
     assert any("amdsmi" in d and "sys_platform" in d for d in opt_deps["rocm"]), opt_deps["rocm"]
+
+
+def test_gigakv_preset_delegates_to_layout_get_preset():
+    """#338 P1 (#6b): `gigakv.preset()` delegates directly to `layout.get_preset()`."""
+    import gigakv.layout as layout
+    import manifold_kv
+
+    assert gigakv.preset() == layout.get_preset(gigakv.DEFAULT_PRESET)
+    for alias in (
+        "giga_5b4b",
+        "gkv_5b4b",
+        "manifold_5b4b",
+        "mkv_5b4b",
+        "manifold_5b5b",
+        "mkv-5b5b",
+        "GKV-4B4B",
+        "manifold-kv_4b2b",
+        "giga_5b5b",
+    ):
+        expected = layout.get_preset(alias)
+        assert gigakv.preset(alias) == expected, alias
+        assert manifold_kv.preset(alias) == expected, alias
+
+    assert "_get_preset" not in dir(gigakv)
+    with pytest.raises(ValueError):
+        gigakv.preset("nonexistent_preset_xyz")
+
 
 

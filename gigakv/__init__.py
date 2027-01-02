@@ -25,7 +25,7 @@ from __future__ import annotations
 
 from typing import Any, Dict
 
-from .layout import PRESETS, GigaKVConfig, ManifoldKVConfig
+from .layout import PRESETS, GigaKVConfig, ManifoldKVConfig, get_preset as _get_preset
 
 #: Package version; keep in sync with `pyproject.toml`.
 __version__ = "0.5.4"
@@ -87,28 +87,7 @@ def __dir__() -> list[str]:
 
 def preset(name: str = DEFAULT_PRESET) -> ManifoldKVConfig:
     """Look up a preset by name (accepts `giga_*`, `manifold_*`, and short aliases)."""
-    if name in PRESETS:
-        return PRESETS[name]
-    s = str(name).strip().lower().replace("-", "_")
-    for prefix, canon in (
-        ("gkv_", "giga_"),
-        ("gigakv_", "giga_"),
-        ("giga_kv_", "giga_"),
-        ("mkv_", "manifold_"),
-        ("manifoldkv_", "manifold_"),
-        ("manifold_kv_", "manifold_"),
-    ):
-        if s.startswith(prefix):
-            s = canon + s[len(prefix) :]
-            break
-    if s == "manifold_5b5b":
-        s = "manifold_5b5b_fp16"
-    try:
-        return PRESETS[s]
-    except KeyError:
-        raise ValueError(
-            "unknown preset %r; expected one of %s" % (name, ", ".join(sorted(PRESETS)))
-        ) from None
+    return _get_preset(name)
 
 
 def list_dtypes() -> Dict[str, float]:
