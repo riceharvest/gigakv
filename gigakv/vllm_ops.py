@@ -359,13 +359,19 @@ def _sanitize_tail_cast(x: torch.Tensor, target_dtype: torch.dtype) -> torch.Ten
     return xf.to(target_dtype)
 
 
+_NULL_CTX = contextlib.nullcontext()
+
+
 def _device_ctx(device: torch.device | str) -> contextlib.AbstractContextManager[object]:
     """Return a zero-overhead device context manager for Triton kernel launches
     when `device` differs from the active CUDA/XPU current device."""
-    dev = _canon_device(device)
-    if dev.type == "cuda" and torch.cuda.is_available():
-        idx = dev.index if dev.index is not None else 0
-        if idx != torch.cuda.current_device():
+    if isinstance(device, torch.device):
+        dev = device
+    else:
+        dev = _canon_device(device)
+    if dev.type == "cuda":
+        idx = dev.index
+        if idx is not None and idx != torch.cuda.current_device():
             return torch.cuda.device(idx)
     elif dev.type == "xpu":
         xpu_mod = getattr(torch, "xpu", None)
@@ -373,7 +379,7 @@ def _device_ctx(device: torch.device | str) -> contextlib.AbstractContextManager
             idx = dev.index if dev.index is not None else 0
             if idx != xpu_mod.current_device():
                 return xpu_mod.device(idx)
-    return contextlib.nullcontext()
+    return _NULL_CTX
 
 
 def clear_device_caches(device: torch.device | str | None = None) -> None:
@@ -475,36 +481,50 @@ def _device_supports_fp64(device: torch.device | str) -> bool:
         return False
 
 
+_DEFAULT_16BIT_CACHE: dict[tuple[str, int], torch.dtype] = {}
+
+
 def _default_16bit_dtype(device: torch.device | str) -> torch.dtype:
     """Return `torch.float16` on GPUs without native BF16 (`sm_70`/`sm_75`, non-BF16 ROCm, A770), else `bfloat16`."""
-    dev = _canon_device(device)
+    dev = device if isinstance(device, torch.device) else _canon_device(device)
     if dev.type == "cuda":
+        idx = dev.index if dev.index is not None else 0
+        key = ("cuda", idx)
+        dt = _DEFAULT_16BIT_CACHE.get(key)
+        if dt is not None:
+            return dt
         if _is_rocm_hip():
             fn = getattr(torch.cuda, "is_bf16_supported", None)
+            dt = torch.bfloat16
             if callable(fn):
                 try:
                     if not fn():
-                        return torch.float16
+                        dt = torch.float16
                 except Exception:
                     pass
         else:
-            try:
-                idx = dev.index if dev.index is not None else torch.cuda.current_device()
-                maj, _ = torch.cuda.get_device_capability(idx)
-                if maj < 8:
-                    return torch.float16
-            except Exception:
-                pass
-    elif dev.type == "xpu":
+            maj = _get_sm_major(dev)
+            dt = torch.float16 if (0 < maj < 8) else torch.bfloat16
+        _DEFAULT_16BIT_CACHE[key] = dt
+        return dt
+    if dev.type == "xpu":
+        idx = dev.index if dev.index is not None else 0
+        key = ("xpu", idx)
+        dt = _DEFAULT_16BIT_CACHE.get(key)
+        if dt is not None:
+            return dt
         xpu_mod = getattr(torch, "xpu", None)
+        dt = torch.bfloat16
         if xpu_mod is not None:
             fn = getattr(xpu_mod, "is_bf16_supported", None)
             if callable(fn):
                 try:
                     if not fn():
-                        return torch.float16
+                        dt = torch.float16
                 except Exception:
                     pass
+        _DEFAULT_16BIT_CACHE[key] = dt
+        return dt
     return torch.bfloat16
 
 
@@ -7961,16 +7981,12 @@ if HAVE_TRITON:
         start_all,
         quant_end,
         has_seq_sink,
-        block_table_ptr,
-        kv_sub_ptr,
-        pid_b,
-        pid_kv,
+        bt_row_ptr,
+        kv_h_ptr,
         max_bt_cols,
         num_kv_blks,
-        stride_btb,
         stride_cb,
         stride_cs,
-        stride_ch,
         TILE_T: tl.constexpr,
         BLOCK_SIZE: tl.constexpr,
         SUB_BLK: tl.constexpr,
@@ -7984,24 +8000,27 @@ if HAVE_TRITON:
                 valid = valid & (pos >= 4)
         blk_idx = pos0 // BLOCK_SIZE
         blk_off0 = pos0 - blk_idx * BLOCK_SIZE
-        sub_in_blk = blk_off0 // SUB_BLK
-        sub_off0 = blk_off0 - sub_in_blk * SUB_BLK
         blk_in_bt = (blk_idx >= 0) & (blk_idx < max_bt_cols)
         blk_idx_safe = tl.where(blk_in_bt, blk_idx, 0)
         phys_blk = tl.load(
-            block_table_ptr + pid_b * stride_btb + blk_idx_safe,
+            bt_row_ptr + blk_idx_safe,
             mask=blk_in_bt,
             other=-1,
         ).to(tl.int64)
         blk_ok = blk_in_bt & (phys_blk >= 0) & (phys_blk < num_kv_blks)
         valid = valid & blk_ok
-        phys_blk_safe = tl.where(blk_ok, phys_blk, 0)
-        sub_base = (
-            kv_sub_ptr
-            + phys_blk_safe * stride_cb
-            + sub_in_blk * stride_cs
-            + pid_kv * stride_ch
-        )
+        phys_blk_safe = tl.where(blk_ok, phys_blk, 0).to(tl.int64)
+        if BLOCK_SIZE == SUB_BLK:
+            sub_off0 = blk_off0
+            sub_base = kv_h_ptr + phys_blk_safe * stride_cb
+        else:
+            sub_in_blk = blk_off0 // SUB_BLK
+            sub_off0 = blk_off0 - sub_in_blk * SUB_BLK
+            sub_base = (
+                kv_h_ptr
+                + phys_blk_safe * stride_cb
+                + sub_in_blk.to(tl.int64) * stride_cs
+            )
         return pos, valid, sub_off0, sub_base, blk_ok
 
     @triton.jit
@@ -8631,32 +8650,43 @@ if HAVE_TRITON:
         KMU_OFF: tl.constexpr = VSC_OFF + SUB_BLK * 2
         VMU_OFF: tl.constexpr = KMU_OFF + HEAD_DIM * 2
 
+        SINGLE_M_TILE: tl.constexpr = (not IS_MULTI_Q) and (NUM_KV_GROUPS <= BLOCK_M)
         pid_bm = tl.program_id(0).to(tl.int64)
-        pid_b = pid_bm // num_m_tiles_rt
-        pid_m = pid_bm - pid_b * num_m_tiles_rt
+        if SINGLE_M_TILE:
+            pid_b = pid_bm
+            offs_m = tl.arange(0, BLOCK_M)
+            m_valid = offs_m < NUM_KV_GROUPS
+            q_step = tl.zeros((BLOCK_M,), dtype=tl.int32)
+            offs_g = tl.minimum(offs_m, NUM_KV_GROUPS - 1)
+        else:
+            pid_b = pid_bm // num_m_tiles_rt
+            pid_m = pid_bm - pid_b * num_m_tiles_rt
+            m_act = (q_len_rt * NUM_KV_GROUPS) if IS_MULTI_Q else NUM_KV_GROUPS
+            offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+            m_valid = offs_m < m_act
+            q_step = (
+                tl.minimum(offs_m // NUM_KV_GROUPS, q_len_rt - 1).to(tl.int32)
+                if IS_MULTI_Q
+                else tl.zeros((BLOCK_M,), dtype=tl.int32)
+            )
+            offs_g = tl.minimum(
+                offs_m - (offs_m // NUM_KV_GROUPS) * NUM_KV_GROUPS, NUM_KV_GROUPS - 1
+            )
         pid_kv = tl.program_id(1).to(tl.int64)
-        pid_s = tl.program_id(2).to(tl.int64)
-
-        m_act = q_len_rt * NUM_KV_GROUPS
-        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-        m_valid = offs_m < m_act
-        q_step = tl.minimum(offs_m // NUM_KV_GROUPS, q_len_rt - 1).to(tl.int64)
-        offs_g = tl.minimum(
-            offs_m - (offs_m // NUM_KV_GROUPS) * NUM_KV_GROUPS, NUM_KV_GROUPS - 1
-        )
+        pid_s = tl.program_id(2).to(tl.int64) if WRITE_LSE else tl.zeros((), dtype=tl.int64)
         q_heads = (pid_kv * NUM_KV_GROUPS + offs_g).to(tl.int64)
 
-        seq_len = tl.load(seq_lens_ptr + pid_b).to(tl.int64)
-        z64 = tl.zeros((), dtype=tl.int64)
-        past_len = seq_len - q_len_rt
-        start_all = tl.maximum(z64, past_len - sw_rt + 1) if HAS_SW else z64
-        eff_len = tl.maximum(z64, seq_len - start_all)
+        seq_len = tl.load(seq_lens_ptr + pid_b).to(tl.int32)
+        z32 = tl.zeros((), dtype=tl.int32)
+        past_len = seq_len - (q_len_rt if IS_MULTI_Q else 1)
+        start_all = tl.maximum(z32, past_len - sw_rt + 1) if HAS_SW else z32
+        eff_len = tl.maximum(z32, seq_len - start_all)
 
-        use_tail, tail_start, tail_rem, quant_end = False, seq_len, z64, seq_len
+        use_tail, tail_start, tail_rem, quant_end = False, seq_len, z32, seq_len
         if HAS_EXACT_TAIL and (SUB_BLK == TAIL_SUB_BLK_C):  # noqa: SIM102
             if eff_len > 0:
                 if TAIL_RING_PAGES > 1 and IS_MULTI_Q:
-                    cur_sub = tl.maximum(z64, past_len) // TAIL_SUB_BLK_C
+                    cur_sub = tl.maximum(z32, past_len) // TAIL_SUB_BLK_C
                     t_rem = seq_len - cur_sub * TAIL_SUB_BLK_C
                     t0 = tl.load(tail_blk_table_ptr + pid_b * stride_tbt_rt).to(tl.int64)
                     if (
@@ -8688,50 +8718,73 @@ if HAVE_TRITON:
         if HOIST_DC:
             s_start_all = start_all // SUB_BLK
             s_end_all = (quant_end + SUB_BLK - 1) // SUB_BLK
-            n_subs = tl.maximum(0, s_end_all - s_start_all)
-            subs_per_split = (n_subs + num_splits_rt - 1) // num_splits_rt
-            sub_lo = s_start_all + pid_s * subs_per_split
-            sub_hi = tl.minimum(s_end_all, sub_lo + subs_per_split)
+            if WRITE_LSE:
+                n_subs = tl.maximum(z32, s_end_all - s_start_all)
+                subs_per_split = (n_subs + num_splits_rt - 1) // num_splits_rt
+                sub_lo = s_start_all + pid_s.to(tl.int32) * subs_per_split
+                sub_hi = tl.minimum(s_end_all, sub_lo + subs_per_split)
+            else:
+                sub_lo = s_start_all
+                sub_hi = s_end_all
             if eff_len <= 0:
                 sub_hi = sub_lo
         else:
             t_start_all = start_all // TILE_T
             t_end_all = (quant_end + TILE_T - 1) // TILE_T
-            n_tiles = tl.maximum(0, t_end_all - t_start_all)
-            tiles_per_split = (n_tiles + num_splits_rt - 1) // num_splits_rt
-            tile_lo = t_start_all + pid_s * tiles_per_split
-            tile_hi = tl.minimum(t_end_all, tile_lo + tiles_per_split)
+            if WRITE_LSE:
+                n_tiles = tl.maximum(z32, t_end_all - t_start_all)
+                tiles_per_split = (n_tiles + num_splits_rt - 1) // num_splits_rt
+                tile_lo = t_start_all + pid_s.to(tl.int32) * tiles_per_split
+                tile_hi = tl.minimum(t_end_all, tile_lo + tiles_per_split)
+            else:
+                tile_lo = t_start_all
+                tile_hi = t_end_all
             if eff_len <= 0:
                 tile_hi = tile_lo
 
         offs_t = tl.arange(0, TILE_T)
-        q_base = (
-            q_rot_ptr
-            + pid_b * stride_qb
-            + q_step[:, None] * stride_qq
-            + q_heads[:, None] * stride_qh
-        )
+        if SINGLE_M_TILE:
+            q_base = q_rot_ptr + pid_b * stride_qb + q_heads[:, None] * stride_qh
+        else:
+            q_base = (
+                q_rot_ptr
+                + pid_b * stride_qb
+                + q_step.to(tl.int64)[:, None] * stride_qq
+                + q_heads[:, None] * stride_qh
+            )
         m_i = tl.full((BLOCK_M,), -float("inf"), dtype=tl.float32)
         l_i = tl.zeros((BLOCK_M,), dtype=tl.float32)
 
+        bt_row_ptr = block_table_ptr + pid_b * stride_btb
+        kv_h_ptr = kv_sub_ptr + pid_kv * stride_ch
         has_seq_sink = False
         sink_slot = tl.zeros((), dtype=tl.int64) - 1
         if HAS_EXACT_SINKS:  # noqa: SIM102
             if (eff_len > 0) and (max_bt_cols > 0):
-                blk0 = tl.load(block_table_ptr + pid_b * stride_btb).to(tl.int64)
+                blk0 = tl.load(bt_row_ptr).to(tl.int64)
                 valid_b0 = (blk0 >= 0) & (blk0 < b2s_len)
                 sink_slot = tl.load(
                     blk_to_sink_ptr + blk0, mask=valid_b0, other=-1
                 ).to(tl.int64)
                 has_seq_sink = (sink_slot >= 0) & (sink_slot < n_sink_slots) & (start_all < 4)
 
-        mo_base = (
-            mid_o_ptr
-            + pid_b * stride_mob
-            + q_step[:, None] * stride_moq
-            + q_heads[:, None] * stride_moh
-            + pid_s * stride_mos
-        )
+        if SINGLE_M_TILE and (not WRITE_LSE):
+            mo_base = mid_o_ptr + pid_b * stride_mob + q_heads[:, None] * stride_moh
+        elif SINGLE_M_TILE:
+            mo_base = (
+                mid_o_ptr
+                + pid_b * stride_mob
+                + q_heads[:, None] * stride_moh
+                + pid_s * stride_mos
+            )
+        else:
+            mo_base = (
+                mid_o_ptr
+                + pid_b * stride_mob
+                + q_step.to(tl.int64)[:, None] * stride_moq
+                + q_heads[:, None] * stride_moh
+                + pid_s * stride_mos
+            )
         mv2 = m_valid[:, None]
         IS_SYM_FAST: tl.constexpr = (
             (K_BITS == V_BITS)
@@ -8998,16 +9051,12 @@ if HAVE_TRITON:
                         start_all,
                         quant_end,
                         has_seq_sink,
-                        block_table_ptr,
-                        kv_sub_ptr,
-                        pid_b,
-                        pid_kv,
+                        bt_row_ptr,
+                        kv_h_ptr,
                         max_bt_cols,
                         num_kv_blks,
-                        stride_btb,
                         stride_cb,
                         stride_cs,
-                        stride_ch,
                         TILE_T,
                         BLOCK_SIZE,
                         SUB_BLK,
@@ -9130,14 +9179,12 @@ if HAVE_TRITON:
             q1_f = tl.load(q_base + op[None, :] * 2 + 1, mask=mv2, other=0.0).to(tl.float32)
             q0_f = tl.where((q0_f == q0_f) & (tl.abs(q0_f) < 1e30), q0_f, 0.0)
             q1_f = tl.where((q1_f == q1_f) & (tl.abs(q1_f) < 1e30), q1_f, 0.0)
-            q_amax = tl.maximum(
-                tl.max(tl.abs(q0_f), axis=1), tl.max(tl.abs(q1_f), axis=1)
-            )
+            q_amax = tl.max(tl.maximum(tl.abs(q0_f), tl.abs(q1_f)))
             q_sc = _row_fp16_scale(q_amax)
-            inv_q_sc = (1.0 / q_sc)[:, None]
+            inv_q_sc = 1.0 / q_sc
             q0 = (q0_f * inv_q_sc).to(tl.float16)
             q1 = (q1_f * inv_q_sc).to(tl.float16)
-            eff_scale = (scale * q_sc)[:, None]
+            eff_scale = scale * q_sc
             acc0 = tl.zeros((BLOCK_M, HALF_D), dtype=tl.float32)
             acc1 = tl.zeros((BLOCK_M, HALF_D), dtype=tl.float32)
 
@@ -9151,7 +9198,7 @@ if HAVE_TRITON:
                                 + pid_kv * stride_skh
                             )
                             skp, svp = sink_k_ptr + so, sink_v_ptr + so
-                            dot_s = (scale * q_sc) * tl.sum(
+                            dot_s = eff_scale * tl.sum(
                                 q0.to(tl.float32) * _ld32(skp, op, 2, 0)
                                 + q1.to(tl.float32) * _ld32(skp, op, 2, 1),
                                 axis=1,
@@ -9245,8 +9292,8 @@ if HAVE_TRITON:
                     )
                     kmu_p = (sub_base + KMU_OFF).to(tl.pointer_type(tl.float16))
                     q_dot_kmu = tl.sum(
-                        q0.to(tl.float32) * _ld32_m(kmu_p, op, 2, 0, blk_ok)
-                        + q1.to(tl.float32) * _ld32_m(kmu_p, op, 2, 1, blk_ok),
+                        q0.to(tl.float32) * _ld32(kmu_p, op, 2, 0)
+                        + q1.to(tl.float32) * _ld32(kmu_p, op, 2, 1),
                         axis=1,
                     )
                     pgs_sub = tl.zeros((BLOCK_M,), dtype=tl.float32)
@@ -9324,16 +9371,12 @@ if HAVE_TRITON:
                         start_all,
                         quant_end,
                         has_seq_sink,
-                        block_table_ptr,
-                        kv_sub_ptr,
-                        pid_b,
-                        pid_kv,
+                        bt_row_ptr,
+                        kv_h_ptr,
                         max_bt_cols,
                         num_kv_blks,
-                        stride_btb,
                         stride_cb,
                         stride_cs,
-                        stride_ch,
                         TILE_T,
                         BLOCK_SIZE,
                         SUB_BLK,
@@ -9341,8 +9384,8 @@ if HAVE_TRITON:
                     )
                     kmu_p = (sub_base + KMU_OFF).to(tl.pointer_type(tl.float16))
                     q_dot_kmu = tl.sum(
-                        q0.to(tl.float32) * _ld32_m(kmu_p, op, 2, 0, blk_ok)
-                        + q1.to(tl.float32) * _ld32_m(kmu_p, op, 2, 1, blk_ok),
+                        q0.to(tl.float32) * _ld32(kmu_p, op, 2, 0)
+                        + q1.to(tl.float32) * _ld32(kmu_p, op, 2, 1),
                         axis=1,
                     )
                     k_sc, g_k = _decode_sc_gate_i16(
@@ -9384,27 +9427,16 @@ if HAVE_TRITON:
                             other=0,
                         )
                     )
+                    pv, a2 = (p * v_sc[None, :]).to(tl.float16), alpha[:, None]
                     vv0, vv1 = _unpack_2way(
                         sub_base, V_OFF, sub_off0, offs_t, op, valid, cb_v_ptr, HEAD_DIM, V_BITS
                     )
-                    pw = p * v_sc[None, :]
-                    pw_max = tl.max(pw, axis=1)
-                    pv_sc = tl.where(
-                        (pw_max > 0.0) & (pw_max < 1e-2),
-                        tl.maximum(pw_max / 16384.0, 1e-10),
-                        1.0,
-                    )
-                    inv_pv_sc = 1.0 / pv_sc
-                    pv = (pw * inv_pv_sc[:, None]).to(tl.float16)
-                    a2s = (alpha * inv_pv_sc)[:, None]
+                    acc0 = tl.dot(pv, vv0, acc0 * a2)
+                    acc1 = tl.dot(pv, vv1, acc1 * a2)
                     pgs = tl.sum(p * g_v[None, :], axis=1)[:, None]
                     vmu_p = (sub_base + VMU_OFF).to(tl.pointer_type(tl.float16))
-                    acc0 = tl.dot(pv, vv0, acc0 * a2s) * pv_sc[:, None] + tl.where(
-                        pgs > 0.0, pgs * _ld32_m(vmu_p, op, 2, 0, blk_ok), 0.0
-                    )
-                    acc1 = tl.dot(pv, vv1, acc1 * a2s) * pv_sc[:, None] + tl.where(
-                        pgs > 0.0, pgs * _ld32_m(vmu_p, op, 2, 1, blk_ok), 0.0
-                    )
+                    acc0 += tl.where(pgs > 0.0, pgs * _ld32(vmu_p, op, 2, 0), 0.0)
+                    acc1 += tl.where(pgs > 0.0, pgs * _ld32(vmu_p, op, 2, 1), 0.0)
 
             inv_l = (1.0 / tl.maximum(l_i, 1e-12))[:, None]
             mo_dt: tl.constexpr = mid_o_ptr.dtype.element_ty
@@ -9656,16 +9688,12 @@ if HAVE_TRITON:
                         start_all,
                         quant_end,
                         has_seq_sink,
-                        block_table_ptr,
-                        kv_sub_ptr,
-                        pid_b,
-                        pid_kv,
+                        bt_row_ptr,
+                        kv_h_ptr,
                         max_bt_cols,
                         num_kv_blks,
-                        stride_btb,
                         stride_cb,
                         stride_cs,
-                        stride_ch,
                         TILE_T,
                         BLOCK_SIZE,
                         SUB_BLK,
@@ -9804,7 +9832,7 @@ if HAVE_TRITON:
             tl.store(
                 mid_lse_ptr
                 + pid_b * stride_lb
-                + q_step * stride_lq
+                + q_step.to(tl.int64) * stride_lq
                 + q_heads * stride_lh
                 + pid_s,
                 tl.where(
@@ -10006,11 +10034,13 @@ if HAVE_TRITON:
             db_b = tl.load(db_b_ptr + db_base + offs_db[None, :], mask=mv2, other=0.0).to(tl.float32)
             db_w64 = tl.load(db_omega_ptr + offs_db).to(tl.float64)
 
+        bt_row_ptr = block_table_ptr + pid_b * stride_btb
+        kv_h_ptr = kv_sub_ptr + pid_kv * stride_ch
         has_seq_sink = False
         sink_slot = tl.zeros((), dtype=tl.int64) - 1
         if HAS_EXACT_SINKS:  # noqa: SIM102
             if (eff_len > 0) and (max_bt_cols > 0):
-                blk0 = tl.load(block_table_ptr + pid_b * stride_btb).to(tl.int64)
+                blk0 = tl.load(bt_row_ptr).to(tl.int64)
                 valid_b0 = (blk0 >= 0) & (blk0 < b2s_len)
                 sink_slot = tl.load(
                     blk_to_sink_ptr + blk0, mask=valid_b0, other=-1
@@ -10115,6 +10145,8 @@ if HAVE_TRITON:
                             tl.dot(pt.to(tl.float16), tv_16, out_dtype=tl.float32) * tv_sc
                         )
 
+        bt_row_ptr = block_table_ptr + pid_b * stride_btb
+        kv_h_ptr = kv_sub_ptr + pid_kv * stride_ch
         for tile_idx in range(tile_lo, tile_hi):
             pos, valid, sub_off0, sub_base, blk_ok = _quant_tile_meta(
                 tile_idx,
@@ -10122,16 +10154,12 @@ if HAVE_TRITON:
                 start_all,
                 quant_end,
                 has_seq_sink,
-                block_table_ptr,
-                kv_sub_ptr,
-                pid_b,
-                pid_kv,
+                bt_row_ptr,
+                kv_h_ptr,
                 max_bt_cols,
                 num_kv_blks,
-                stride_btb,
                 stride_cb,
                 stride_cs,
-                stride_ch,
                 TILE_T,
                 BLOCK_SIZE,
                 SUB_BLK,
@@ -10322,13 +10350,23 @@ if HAVE_TRITON:
             acc += tl.where(pgs > 0.0, pgs * v_mu[None, :], 0.0)
 
         inv_l = (1.0 / tl.maximum(l_i, 1e-12))[:, None]
-        mo_base = (
-            mid_o_ptr
-            + pid_b * stride_mob
-            + q_step[:, None] * stride_moq
-            + q_heads[:, None] * stride_moh
-            + pid_s * stride_mos
-        )
+        if SINGLE_M_TILE and (not WRITE_LSE):
+            mo_base = mid_o_ptr + pid_b * stride_mob + q_heads[:, None] * stride_moh
+        elif SINGLE_M_TILE:
+            mo_base = (
+                mid_o_ptr
+                + pid_b * stride_mob
+                + q_heads[:, None] * stride_moh
+                + pid_s * stride_mos
+            )
+        else:
+            mo_base = (
+                mid_o_ptr
+                + pid_b * stride_mob
+                + q_step.to(tl.int64)[:, None] * stride_moq
+                + q_heads[:, None] * stride_moh
+                + pid_s * stride_mos
+            )
         tl.store(
             mo_base + offs_d[None, :],
             _cast_out_clamped(acc * inv_l, mid_o_ptr.dtype.element_ty),
@@ -10338,7 +10376,7 @@ if HAVE_TRITON:
             tl.store(
                 mid_lse_ptr
                 + pid_b * stride_lb
-                + q_step * stride_lq
+                + q_step.to(tl.int64) * stride_lq
                 + q_heads * stride_lh
                 + pid_s,
                 tl.where(
@@ -14695,7 +14733,7 @@ def _launch_splitk(
     elif (not is_xpu) and sm_major >= 9 and smem_optin >= 163840:
         kernel_extra["num_stages"] = 3
     elif (not is_xpu) and smem_optin < 163840 and (
-        D >= 256 or (not is_sym_fast) or preset.k_bits == 5 or block_m >= 32
+        D >= 256 or (not is_sym_fast) or block_m >= 32
     ):
         kernel_extra["num_stages"] = 2
     kernel_extra.update(_rocm_triton_extra(q_rot.device))

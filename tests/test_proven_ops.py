@@ -1148,3 +1148,43 @@ def test_304_p1_tail_absorbed_rv_nan_inf_fp16_overflow_sanitized(dev_str: str, t
     else:
         assert v_slot1[0, 2].item() == pytest.approx(70000.0, rel=2e-2)
         assert sv2[0, 1, 0, 2].item() == pytest.approx(70000.0, rel=2e-2)
+
+
+@pytest.mark.skipif(not HAS_TRITON_CUDA, reason="requires CUDA + Triton")
+def test_316_p0_decode_occupancy_5b5b_num_stages3_and_4b4b_128regs():
+    """Lock compiler occupancy invariants on D=128:
+    - giga_5b5b keeps num_stages=3, n_spills==0, n_regs<=168 (>=3 CTAs/SM)
+    - giga_4b4b split-K keeps num_stages=3, n_spills==0, n_regs<=128 (4 CTAs/SM)
+    """
+    dev = torch.device("cuda")
+    Hq, Hk, D, bs = 16, 8, 128, 64
+    L = 16384
+    nb = L // bs
+    bt = torch.arange(nb, device=dev, dtype=torch.int32).view(1, nb)
+    sl = torch.full((1,), L, device=dev, dtype=torch.int32)
+    sk = torch.randn((1, 4, Hk, D), device=dev, dtype=torch.bfloat16)
+    sv = torch.randn((1, 4, Hk, D), device=dev, dtype=torch.bfloat16)
+    b2s = torch.full((nb + 1,), -1, device=dev, dtype=torch.int32)
+    b2s[0] = 0
+    q = torch.randn((1, Hq, D), device=dev, dtype=torch.bfloat16)
+    R = torch.eye(D, device=dev, dtype=torch.float32)
+
+    for preset_name, max_regs in (("giga_5b5b", 168), ("giga_4b4b", 128)):
+        p = vo.get_manifold_preset(preset_name)
+        kv = torch.zeros((nb + 1, bs, Hk, vo.slot_size(D, p, block_size=bs)), device=dev, dtype=torch.uint8)
+        vo._manifold_paged_decode_splitk_kernel.device_caches.clear()
+        out = vo.manifold_paged_decode_attention(
+            q, kv, bt, sl, R, p, scale=D**-0.5, max_seq_len=L,
+            exact_sink_k=sk, exact_sink_v=sv, blk_to_sink=b2s,
+        )
+        assert torch.isfinite(out).all()
+        compiled = [
+            c
+            for ct in vo._manifold_paged_decode_splitk_kernel.device_caches.values()
+            for c in (ct[0] if isinstance(ct, tuple) else ct).values()
+        ]
+        assert compiled, f"No compiled decode kernel found for {preset_name}"
+        c = compiled[-1]
+        assert c.metadata.num_stages >= 3, f"{preset_name} regressed to num_stages={c.metadata.num_stages}"
+        assert c.n_spills == 0, f"{preset_name} spilled {c.n_spills} bytes"
+        assert c.n_regs <= max_regs, f"{preset_name} regressed to n_regs={c.n_regs} > {max_regs}"
