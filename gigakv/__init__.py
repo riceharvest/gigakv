@@ -23,7 +23,13 @@ except :mod:`gigakv.vllm_backend`, which degrades to `HAVE_VLLM = False`.
 """
 from __future__ import annotations
 
+import os
 from typing import Any, Dict
+
+# Work around Intel Battlemage/Arc IGC `EmitPass::emitInsert` SIGFPE on <N x i1>
+# vectorized selects (must be set before `libigc` initializes on XPU hosts;
+# harmless no-op on NVIDIA/ROCm/CPU and respects explicit user overrides).
+os.environ.setdefault("IGC_VectorizerAllowSelect", "0")
 
 from .layout import PRESETS, GigaKVConfig, ManifoldKVConfig, get_preset as _get_preset
 

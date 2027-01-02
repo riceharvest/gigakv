@@ -1837,6 +1837,7 @@ def test_wave4_vllm_backend_and_codec_proofs(monkeypatch):
     # 3. codec.platform_fp8_dtype mocked ROCm gfx942 -> (float8_e4m3fnuz, 240.0) (#264 P0-2)
     if hasattr(torch, "float8_e4m3fnuz"):
         monkeypatch.setattr(codec.torch.version, "hip", "6.2.0", raising=False)
+        monkeypatch.setattr(codec.torch.cuda, "is_available", lambda: True)
         monkeypatch.setattr(
             codec.torch.cuda,
             "get_device_properties",
@@ -3956,3 +3957,116 @@ def test_wave14_codec_nonfp64_omega_and_plugin_draft_weight_update_proofs(monkey
     wk._weight_update_is_draft = True
     assert wk.finish_weight_update() == "ok"
     assert refreshed == [draft_lm]
+
+
+def test_b70_xpu_validate_configuration_kwargs_and_igc_env(monkeypatch):
+    """Prove XPU `_validate_xpu_manifold_config` unpacks vLLM's kwargs `validate_configuration`
+    (rejecting non-empty `invalid_reasons` lists, accepting `[]`, and supporting single-arg
+    `-> False`), and that XPU registration sets `IGC_VectorizerAllowSelect=0` without
+    overwriting an explicit user value."""
+    monkeypatch.delenv("IGC_VectorizerAllowSelect", raising=False)
+
+    # Build a fake vLLM XPUPlatform + AttentionBackendEnum + MANIFOLD_BACKEND_CLASSES
+    class _FakeEnum:
+        _vals: dict = {}
+
+        def __init__(self, name: str, path: str):
+            self.name = name
+            self._path = path
+
+        def get_path(self) -> str:
+            return self._path
+
+        @classmethod
+        def register(cls, name: str, path: str):
+            obj = cls(name, path)
+            cls._vals[name] = obj
+            return obj
+
+        @classmethod
+        def values(cls):
+            return list(cls._vals.values())
+
+    reg_mod = types.ModuleType("vllm.v1.attention.backends.registry")
+    reg_mod.AttentionBackendEnum = _FakeEnum
+
+    xpu_mod = types.ModuleType("vllm.platforms.xpu")
+    orig_calls: list = []
+
+    class _FakeXPUPlatform:
+        @classmethod
+        def get_attn_backend_cls(cls, selected_backend, attn_selector_config, *a, **kw):
+            orig_calls.append(getattr(attn_selector_config, "kv_cache_dtype", None))
+            return "vllm.v1.attention.backends.flash_attn.FlashAttentionBackend"
+
+    xpu_mod.XPUPlatform = _FakeXPUPlatform
+
+    plats_mod = types.ModuleType("vllm.platforms")
+    plats_mod.current_platform = types.SimpleNamespace(
+        is_cuda=lambda: False, is_rocm=lambda: False, is_xpu=lambda: True
+    )
+
+    val_calls: list = []
+
+    class _MockBackendKwargs:
+        @classmethod
+        def validate_configuration(
+            cls,
+            head_size: int,
+            dtype: torch.dtype,
+            kv_cache_dtype: str,
+            block_size: int | None,
+            device_capability=None,
+        ) -> list[str]:
+            val_calls.append((head_size, dtype, kv_cache_dtype, block_size, device_capability))
+            if head_size == 128 and block_size == 64:
+                return []
+            return ["unsupported block_size"]
+
+    class _MockBackendSingleArg:
+        @classmethod
+        def validate_configuration(cls, attn_selector_config) -> bool:
+            return getattr(attn_selector_config, "block_size", 0) == 64
+
+    vab_mod = types.ModuleType("gigakv.vllm_attn_backend")
+    vab_mod.MANIFOLD_BACKEND_CLASSES = {
+        "giga_5b5b": _MockBackendKwargs,
+        "giga_4b4b": _MockBackendSingleArg,
+    }
+    for k in plugin._ALL_BACKEND_ENUM_MAP:
+        vab_mod.MANIFOLD_BACKEND_CLASSES.setdefault(k, _MockBackendKwargs)
+
+    monkeypatch.setitem(sys.modules, "vllm.v1.attention.backends.registry", reg_mod)
+    monkeypatch.setitem(sys.modules, "vllm.platforms.xpu", xpu_mod)
+    monkeypatch.setitem(sys.modules, "vllm.platforms", plats_mod)
+    monkeypatch.setitem(sys.modules, "gigakv.vllm_attn_backend", vab_mod)
+    monkeypatch.setattr(plugin, "_install_metadata_builder_dtype_hook", lambda: None)
+    monkeypatch.setattr(plugin, "_install_non_causal_drafter_hooks", lambda: None)
+    monkeypatch.setattr(plugin, "_install_attention_layer_fallback_hook", lambda: None)
+
+    plugin._install_vllm_backend_and_hooks()
+    assert os.environ.get("IGC_VectorizerAllowSelect") == "0"
+
+    # 1. Valid kwargs config -> routes to GigaKV backend
+    cfg_ok = types.SimpleNamespace(
+        head_size=128, dtype=torch.bfloat16, kv_cache_dtype="giga_5b5b", block_size=64
+    )
+    res_ok = _FakeXPUPlatform.get_attn_backend_cls(None, cfg_ok)
+    assert "Giga5B5B" in res_ok or "giga" in res_ok.lower() or "manifold" in res_ok.lower()
+    assert len(val_calls) == 1 and val_calls[0][4] is None
+
+    # 2. Invalid kwargs config (returns non-empty invalid_reasons list) -> falls back to FlashAttn
+    cfg_bad = types.SimpleNamespace(
+        head_size=128, dtype=torch.bfloat16, kv_cache_dtype="giga_5b5b", block_size=32
+    )
+    res_bad = _FakeXPUPlatform.get_attn_backend_cls(None, cfg_bad)
+    assert res_bad.endswith("FlashAttentionBackend")
+    assert orig_calls[-1] == "auto"
+
+    # 3. Single-arg validate_configuration returning False -> falls back to FlashAttn
+    cfg_single_bad = types.SimpleNamespace(
+        head_size=128, dtype=torch.bfloat16, kv_cache_dtype="giga_4b4b", block_size=32
+    )
+    res_sbad = _FakeXPUPlatform.get_attn_backend_cls(None, cfg_single_bad)
+    assert res_sbad.endswith("FlashAttentionBackend")
+

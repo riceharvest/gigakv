@@ -1757,8 +1757,42 @@ def _is_rocm_hip() -> bool:
     return bool(getattr(torch.version, "hip", None))
 
 
+def _ensure_triton_driver_for_device(device: torch.device) -> None:
+    """Apply Intel IGC select-vectorizer workaround and resolve dual-GPU Triton driver."""
+    if not HAVE_TRITON:
+        return
+    if device.type == "xpu":
+        os.environ.setdefault("IGC_VectorizerAllowSelect", "0")
+    try:
+        drv = triton.runtime.driver
+        if getattr(drv, "_active", None) is not None:
+            return
+        try:
+            _ = drv.active
+            return
+        except RuntimeError as exc:
+            if "active drivers" not in str(exc):
+                raise
+        if device.type == "xpu":
+            from triton.backends.intel.driver import XPUDriver
+
+            drv.set_active(XPUDriver())
+        elif device.type == "cuda":
+            if _is_rocm_hip():
+                from triton.backends.amd.driver import HIPDriver
+
+                drv.set_active(HIPDriver())
+            else:
+                from triton.backends.nvidia.driver import CudaDriver
+
+                drv.set_active(CudaDriver())
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _device_ctx(device: torch.device):
     """Switch active CUDA/XPU device context only when ``device.index`` differs."""
+    _ensure_triton_driver_for_device(device)
     if device.type == "cuda" and device.index is not None:
         try:
             if int(torch.cuda.current_device()) != int(device.index):

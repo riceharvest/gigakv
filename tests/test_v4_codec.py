@@ -31,6 +31,12 @@ import torch
 
 from manifold_kv import codec, kernels, kernels_hopper, lattice, layout
 
+_GPU_DEV = torch.device(
+    "cuda"
+    if torch.cuda.is_available()
+    else ("xpu" if (hasattr(torch, "xpu") and torch.xpu.is_available()) else "cpu")
+)
+
 
 def _apply_rope_pair(x: torch.Tensor, positions: torch.Tensor, rotary_dim: int, base: float = 10000.0, is_neox_style: bool = True) -> torch.Tensor:
     """Exact FP64-angle RoPE helper for test fixture generation (supports pos >= 900_000)."""
@@ -220,7 +226,8 @@ def test_asymmetric_4b_s4d2b_encode_decode_and_triton_parity():
     out_pt = kernels.decode_manifold_v2_torch(q_rot, kv_sub, bt, sl, cfg, rv_t=R.T, out_dtype=torch.float32)
     if kernels.triton_usable():
         out_tr = kernels.decode_manifold_v2(
-            q_rot.cuda(), kv_sub.cuda(), bt.cuda(), sl.cuda(), cfg, rv_t=R.T.cuda(), out_dtype=torch.float32
+            q_rot.to(_GPU_DEV), kv_sub.to(_GPU_DEV), bt.to(_GPU_DEV), sl.to(_GPU_DEV), cfg,
+            rv_t=R.T.to(_GPU_DEV), out_dtype=torch.float32,
         ).cpu()
         assert torch.allclose(out_tr, out_pt, atol=2e-3, rtol=2e-3)
 
@@ -334,8 +341,8 @@ def test_dual_band_phase_recurrence_zero_drift_at_pos_900k_and_triton_parity():
 
     if kernels.triton_usable():
         out_tr = kernels.decode_manifold_dual_band(
-            q_rot_b.cuda(), q_pr_b.cuda(), wire.cuda(), bt.cuda(), sl.cuda(), carrier, cfg,
-            pos_offsets=poff.cuda(), rv_t=R.T.cuda(), out_dtype=torch.float32,
+            q_rot_b.to(_GPU_DEV), q_pr_b.to(_GPU_DEV), wire.to(_GPU_DEV), bt.to(_GPU_DEV), sl.to(_GPU_DEV),
+            carrier, cfg, pos_offsets=poff.to(_GPU_DEV), rv_t=R.T.to(_GPU_DEV), out_dtype=torch.float32,
         ).cpu()
         assert torch.isfinite(out_tr).all()
         assert torch.allclose(out_tr, out_pt, atol=5e-3, rtol=5e-3), (
@@ -481,8 +488,8 @@ def test_causal_anchor_page_p16_amortization_multiturn_apc_and_triton_parity():
     )
     if kernels.triton_usable():
         out_tr = kernels.decode_manifold_causal_anchor(
-            q_rot.cuda(), kv_pages.cuda(), dc_slab.cuda(), bt.cuda(), sl.cuda(), acfg,
-            rv_t=R.T.cuda(), out_dtype=torch.float32,
+            q_rot.to(_GPU_DEV), kv_pages.to(_GPU_DEV), dc_slab.to(_GPU_DEV), bt.to(_GPU_DEV), sl.to(_GPU_DEV),
+            acfg, rv_t=R.T.to(_GPU_DEV), out_dtype=torch.float32,
         ).cpu()
         assert torch.allclose(out_tr, out_pt, atol=2e-3, rtol=2e-3)
 
@@ -738,17 +745,17 @@ def test_interleaved_rope_dual_band_and_cs_pp_and_s4d_2b2b_triton():
     )
     if kernels.triton_usable():
         out_tr = kernels.decode_manifold_dual_band(
-            q_rot.cuda(), q_post.cuda(), wire.cuda(), bt.cuda(), sl.cuda(), carrier, cfg,
-            pos_offsets=poff.cuda(), rv_t=R.T.cuda(), out_dtype=torch.float32,
+            q_rot.to(_GPU_DEV), q_post.to(_GPU_DEV), wire.to(_GPU_DEV), bt.to(_GPU_DEV), sl.to(_GPU_DEV),
+            carrier, cfg, pos_offsets=poff.to(_GPU_DEV), rv_t=R.T.to(_GPU_DEV), out_dtype=torch.float32,
         ).cpu()
         assert torch.allclose(out_tr, out_pt, atol=5e-3, rtol=5e-3)
         # Empty B=0 batch safety in Triton path
         out_empty = kernels.decode_manifold_dual_band(
-            torch.empty((0, H_kv * G, D), device="cuda"),
-            torch.empty((0, H_kv * G, D), device="cuda"),
-            wire.cuda(),
-            torch.empty((0, 1), dtype=torch.int32, device="cuda"),
-            torch.empty((0,), dtype=torch.int32, device="cuda"),
+            torch.empty((0, H_kv * G, D), device=_GPU_DEV),
+            torch.empty((0, H_kv * G, D), device=_GPU_DEV),
+            wire.to(_GPU_DEV),
+            torch.empty((0, 1), dtype=torch.int32, device=_GPU_DEV),
+            torch.empty((0,), dtype=torch.int32, device=_GPU_DEV),
             carrier, cfg,
         )
         assert out_empty.shape == (0, H_kv * G, D)

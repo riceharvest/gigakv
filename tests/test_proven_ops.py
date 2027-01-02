@@ -3350,5 +3350,124 @@ def test_544_p1_dual_band_addback_non_fp64_no_fp64_transfer_and_pos900k_parity(
     assert torch.allclose(out_1d.cpu(), ref_1d, atol=1e-4, rtol=1e-4)
 
 
+def test_b70_xpu_triton_driver_igc_and_a770_dtype_guards(monkeypatch):
+    """Prove Intel XPU fixes:
+    1) `_ensure_triton_driver_for_device(xpu)` sets `IGC_VectorizerAllowSelect=0`
+       without overwriting an explicit user value, and resolves dual-driver
+       `RuntimeError: 2 active drivers` on hybrid NVIDIA+Intel hosts.
+    2) `_default_16bit_dtype` returns FP16 on Arc A770 and BF16 on Arc Pro B70.
+    """
+    monkeypatch.delenv("IGC_VectorizerAllowSelect", raising=False)
+    selected: list = []
+
+    class _FakeDrv:
+        _active = None
+
+        @property
+        def active(self):
+            raise RuntimeError("2 active drivers ([XPUDriver, CudaDriver]).")
+
+        def set_active(self, drv):
+            self._active = drv
+            selected.append(type(drv).__name__)
+
+    class _FakeXPUDriver:
+        pass
+
+    if vo.HAVE_TRITON:
+        import sys
+        import types
+
+        fake_drv = _FakeDrv()
+        monkeypatch.setattr(vo.triton.runtime, "driver", fake_drv, raising=False)
+        intel_mod = types.ModuleType("triton.backends.intel.driver")
+        intel_mod.XPUDriver = _FakeXPUDriver
+        monkeypatch.setitem(sys.modules, "triton.backends.intel.driver", intel_mod)
+        vo._ensure_triton_driver_for_device(torch.device("xpu:0"))
+        assert os.environ.get("IGC_VectorizerAllowSelect") == "0"
+        assert selected == ["_FakeXPUDriver"]
+
+    # Explicit user override is preserved
+    monkeypatch.setenv("IGC_VectorizerAllowSelect", "1")
+    vo._ensure_triton_driver_for_device(torch.device("xpu:0"))
+    assert os.environ.get("IGC_VectorizerAllowSelect") == "1"
+
+    # A770 -> FP16, Arc Pro B70 -> BF16
+    import types
+
+    vo._DEFAULT_16BIT_CACHE.clear()
+    fake_xpu = types.SimpleNamespace(
+        is_available=lambda: True,
+        current_device=lambda: 0,
+        is_bf16_supported=lambda: True,
+        get_device_name=lambda _idx: "Intel(R) Arc(TM) A770 Graphics",
+    )
+    monkeypatch.setattr(torch, "xpu", fake_xpu, raising=False)
+    assert vo._default_16bit_dtype(torch.device("xpu:0")) == torch.float16
+    vo._DEFAULT_16BIT_CACHE.clear()
+    fake_xpu.get_device_name = lambda _idx: "Intel(R) Arc(TM) Pro B70 Graphics"
+    assert vo._default_16bit_dtype(torch.device("xpu:0")) == torch.bfloat16
+    vo._DEFAULT_16BIT_CACHE.clear()
+
+
+@pytest.mark.skipif(
+    not (vo.HAVE_TRITON and hasattr(torch, "xpu") and torch.xpu.is_available()),
+    reason="requires Intel XPU + Triton",
+)
+def test_b70_xpu_real_silicon_end_to_end_kernels():
+    """Live Intel XPU silicon proof: store, decode (5b5b/4b4b/4b2b/2b2b/s4d_2b2b),
+    compressed prefill, batched verify, and P=16 Anchor-Page execute with zero config."""
+    dev = torch.device("xpu:0")
+    D, Hq, Hk, bs, sl = 128, 8, 2, 64, 192
+    R = vo.build_rht_matrix(D, seed=19, device=dev)
+    k = torch.randn((sl, Hk, D), device=dev, dtype=torch.bfloat16)
+    v = torch.randn((sl, Hk, D), device=dev, dtype=torch.bfloat16)
+    q = torch.randn((1, Hq, D), device=dev, dtype=torch.bfloat16)
+    bt = torch.arange(1, 5, device=dev, dtype=torch.int32).unsqueeze(0)
+    slots = torch.tensor([(1 + i // bs) * bs + (i % bs) for i in range(sl)], device=dev, dtype=torch.int64)
+    sl_t = torch.tensor([sl], device=dev, dtype=torch.int32)
+    ref_k = k.float().repeat_interleave(Hq // Hk, dim=1)
+    ref_v = v.float().repeat_interleave(Hq // Hk, dim=1)
+    w = torch.softmax(torch.einsum("hd,thd->ht", q[0].float(), ref_k) * (D ** -0.5), dim=-1)
+    ref_out = torch.einsum("ht,thd->hd", w, ref_v)
+
+    for pname, min_cos in (
+        ("giga_5b5b", 0.995),
+        ("giga_4b4b", 0.985),
+        ("giga_4b2b", 0.92),
+        ("giga_2b2b", 0.85),
+        ("giga_s4d_2b2b", 0.88),
+    ):
+        p = vo.get_manifold_preset(pname)
+        ss = vo.slot_size(D, p, block_size=bs)
+        kv = torch.zeros((8, bs, Hk, ss), device=dev, dtype=torch.uint8)
+        vo.manifold_store(k, v, kv, slots, R, p)
+        out = vo.manifold_paged_decode_attention(q, kv, bt, sl_t, R, p, D ** -0.5)
+        torch.xpu.synchronize()
+        assert torch.isfinite(out).all(), f"non-finite decode on XPU for {pname}"
+        cos = torch.nn.functional.cosine_similarity(
+            out[0].float().flatten(), ref_out.flatten(), dim=0
+        ).item()
+        assert cos >= min_cos, f"XPU {pname} cos={cos:.5f} < {min_cos}"
+
+    # Compressed prefill + non-causal batched verify on 5b5b
+    p5 = vo.get_manifold_preset("giga_5b5b")
+    kv5 = torch.zeros((8, bs, Hk, vo.slot_size(D, p5, block_size=bs)), device=dev, dtype=torch.uint8)
+    vo.manifold_store(k, v, kv5, slots, R, p5)
+    out_pf = vo.manifold_paged_compressed_prefill_attention(
+        torch.randn((32, Hq, D), device=dev, dtype=torch.bfloat16),
+        torch.randn((32, Hk, D), device=dev, dtype=torch.bfloat16),
+        torch.randn((32, Hk, D), device=dev, dtype=torch.bfloat16),
+        kv5, bt[0], sl + 32, R, p5, D ** -0.5,
+    )
+    out_ver = vo.manifold_paged_batched_verify_attention(
+        torch.randn((1, 4, Hq, D), device=dev, dtype=torch.bfloat16),
+        kv5, bt, sl_t, R, p5, D ** -0.5, causal=False,
+    )
+    torch.xpu.synchronize()
+    assert torch.isfinite(out_pf).all() and torch.isfinite(out_ver).all()
+
+
+
 
 

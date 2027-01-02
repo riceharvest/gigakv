@@ -374,6 +374,49 @@ def _sanitize_tail_cast(x: torch.Tensor, target_dtype: torch.dtype) -> torch.Ten
 _NULL_CTX = contextlib.nullcontext()
 
 
+def _ensure_triton_driver_for_device(dev: torch.device) -> None:
+    """Ensure Intel XPU IGC workaround & Triton active driver match `dev.type`.
+
+    1. On Intel XPU (Battlemage/Arc IGC), `libigc.so` auto-vectorizer packs 8 scalar
+       `i1` predicates into `<8 x i1>` for `select <8 x i1>`, which divides by
+       `sizeof(i1) == 0` (`SIGFPE` / `ZE_RESULT_ERROR_MODULE_BUILD_FAILURE`) in
+       `IGC::EmitPass::emitInsert`. Disabling only `VectorizerAllowSelect` keeps full
+       `-O2` optimization and non-select vectorization intact.
+    2. On hybrid multi-vendor workstations (e.g. NVIDIA + Intel Arc B70), Triton's
+       default driver discovery raises `RuntimeError: 2 active drivers`; lazily bind
+       the matching driver for `dev.type` only when `_active` is unset.
+    """
+    if not HAVE_TRITON:
+        return
+    if dev.type == "xpu":
+        os.environ.setdefault("IGC_VectorizerAllowSelect", "0")
+    try:
+        drv = triton.runtime.driver
+        if getattr(drv, "_active", None) is not None:
+            return
+        try:
+            _ = drv.active
+            return
+        except RuntimeError as exc:
+            if "active drivers" not in str(exc):
+                raise
+        if dev.type == "xpu":
+            from triton.backends.intel.driver import XPUDriver
+
+            drv.set_active(XPUDriver())
+        elif dev.type == "cuda":
+            if _is_rocm_hip():
+                from triton.backends.amd.driver import HIPDriver
+
+                drv.set_active(HIPDriver())
+            else:
+                from triton.backends.nvidia.driver import CudaDriver
+
+                drv.set_active(CudaDriver())
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _device_ctx(device: torch.device | str) -> contextlib.AbstractContextManager[object]:
     """Return a zero-overhead device context manager for Triton kernel launches
     when `device` differs from the active CUDA/XPU current device."""
@@ -381,6 +424,7 @@ def _device_ctx(device: torch.device | str) -> contextlib.AbstractContextManager
         dev = device
     else:
         dev = _canon_device(device)
+    _ensure_triton_driver_for_device(dev)
     if dev.type == "cuda":
         idx = dev.index
         if idx is not None and idx != torch.cuda.current_device():
@@ -568,6 +612,13 @@ def _default_16bit_dtype(device: torch.device | str) -> torch.dtype:
             if callable(fn):
                 try:
                     if not fn():
+                        dt = torch.float16
+                except Exception:
+                    pass
+            if dt == torch.bfloat16:
+                try:
+                    # Client Arc A770 has known BF16 accuracy issues (mirrors vLLM XPUPlatform)
+                    if "a770" in str(xpu_mod.get_device_name(idx)).lower():
                         dt = torch.float16
                 except Exception:
                     pass
@@ -15689,12 +15740,11 @@ def _launch_splitk(
     elif (
         is_sym_fast
         and preset.k_bits in (4, 5)
-        and (not is_xpu)
         and _default_16bit_dtype(q_rot.device) == torch.bfloat16
     ):
-        # Native BF16 Tensor-Core path on sm_80+/CDNA3+: full FP32 exponent range
-        # [1e-38, 3e38] eliminates both cross-head Q skew (1e10x) and subnormal
-        # p*v_sc flush-to-zero (1e-11) with zero extra live scale registers.
+        # Native BF16 Tensor-Core / XMX DPAS path on sm_80+/CDNA3+/Battlemage XPU:
+        # full FP32 exponent range [1e-38, 3e38] eliminates both cross-head Q skew
+        # (1e10x) and subnormal p*v_sc flush-to-zero (1e-11) with zero extra scale regs.
         cb_k = _get_cb_bf16(preset.k_bits, q_rot.device)
         cb_v = cb_k
     else:

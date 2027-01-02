@@ -74,7 +74,31 @@ def _peak_rss_mb() -> float:
 def _peak_vram_mb(device: torch.device) -> float:
     if device.type == "cuda":
         return torch.cuda.max_memory_allocated(device) / (1024.0 * 1024.0)
+    if device.type == "xpu" and hasattr(torch, "xpu"):
+        return torch.xpu.max_memory_allocated(device) / (1024.0 * 1024.0)
     return 0.0
+
+
+def _dev_sync(device: torch.device) -> None:
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    elif device.type == "xpu" and hasattr(torch, "xpu"):
+        torch.xpu.synchronize()
+
+
+def _dev_empty_cache(device: torch.device) -> None:
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+    elif device.type == "xpu" and hasattr(torch, "xpu"):
+        torch.xpu.empty_cache()
+
+
+def _dev_name(device: torch.device) -> str:
+    if device.type == "cuda":
+        return torch.cuda.get_device_name(device)
+    if device.type == "xpu" and hasattr(torch, "xpu"):
+        return torch.xpu.get_device_name(device)
+    return str(device)
 
 
 def _kl_from_log_probs(log_p_ref: torch.Tensor, log_p_cand: torch.Tensor) -> float:
@@ -792,7 +816,7 @@ def run_fp32_exact_rv_absorption_check(
         layer0_unabs, layer0_abs, kv_u, sk_u, sv_u, b2s_u, bt_u,
         logits_u_chunks, logits_a_chunks, dec_lu_chunks, dec_la_chunks, lp_u, lp_a,
     )
-    torch.cuda.empty_cache()
+    _dev_empty_cache(device)
     return {
         "layers_absorbed": n_abs,
         "v_proj_max_abs_diff": v_proj_max_abs_diff,
@@ -883,9 +907,10 @@ def bench_attn_decode_kernel_28layers_interleaved(
             arm_caches[name] = (preset, kv_cache, is_abs)
         del k_chunk, v_chunk
 
-        # Warmup eager then capture a 10-call CUDAGraph per arm (eliminates eager Python host jitter)
-        graphs: dict[str, torch.cuda.CUDAGraph] = {}
+        # Warmup eager then capture a 10-call CUDAGraph per arm on CUDA (or eager timed rounds on XPU)
+        graphs: dict[str, Any] = {}
         cg_inner = 10
+        use_cg = device.type == "cuda"
         for name, _, _ in configs:
             preset, kv_cache, is_abs = arm_caches[name]
             for _ in range(warmup):
@@ -904,44 +929,69 @@ def bench_attn_decode_kernel_28layers_interleaved(
                     blk_to_sink=b2s,
                     absorbed_rv=is_abs,
                 )
-            torch.cuda.synchronize(device)
-            cg = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(cg):
-                for _ in range(cg_inner):
-                    ops.manifold_paged_decode_attention(
-                        query=q,
-                        kv_cache=kv_cache,
-                        block_table=bt,
-                        seq_lens=sl,
-                        R_mat=R_mat,
-                        preset=preset,
-                        scale=scale,
-                        out=out,
-                        max_seq_len=ctx_len,
-                        exact_sink_k=sink_k,
-                        exact_sink_v=sink_v,
-                        blk_to_sink=b2s,
-                        absorbed_rv=is_abs,
-                    )
-            for _ in range(3):
-                cg.replay()
-            graphs[name] = cg
-        torch.cuda.synchronize(device)
+            _dev_sync(device)
+            if use_cg:
+                cg = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(cg):
+                    for _ in range(cg_inner):
+                        ops.manifold_paged_decode_attention(
+                            query=q,
+                            kv_cache=kv_cache,
+                            block_table=bt,
+                            seq_lens=sl,
+                            R_mat=R_mat,
+                            preset=preset,
+                            scale=scale,
+                            out=out,
+                            max_seq_len=ctx_len,
+                            exact_sink_k=sink_k,
+                            exact_sink_v=sink_v,
+                            blk_to_sink=b2s,
+                            absorbed_rv=is_abs,
+                        )
+                for _ in range(3):
+                    cg.replay()
+                graphs[name] = cg
+        _dev_sync(device)
 
-        # Interleaved CUDAGraph replay rounds -> median eliminates thermal/boost bias
+        # Interleaved replay rounds -> median eliminates thermal/boost bias
         n_replays = max(3, iters // cg_inner)
         samples: dict[str, list[float]] = {name: [] for name, _, _ in configs}
         for _ in range(rounds):
             for name, _, _ in configs:
-                cg = graphs[name]
-                ev0 = torch.cuda.Event(enable_timing=True)
-                ev1 = torch.cuda.Event(enable_timing=True)
-                ev0.record()
-                for _ in range(n_replays):
-                    cg.replay()
-                ev1.record()
-                torch.cuda.synchronize(device)
-                ms_per_layer = ev0.elapsed_time(ev1) / float(n_replays * cg_inner)
+                if use_cg:
+                    cg = graphs[name]
+                    ev0 = torch.cuda.Event(enable_timing=True)
+                    ev1 = torch.cuda.Event(enable_timing=True)
+                    ev0.record()
+                    for _ in range(n_replays):
+                        cg.replay()
+                    ev1.record()
+                    _dev_sync(device)
+                    ms_per_layer = ev0.elapsed_time(ev1) / float(n_replays * cg_inner)
+                else:
+                    preset, kv_cache, is_abs = arm_caches[name]
+                    n_eager = max(10, iters // 2)
+                    _dev_sync(device)
+                    t_s = time.perf_counter()
+                    for _ in range(n_eager):
+                        ops.manifold_paged_decode_attention(
+                            query=q,
+                            kv_cache=kv_cache,
+                            block_table=bt,
+                            seq_lens=sl,
+                            R_mat=R_mat,
+                            preset=preset,
+                            scale=scale,
+                            out=out,
+                            max_seq_len=ctx_len,
+                            exact_sink_k=sink_k,
+                            exact_sink_v=sink_v,
+                            blk_to_sink=b2s,
+                            absorbed_rv=is_abs,
+                        )
+                    _dev_sync(device)
+                    ms_per_layer = ((time.perf_counter() - t_s) * 1000.0) / float(n_eager)
                 samples[name].append(ms_per_layer * runner.num_layers)
 
         for name, _, _ in configs:
@@ -951,7 +1001,7 @@ def bench_attn_decode_kernel_28layers_interleaved(
         graphs.clear()
         arm_caches.clear()
         del bt, sl, sink_k, sink_v, b2s, q, out
-        torch.cuda.empty_cache()
+        _dev_empty_cache(device)
 
     return out_map
 
@@ -1083,17 +1133,25 @@ def evaluate_preset(
         for _ in range(8):
             logits = runner.forward_last_logits(tok)
             tok = torch.argmax(logits, dim=-1, keepdim=True)
-        torch.cuda.synchronize(device)
-        ev0 = torch.cuda.Event(enable_timing=True)
-        ev1 = torch.cuda.Event(enable_timing=True)
+        _dev_sync(device)
         n_timed = 24
-        ev0.record()
-        for _ in range(n_timed):
-            logits = runner.forward_last_logits(tok)
-            tok = torch.argmax(logits, dim=-1, keepdim=True)
-        ev1.record()
-        torch.cuda.synchronize(device)
-        e2e_decode_ms = round(ev0.elapsed_time(ev1) / n_timed, 4)
+        if device.type == "cuda":
+            ev0 = torch.cuda.Event(enable_timing=True)
+            ev1 = torch.cuda.Event(enable_timing=True)
+            ev0.record()
+            for _ in range(n_timed):
+                logits = runner.forward_last_logits(tok)
+                tok = torch.argmax(logits, dim=-1, keepdim=True)
+            ev1.record()
+            _dev_sync(device)
+            e2e_decode_ms = round(ev0.elapsed_time(ev1) / n_timed, 4)
+        else:
+            t_s = time.perf_counter()
+            for _ in range(n_timed):
+                logits = runner.forward_last_logits(tok)
+                tok = torch.argmax(logits, dim=-1, keepdim=True)
+            _dev_sync(device)
+            e2e_decode_ms = round(((time.perf_counter() - t_s) * 1000.0) / n_timed, 4)
 
     needle_result: dict[str, Any] = {
         "prompt_tokens": needle_prompt_len,
@@ -1135,7 +1193,7 @@ def evaluate_preset(
 
     # Free per-run caches immediately to keep peak VRAM low
     runner.layer_states.clear()
-    torch.cuda.empty_cache()
+    _dev_empty_cache(device)
 
     return {"multiturn": mt_result, "needle": needle_result}
 
@@ -1252,12 +1310,18 @@ def main() -> int:
 
     t0 = time.time()
     torch.manual_seed(0)
-    if not torch.cuda.is_available():
-        raise RuntimeError("CUDA GPU is required for check_llm_output_regression.py")
-    device = torch.device("cuda", 0)
-    torch.cuda.set_device(device)
-    _ = torch.empty(1, device=device)
-    torch.cuda.reset_peak_memory_stats(device)
+    if torch.cuda.is_available():
+        device = torch.device("cuda", 0)
+        torch.cuda.set_device(device)
+        _ = torch.empty(1, device=device)
+        torch.cuda.reset_peak_memory_stats(device)
+    elif hasattr(torch, "xpu") and torch.xpu.is_available():
+        device = torch.device("xpu", 0)
+        torch.xpu.set_device(device)
+        _ = torch.empty(1, device=device)
+        torch.xpu.reset_peak_memory_stats(device)
+    else:
+        raise RuntimeError("CUDA or Intel XPU GPU is required for check_llm_output_regression.py")
 
     gigakv, vllm_ops = _import_gigakv_ops()
     gigakv_path = Path(gigakv.__file__).resolve().parent
@@ -1388,7 +1452,7 @@ def main() -> int:
         "gigakv_module_dir": str(gigakv_path),
         "gigakv_version": getattr(gigakv, "__version__", "unknown"),
         "repo_git_sha": _git_sha(REPO_ROOT),
-        "gpu": torch.cuda.get_device_name(device),
+        "gpu": _dev_name(device),
         "elapsed_s": elapsed,
         "peak_vram_mb": round(_peak_vram_mb(device), 1),
         "peak_rss_mb": round(_peak_rss_mb(), 1),
@@ -1470,7 +1534,7 @@ def main() -> int:
 
     del model, runner
     gc.collect()
-    torch.cuda.empty_cache()
+    _dev_empty_cache(device)
     return rc
 
 

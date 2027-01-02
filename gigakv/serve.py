@@ -901,6 +901,12 @@ def _launch(argv: List[str], dtype: str) -> int:
     os.environ["GIGAKV_DTYPE"] = dtype
     os.environ[DTYPE_ENV_VAR] = dtype
     os.environ.pop("GIGA_KV", None)
+    if (
+        str(os.environ.get("VLLM_TARGET_DEVICE", "")).strip().lower() == "xpu"
+        or "ZE_AFFINITY_MASK" in os.environ
+        or _probe_xpu_vram_gib() is not None
+    ):
+        os.environ.setdefault("IGC_VectorizerAllowSelect", "0")
     _ensure_ray_env_var_prefixes(os.environ)
 
     # 1. Preferred: call vLLM's CLI in-process so the plugin entry point and any

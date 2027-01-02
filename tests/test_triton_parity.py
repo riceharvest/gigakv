@@ -41,10 +41,19 @@ from manifold_kv import kernels as K  # noqa: E402
 PRESETS = ["manifold_2b2b", "manifold_4b2b", "manifold_4b4b", "manifold_5b5b_fp16"]
 
 CUDA = torch.cuda.is_available()
+XPU = hasattr(torch, "xpu") and torch.xpu.is_available()
+GPU_DEVICE = torch.device("cuda" if CUDA else ("xpu" if XPU else "cpu"))
 TRITON = K.triton_usable()
 needs_triton = pytest.mark.skipif(
-    not TRITON, reason="needs triton + CUDA (module still imports and falls back)"
+    not TRITON, reason="needs triton + CUDA/XPU (module still imports and falls back)"
 )
+
+
+def _gpu_sync() -> None:
+    if GPU_DEVICE.type == "cuda":
+        torch.cuda.synchronize()
+    elif GPU_DEVICE.type == "xpu":
+        torch.xpu.synchronize()
 
 
 # --------------------------------------------------------------------------------------
@@ -439,31 +448,32 @@ def test_apply_rope_single_head_is_identity_at_zero_angle():
 @pytest.mark.parametrize("num_splits", [1, 4])
 def test_triton_decode_matches_torch(preset: str, num_splits: int):
     if not TRITON:
-        pytest.skip("needs triton + CUDA")
+        pytest.skip("needs triton + CUDA/XPU")
     spec, rec, meta, q_cpu, bt_cpu, sl_cpu, rv_cpu = _decode_case(
         preset, Hq=8, Hkv=2, seq_lens=(300, 137), seed=7
     )
     q, bt, sl, rv = (
-        q_cpu.cuda().float().contiguous(),
-        bt_cpu.cuda().int(),
-        sl_cpu.cuda().int(),
-        rv_cpu.cuda().half(),
+        q_cpu.to(GPU_DEVICE).float().contiguous(),
+        bt_cpu.to(GPU_DEVICE).int(),
+        sl_cpu.to(GPU_DEVICE).int(),
+        rv_cpu.to(GPU_DEVICE).half(),
     )
+    rec_g = rec.to(GPU_DEVICE)
     torch_ref = K.decode_manifold_v2_torch(
-        q, rec.cuda(), bt, sl, spec, rv_t=rv.float(), out_dtype=torch.float32, alg_2b=True
+        q, rec_g, bt, sl, spec, rv_t=rv.float(), out_dtype=torch.float32, alg_2b=True
     )
     tri_f32 = K.decode_manifold_v2(
-        q, rec.cuda(), bt, sl, spec, rv_t=rv, num_splits=num_splits,
+        q, rec_g, bt, sl, spec, rv_t=rv, num_splits=num_splits,
         out_dtype=torch.float32, tile_t=64,
     )
-    torch.cuda.synchronize()
+    _gpu_sync()
     assert torch.isfinite(tri_f32).all()
     err = (tri_f32 - torch_ref).abs().max().item()
     scale = torch_ref.abs().max().item()
     assert err <= 2e-3 * max(1.0, scale), f"{preset} splits={num_splits} max_err={err}"
 
     tri_bf16 = K.decode_manifold_v2(
-        q, rec.cuda(), bt, sl, spec, rv_t=rv, num_splits=num_splits,
+        q, rec_g, bt, sl, spec, rv_t=rv, num_splits=num_splits,
         out_dtype=torch.bfloat16,
     )
     want_bf16 = torch_ref.to(torch.bfloat16).float()
@@ -481,14 +491,14 @@ def test_triton_v_lane_dequant_is_bit_exact(preset: str):
     rec, _ = make_random_records(spec, nsub=1, Hkv=1, seed=11, gate_prob=0.5)
     alg = spec.k_bits == 2 and spec.v_bits == 2  # the kernel's single ALG_2B switch
     _, v_ref = K.dequant_subblocks_torch(rec, spec, alg_2b=alg)  # [1, 1, 64, 128]
-    q = torch.randn(1, 1, spec.head_dim, device="cuda", dtype=torch.float32)
-    sl = torch.tensor([1], device="cuda", dtype=torch.int32)
-    bt = torch.zeros(1, 1, device="cuda", dtype=torch.int32)
+    q = torch.randn(1, 1, spec.head_dim, device=GPU_DEVICE, dtype=torch.float32)
+    sl = torch.tensor([1], device=GPU_DEVICE, dtype=torch.int32)
+    bt = torch.zeros(1, 1, device=GPU_DEVICE, dtype=torch.int32)
     out = K.decode_manifold_v2(
-        q, rec.cuda(), bt, sl, spec, rv_t=None, out_dtype=torch.float32,
+        q, rec.to(GPU_DEVICE), bt, sl, spec, rv_t=None, out_dtype=torch.float32,
         num_splits=1, num_warps=1,
     )
-    want = v_ref[0, 0, 0].cuda()  # token 0 of the only sub-block / head
+    want = v_ref[0, 0, 0].to(GPU_DEVICE)  # token 0 of the only sub-block / head
     assert torch.allclose(out[0, 0], want, atol=1e-6), (
         (out[0, 0] - want).abs().max().item()
     )
@@ -525,12 +535,12 @@ def test_triton_k_lane_dequant_matches_dequant_torch(preset: str):
     assert float(v_ref[0, 0, 0].abs().max()) == 0.0  # token 0 V is exactly zero
     assert torch.equal(v_ref[0, 0, 1], v_mu[0, 0])  # token 1 V is exactly v_mu
 
-    q = torch.ones(1, 1, D, device="cuda", dtype=torch.float32)
-    sl = torch.tensor([2], device="cuda", dtype=torch.int32)
-    bt = torch.zeros(1, 1, device="cuda", dtype=torch.int32)
+    q = torch.ones(1, 1, D, device=GPU_DEVICE, dtype=torch.float32)
+    sl = torch.tensor([2], device=GPU_DEVICE, dtype=torch.int32)
+    bt = torch.zeros(1, 1, device=GPU_DEVICE, dtype=torch.int32)
     scale = 0.01
     out = K.decode_manifold_v2(
-        q, rec.cuda(), bt, sl, spec, rv_t=None, out_dtype=torch.float32,
+        q, rec.to(GPU_DEVICE), bt, sl, spec, rv_t=None, out_dtype=torch.float32,
         num_splits=1, num_warps=1, scale=scale,
     )
     ratio = float(out[0, 0, 17])
@@ -549,11 +559,12 @@ def test_triton_decode_gqa_group_sizes(Hq: int, Hkv: int):
     spec, rec, meta, q, bt, sl, rv = _decode_case(
         "manifold_2b2b", Hq=Hq, Hkv=Hkv, seq_lens=(150, 64), seed=13
     )
-    q, bt, sl, rv = q.cuda(), bt.cuda().int(), sl.cuda().int(), rv.cuda().half()
+    q, bt, sl, rv = q.to(GPU_DEVICE), bt.to(GPU_DEVICE).int(), sl.to(GPU_DEVICE).int(), rv.to(GPU_DEVICE).half()
+    rec_g = rec.to(GPU_DEVICE)
     want = K.decode_manifold_v2_torch(
-        q, rec.cuda(), bt, sl, spec, rv_t=rv.float(), out_dtype=None, alg_2b=True
+        q, rec_g, bt, sl, spec, rv_t=rv.float(), out_dtype=None, alg_2b=True
     )
-    got = K.decode_manifold_v2(q, rec.cuda(), bt, sl, spec, rv_t=rv, out_dtype=None, num_splits=2)
+    got = K.decode_manifold_v2(q, rec_g, bt, sl, spec, rv_t=rv, out_dtype=None, num_splits=2)
     err = (got - want).abs().max().item()
     assert err <= 2e-3 * max(1.0, want.abs().max().item()), f"Hq={Hq} Hkv={Hkv} err={err}"
 
@@ -561,13 +572,14 @@ def test_triton_decode_gqa_group_sizes(Hq: int, Hkv: int):
 @needs_triton
 def test_triton_decode_matches_torch_with_tile_t_sweep():
     spec, rec, meta, q, bt, sl, rv = _decode_case("manifold_4b2b", seq_lens=(256,), seed=17)
-    q, bt, sl, rv = q.cuda(), bt.cuda().int(), sl.cuda().int(), rv.cuda().half()
+    q, bt, sl, rv = q.to(GPU_DEVICE), bt.to(GPU_DEVICE).int(), sl.to(GPU_DEVICE).int(), rv.to(GPU_DEVICE).half()
+    rec_g = rec.to(GPU_DEVICE)
     want = K.decode_manifold_v2_torch(
-        q, rec.cuda(), bt, sl, spec, rv_t=rv.float(), out_dtype=None, alg_2b=True
+        q, rec_g, bt, sl, spec, rv_t=rv.float(), out_dtype=None, alg_2b=True
     )
     for tile_t, splits in ((16, 1), (32, 2), (64, 2)):
         got = K.decode_manifold_v2(
-            q, rec.cuda(), bt, sl, spec, rv_t=rv, out_dtype=None,
+            q, rec_g, bt, sl, spec, rv_t=rv, out_dtype=None,
             tile_t=tile_t, num_splits=splits,
         )
         err = (got - want).abs().max().item()
@@ -580,9 +592,10 @@ def test_triton_decode_matches_torch_with_tile_t_sweep():
 def test_triton_decode_alg_2b_matches_lut_path():
     """The zero-LUT algebraic 2-bit reconstruction must match the 32-entry LUT path."""
     spec, rec, meta, q, bt, sl, rv = _decode_case("manifold_2b2b", seq_lens=(128,), seed=19)
-    q, bt, sl, rv = q.cuda(), bt.cuda().int(), sl.cuda().int(), rv.cuda().half()
-    alg = K.decode_manifold_v2(q, rec.cuda(), bt, sl, spec, rv_t=rv, alg_2b=1, out_dtype=None)
-    lut = K.decode_manifold_v2(q, rec.cuda(), bt, sl, spec, rv_t=rv, alg_2b=0, out_dtype=None)
+    q, bt, sl, rv = q.to(GPU_DEVICE), bt.to(GPU_DEVICE).int(), sl.to(GPU_DEVICE).int(), rv.to(GPU_DEVICE).half()
+    rec_g = rec.to(GPU_DEVICE)
+    alg = K.decode_manifold_v2(q, rec_g, bt, sl, spec, rv_t=rv, alg_2b=1, out_dtype=None)
+    lut = K.decode_manifold_v2(q, rec_g, bt, sl, spec, rv_t=rv, alg_2b=0, out_dtype=None)
     assert torch.allclose(alg, lut, atol=2e-3 * max(1.0, lut.abs().max().item()))
 
 
@@ -612,14 +625,14 @@ def test_scatter_exact_tokens_torch_layout():
 @needs_triton
 def test_scatter_exact_tokens_triton_matches_torch():
     nb, bs, Hkv, D = 6, 16, 2, 128
-    bt = torch.tensor([[0, 5, 2], [4, 3, 1]], device="cuda", dtype=torch.int32)
-    pos = torch.tensor([0, 5, 16, 31, 40], device="cuda")
-    b = torch.tensor([0, 0, 1, 1, 0], device="cuda")
+    bt = torch.tensor([[0, 5, 2], [4, 3, 1]], device=GPU_DEVICE, dtype=torch.int32)
+    pos = torch.tensor([0, 5, 16, 31, 40], device=GPU_DEVICE)
+    b = torch.tensor([0, 0, 1, 1, 0], device=GPU_DEVICE)
     g = torch.Generator().manual_seed(23)
-    src_k = torch.randn(5, Hkv, D, generator=g).to(torch.bfloat16).cuda()
-    src_v = torch.randn(5, Hkv, D, generator=g).to(torch.bfloat16).cuda()
-    ref_k = torch.zeros(nb, bs, Hkv, D, dtype=torch.bfloat16, device="cuda")
-    ref_v = torch.zeros(nb, bs, Hkv, D, dtype=torch.bfloat16, device="cuda")
+    src_k = torch.randn(5, Hkv, D, generator=g).to(torch.bfloat16).to(GPU_DEVICE)
+    src_v = torch.randn(5, Hkv, D, generator=g).to(torch.bfloat16).to(GPU_DEVICE)
+    ref_k = torch.zeros(nb, bs, Hkv, D, dtype=torch.bfloat16, device=GPU_DEVICE)
+    ref_v = torch.zeros(nb, bs, Hkv, D, dtype=torch.bfloat16, device=GPU_DEVICE)
     got_k = ref_k.clone()
     got_v = ref_v.clone()
     K.scatter_exact_tokens(src_k, src_v, ref_k, ref_v, bt, pos, b, bs, force_torch=True)
@@ -686,10 +699,12 @@ def test_legacy_unpack_matches_torch_on_gpu():
     sc = torch.rand(M, generator=g) * 0.05 + 1e-3
     gate = torch.randint(0, 2, (M,), generator=g)
     word = K.pack_scale_gate_torch(sc, gate)
-    got = K.triton_unpack_2bit(packed.cuda(), mu.half().cuda(), word.cuda(), cb.cuda(), gated=True)
+    got = K.triton_unpack_2bit(
+        packed.to(GPU_DEVICE), mu.half().to(GPU_DEVICE), word.to(GPU_DEVICE), cb.to(GPU_DEVICE), gated=True
+    )
     want = (
-        cb.float().cuda()[codes.cuda()] * sc.half().cuda().float()[:, None]
-        + gate.float().cuda()[:, None] * mu.half().cuda().float()[:, None]  # FP16 mu
+        cb.float().to(GPU_DEVICE)[codes.to(GPU_DEVICE)] * sc.half().to(GPU_DEVICE).float()[:, None]
+        + gate.float().to(GPU_DEVICE)[:, None] * mu.half().to(GPU_DEVICE).float()[:, None]  # FP16 mu
     )
     assert torch.allclose(got, want, atol=1e-6), (got - want).abs().max().item()
 
@@ -877,8 +892,8 @@ def test_codec_encoded_records_triton_matches_torch(preset: str):
         q_rot, rec, bt, sl, spec, rv_t=rv, out_dtype=torch.float32
     )
     got = K.decode_manifold_v2(
-        q_rot.cuda(), rec.cuda(), bt.cuda().int(), sl.cuda().int(), spec,
-        rv_t=rv.cuda(), out_dtype=torch.float32, num_splits=2,
+        q_rot.to(GPU_DEVICE), rec.to(GPU_DEVICE), bt.to(GPU_DEVICE).int(), sl.to(GPU_DEVICE).int(), spec,
+        rv_t=rv.to(GPU_DEVICE), out_dtype=torch.float32, num_splits=2,
     )
     assert torch.isfinite(got).all()
     err = (got.cpu() - ref).abs().max().item()

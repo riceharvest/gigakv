@@ -4008,7 +4008,10 @@ def _install_vllm_backend_and_hooks() -> List[str]:
     is_rocm = getattr(torch.version, "hip", None) is not None
     cur_plat_obj = None
     if "vllm.platforms" in sys.modules:
-        cur_plat_obj = getattr(sys.modules["vllm.platforms"], "current_platform", None)
+        try:
+            cur_plat_obj = getattr(sys.modules["vllm.platforms"], "current_platform", None)
+        except Exception:  # noqa: BLE001
+            cur_plat_obj = None
     plat_is_cuda = bool(
         cur_plat_obj is not None
         and callable(getattr(cur_plat_obj, "is_cuda", None))
@@ -4079,6 +4082,9 @@ def _install_vllm_backend_and_hooks() -> List[str]:
     # 2. Intel XPU platform backend routing & GDN block-size reconciliation.
     # Never unconditionally import `vllm.platforms.xpu` on CUDA hosts.
     if "vllm.platforms.xpu" in sys.modules or plat_is_xpu:
+        # Work around Intel Battlemage IGC EmitPass::emitInsert SIGFPE on <N x i1>
+        # vectorized selects before Level-Zero builds the first Triton module.
+        os.environ.setdefault("IGC_VectorizerAllowSelect", "0")
         try:
             xpu_mod = importlib.import_module("vllm.platforms.xpu")
             xpu_targets: List[Any] = []
@@ -4104,10 +4110,60 @@ def _install_vllm_backend_and_hooks() -> List[str]:
                     from gigakv.vllm_attn_backend import MANIFOLD_BACKEND_CLASSES
 
                     bcls = MANIFOLD_BACKEND_CLASSES.get(kv_dtype)
-                    val_fn = getattr(bcls, "validate_configuration", None) if bcls is not None else None
+                    val_fn = (
+                        getattr(bcls, "validate_configuration", None)
+                        if bcls is not None
+                        else None
+                    )
                     if callable(val_fn):
-                        res = val_fn(attn_selector_config)
+                        sig = inspect.signature(val_fn)
+                        params = [
+                            p
+                            for p in sig.parameters.values()
+                            if p.kind
+                            in (
+                                inspect.Parameter.POSITIONAL_ONLY,
+                                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                                inspect.Parameter.KEYWORD_ONLY,
+                            )
+                        ]
+                        res: Any = None
+                        if len(params) == 1 and params[0].name in (
+                            "attn_selector_config",
+                            "selector_config",
+                            "config",
+                            "cfg",
+                        ):
+                            res = val_fn(attn_selector_config)
+                        else:
+                            kw: Dict[str, Any] = {}
+                            _MISSING = object()
+                            can_call = True
+                            for p in params:
+                                attr_val = getattr(
+                                    attn_selector_config, p.name, _MISSING
+                                )
+                                if attr_val is _MISSING and p.name == "device_capability":
+                                    attr_val = None
+                                if attr_val is _MISSING and p.name == "has_sliding_window":
+                                    sw = getattr(
+                                        attn_selector_config, "sliding_window", None
+                                    )
+                                    attr_val = bool(sw is not None and int(sw) > 0)
+                                if attr_val is _MISSING and p.name == "has_sink":
+                                    attr_val = bool(
+                                        getattr(attn_selector_config, "use_sinks", False)
+                                    )
+                                if attr_val is not _MISSING:
+                                    kw[p.name] = attr_val
+                                elif p.default is inspect.Parameter.empty:
+                                    can_call = False
+                                    break
+                            if can_call and kw:
+                                res = val_fn(**kw)
                         if res is False:
+                            return False
+                        if isinstance(res, (list, tuple)) and len(res) > 0:
                             return False
                 except ValueError:
                     return False
