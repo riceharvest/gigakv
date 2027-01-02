@@ -1280,7 +1280,7 @@ def test_p1_3_dual_band_decode_and_sink_map_zero_sync(monkeypatch):
         positions_cpu=torch.tensor([32], dtype=torch.int64),
         seq_lens_cpu=torch.tensor([33], dtype=torch.int32),
     )
-    meta_gpu_only_pos = vab.ManifoldMetadata(
+    meta_gpu_1d_pos = vab.ManifoldMetadata(
         seq_lens=sl_d,
         slot_mapping=sm_d,
         block_table=bt_d,
@@ -1291,7 +1291,20 @@ def test_p1_3_dual_band_decode_and_sink_map_zero_sync(monkeypatch):
         is_prefill=False,
         num_decodes=1,
         num_decode_tokens=1,
-        positions=torch.tensor([999], device=dev, dtype=torch.int64),
+        positions=pos_d,
+    )
+    meta_gpu_mrope_2d = vab.ManifoldMetadata(
+        seq_lens=sl_d,
+        slot_mapping=sm_d,
+        block_table=bt_d,
+        query_start_loc=qsl_d,
+        num_actual_tokens=1,
+        max_query_len=1,
+        max_seq_len=64,
+        is_prefill=False,
+        num_decodes=1,
+        num_decode_tokens=1,
+        positions=torch.zeros((3, 1), device=dev, dtype=torch.int64),
     )
     # Warm kernels once
     fwd_ctx.attn_metadata = meta_d
@@ -1306,8 +1319,10 @@ def test_p1_3_dual_band_decode_and_sink_map_zero_sync(monkeypatch):
     torch.cuda.set_sync_debug_mode("error")
     try:
         assert impl._positions_contiguous_for_dual_band(meta_d, dev) is True
-        # GPU-only non-verifiable meta.positions fails closed with ZERO host-device syncs!
-        assert impl._positions_contiguous_for_dual_band(meta_gpu_only_pos, dev) is False
+        # Real vLLM V1 1D GPU positions without positions_cpu stays True (0 syncs, no Dual-Band kill!),
+        # while 2D/3D M-RoPE positions fail closed (False) with ZERO host-device syncs!
+        assert impl._positions_contiguous_for_dual_band(meta_gpu_1d_pos, dev) is True
+        assert impl._positions_contiguous_for_dual_band(meta_gpu_mrope_2d, dev) is False
         if hasattr(meta_d, "_mkv_pos_contiguous"):
             delattr(meta_d, "_mkv_pos_contiguous")
         impl.do_kv_cache_update(layer, k_d, v_d, kv_cache, sm_d)

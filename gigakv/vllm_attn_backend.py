@@ -14,6 +14,7 @@ Implements:
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import importlib
 import inspect
 import math
@@ -133,6 +134,7 @@ from gigakv.vllm_ops import (
     TwoPageCommitTailRing,
     _cast_r,
     _cast_r_t,
+    _default_16bit_dtype,
     _is_dual_band_active,
     _is_graph_capturing,
     _rotate_kv_pair,
@@ -247,6 +249,7 @@ class ManifoldMetadata(TurboQuantMetadata):
     kv_usage_ratio: float | None = None
     dequant_slab_tokens: int = _DEFAULT_DEQUANT_SLAB_TOKENS
     causal: bool | None = None
+    seq_keys: tuple[Any, ...] | list[Any] | None = None
 
 
 # Single shared flat BF16 scratch slab per device (reused across ALL layers & ALL (Hk, D) shapes!).
@@ -339,18 +342,17 @@ def _normalize_sliding_window(sw: Any) -> int | None:
 
 
 def _device_supports_bf16(device: torch.device) -> bool:
-    dev = _canon_device(device)
-    if dev.type == "cuda":
-        return bool(torch.cuda.is_available() and torch.cuda.is_bf16_supported())
-    if dev.type == "xpu" and hasattr(torch, "xpu") and torch.xpu.is_available():
-        is_bf16 = getattr(torch.xpu, "is_bf16_supported", None)
-        if callable(is_bf16):
-            try:
-                return bool(is_bf16())
-            except Exception:
-                return False
-        return False
-    return True
+    return _default_16bit_dtype(_canon_device(device)) == torch.bfloat16
+
+
+def _stable_seq_key_int(key: Any) -> int:
+    """Convert any hashable per-request ID (int or vLLM V1 str `req_id`) into a
+    deterministic integer key for `ManifoldNestedDemotionController.track_batch`
+    (negative 56-bit namespace for non-ints so it never collides with physical `blk0 >= 0`)."""
+    if isinstance(key, int) and not isinstance(key, bool):
+        return int(key)
+    digest = hashlib.blake2b(repr(key).encode("utf-8"), digest_size=7).digest()
+    return -(int.from_bytes(digest, "little") + 1)
 
 
 _SHARED_RHT_CACHE: weakref.WeakValueDictionary[tuple[int, str, bool], torch.Tensor] = (
@@ -412,12 +414,138 @@ def _resolve_p16_spec_pad(kv_cache_spec: Any) -> int | None:
     return pad_i
 
 
+def _is_extensible_kv_cache_enabled(cfg: Any = None) -> bool:
+    """Return True if vLLM V1 `ExtensibleKVCache` VMM is enabled (where blocks past
+    `committed_blocks` reside in unmapped virtual address space)."""
+    if cfg is None:
+        try:
+            from vllm.config import get_current_vllm_config
+
+            cfg = get_current_vllm_config()
+        except Exception:
+            cfg = None
+    return bool(
+        getattr(getattr(cfg, "cache_config", None), "enable_extensible_kv_cache", False)
+    )
+
+
+def _zero_p16_anchor_dc_slab_safe(
+    layer: Any,
+    adc: torch.Tensor | None,
+    *,
+    kv_cache_ref: torch.Tensor | None = None,
+) -> None:
+    """Zero `_mkv_anchor_dc_slab` without EVER touching unmapped `ExtensibleKVCache` VMM pages."""
+    if not isinstance(adc, torch.Tensor) or adc.numel() == 0:
+        return
+    if not bool(getattr(layer, "_mkv_anchor_dc_is_alias", False)):
+        adc.zero_()
+        return
+    is_ext = bool(getattr(layer, "_mkv_p16_is_extensible", False)) or _is_extensible_kv_cache_enabled()
+    committed = getattr(layer, "_mkv_p16_committed_blocks", None)
+    if is_ext:
+        if committed is None:
+            # ExtensibleKVCache.commit(..., zero_new=True) already zeroes newly committed
+            # physical pages; before committed count is known, never touch unmapped VA tail!
+            return
+        n_safe = min(int(adc.shape[0]), max(0, int(committed)))
+        if n_safe > 0:
+            adc[:n_safe].zero_()
+        return
+    n_safe = int(adc.shape[0])
+    if committed is not None:
+        n_safe = min(n_safe, max(0, int(committed)))
+    else:
+        kv_t = kv_cache_ref
+        if kv_t is None:
+            kv_c = getattr(layer, "kv_cache", None)
+            if isinstance(kv_c, torch.Tensor) and kv_c.ndim >= 1:
+                kv_t = kv_c
+            elif isinstance(kv_c, (list, tuple)):
+                for item in kv_c:
+                    if isinstance(item, torch.Tensor) and item.ndim >= 1 and int(item.shape[0]) > 0:
+                        kv_t = item
+                        break
+        if isinstance(kv_t, torch.Tensor) and kv_t.ndim >= 1 and int(kv_t.shape[0]) > 0:
+            n_safe = min(n_safe, int(kv_t.shape[0]))
+    if n_safe > 0:
+        adc[:n_safe].zero_()
+
+
+def narrow_p16_aliased_anchor_dc_slabs(
+    num_committed_blocks: int | None = None,
+    kv_caches: Any = None,
+    is_extensible: bool | None = None,
+    *,
+    layers: Any = None,
+) -> int:
+    """Record committed block count for `ExtensibleKVCache` (`commit` / `extend_kv_cache`)
+    and narrow/re-span aliased P=16 `_mkv_anchor_dc_slab` views to the committed block count
+    while preserving the exact same base GPU virtual pointer and `stride(0)`."""
+    target_layers = list(layers) if layers is not None else list(_ACTIVE_LAYERS)
+    updated = 0
+    for layer in target_layers:
+        if is_extensible is not None:
+            layer._mkv_p16_is_extensible = bool(is_extensible)
+        kv_t: torch.Tensor | None = None
+        if isinstance(kv_caches, dict):
+            lname = getattr(layer, "layer_name", None)
+            cand = kv_caches.get(lname) if lname is not None else None
+            if isinstance(cand, torch.Tensor) and cand.ndim >= 1:
+                kv_t = cand
+        if kv_t is None and isinstance(kv_caches, torch.Tensor) and kv_caches.ndim >= 1:
+            kv_t = kv_caches
+        final_blks: int | None = None
+        if kv_t is not None and int(kv_t.shape[0]) > 0:
+            final_blks = int(kv_t.shape[0])
+        elif num_committed_blocks is not None:
+            final_blks = max(0, int(num_committed_blocks))
+        if final_blks is None:
+            continue
+        layer._mkv_p16_committed_blocks = final_blks
+        adc = getattr(layer, "_mkv_anchor_dc_slab", None)
+        if not (
+            isinstance(adc, torch.Tensor)
+            and bool(getattr(layer, "_mkv_anchor_dc_is_alias", False))
+            and adc.ndim == 4
+        ):
+            continue
+        if final_blks <= 0 or final_blks == int(adc.shape[0]):
+            updated += 1
+            continue
+        if final_blks < int(adc.shape[0]):
+            layer._mkv_anchor_dc_slab = adc[:final_blks]
+            layer._mkv_ready_sig = None
+            updated += 1
+        else:
+            # Grow back within the same backing VMM storage (e.g. commit(min) -> extend(final))
+            # keeping the exact same base GPU data_ptr() and stride()!
+            stor = adc.untyped_storage()
+            off_e = int(adc.storage_offset())
+            st = tuple(int(s) for s in adc.stride())
+            hk_i, two_i, d_i = int(adc.shape[1]), int(adc.shape[2]), int(adc.shape[3])
+            es = int(adc.element_size())
+            end_b = (off_e + (final_blks - 1) * st[0] + hk_i * two_i * d_i) * es
+            if end_b <= int(stor.nbytes()):
+                with torch.inference_mode(False), torch.no_grad():
+                    new_adc = torch.empty(0, dtype=adc.dtype, device=adc.device).set_(
+                        stor, off_e, (final_blks, hk_i, two_i, d_i), st
+                    )
+                layer._mkv_anchor_dc_slab = new_adc
+                layer._mkv_ready_sig = None
+                updated += 1
+    return updated
+
+
 def _try_alias_p16_anchor_dc_slab(
     kv_tensor: torch.Tensor | None,
     num_blocks: int,
     num_kv_heads: int,
     head_size: int,
     spec_pad: int | None = None,
+    *,
+    zero_init: bool | None = None,
+    committed_blocks: int | None = None,
 ) -> torch.Tensor | None:
     """Carve `_mkv_anchor_dc_slab` directly from vLLM's already-budgeted `page_size_padded`
     trailing storage (0 B extra VRAM) across BOTH:
@@ -494,7 +622,18 @@ def _try_alias_p16_anchor_dc_slab(
                 (n_blks, hk_i, 2, d_i),
                 (stride0_b // 2, 2 * d_i, d_i, 1),
             )
-            aliased.zero_()
+            do_zero = (
+                (not _is_extensible_kv_cache_enabled() or committed_blocks is not None)
+                if zero_init is None
+                else bool(zero_init)
+            )
+            if do_zero:
+                if committed_blocks is not None:
+                    n_z = min(n_blks, max(0, int(committed_blocks)))
+                    if n_z > 0:
+                        aliased[:n_z].zero_()
+                else:
+                    aliased.zero_()
             return aliased
 
     # Case 2: Legacy single-layer contiguous trailing-slab layout (`off_b == 0`, `stor_b == N * eff_page_pad`).
@@ -514,7 +653,18 @@ def _try_alias_p16_anchor_dc_slab(
                 stor, dst_off_b, (adc_need_b,)
             )
             aliased = raw_u8.view(torch.float16).view(n_blks, hk_i, 2, d_i)
-            aliased.zero_()
+            do_zero = (
+                (not _is_extensible_kv_cache_enabled() or committed_blocks is not None)
+                if zero_init is None
+                else bool(zero_init)
+            )
+            if do_zero:
+                if committed_blocks is not None:
+                    n_z = min(n_blks, max(0, int(committed_blocks)))
+                    if n_z > 0:
+                        aliased[:n_z].zero_()
+                else:
+                    aliased.zero_()
             return aliased
     return None
 
@@ -602,20 +752,16 @@ def reset_sidecars_for_cache_reset(
             # Live captured FULL CUDA graphs hold virtual GPU addresses to BOTH standalone
             # sidecars and VMM-remapped P=16 aliased slabs: keep the aliased view intact
             # across sleep(zero_gpu_tensors=False) so wake_up(zero_gpu_tensors=True) zeroes
-            # it in-place and FULL CG pointers never diverge.
+            # only committed blocks in-place and FULL CG pointers never diverge.
             if zero_gpu_tensors:
-                adc = getattr(layer, "_mkv_anchor_dc_slab", None)
-                if isinstance(adc, torch.Tensor):
-                    adc.zero_()
+                _zero_p16_anchor_dc_slab_safe(layer, getattr(layer, "_mkv_anchor_dc_slab", None))
         elif drop_p16_alias or clear_device_caches_flag:
             layer._mkv_anchor_dc_slab = None
             layer._mkv_anchor_dc_is_alias = False
             layer._mkv_cg_locked = False
             layer._mkv_has_served_live_step = False
         elif zero_gpu_tensors:
-            adc = getattr(layer, "_mkv_anchor_dc_slab", None)
-            if isinstance(adc, torch.Tensor):
-                adc.zero_()
+            _zero_p16_anchor_dc_slab_safe(layer, getattr(layer, "_mkv_anchor_dc_slab", None))
         if zero_gpu_tensors:
             loc = getattr(layer, "_mkv_local_tail_kv", None)
             if isinstance(loc, torch.Tensor):
@@ -876,7 +1022,12 @@ def sync_sidecars_on_block_copy(
                 else raw_dst_blks
             )
             bs_spec = int(getattr(getattr(builder, "kv_cache_spec", None), "block_size", 64) or 64)
-            kernel_bs = max(1, bs_spec // max(1, stride_b))
+            kbs_attr = getattr(builder, "kernel_block_size", None)
+            kernel_bs = (
+                int(kbs_attr)
+                if (kbs_attr is not None and 0 < int(kbs_attr) < bs_spec)
+                else bs_spec
+            )
             tsb = int(getattr(builder, "_tail_sub_blk", _TAIL_SUB_BLK) or _TAIL_SUB_BLK)
             n_sub = max(1, kernel_bs // max(1, tsb))
             for d_b in dst_blks_b:
@@ -964,7 +1115,12 @@ def invalidate_sidecars_on_block_zero(
                 else raw_blks
             )
             bs_spec = int(getattr(getattr(builder, "kv_cache_spec", None), "block_size", 64) or 64)
-            kernel_bs = max(1, bs_spec // max(1, stride_b))
+            kbs_attr = getattr(builder, "kernel_block_size", None)
+            kernel_bs = (
+                int(kbs_attr)
+                if (kbs_attr is not None and 0 < int(kbs_attr) < bs_spec)
+                else bs_spec
+            )
             tsb = int(getattr(builder, "_tail_sub_blk", _TAIL_SUB_BLK) or _TAIL_SUB_BLK)
             n_sub = max(1, kernel_bs // max(1, tsb))
             for b in blks_b:
@@ -1040,21 +1196,23 @@ def _should_use_anchor_page_16(
     if block_size == 1:
         if explicit_off:
             return False
-        if _is_anchor_page_16_env_enabled():
-            return True
+        cfg_bs = 0
+        cfg_has_kvt = False
         try:
             from vllm.config import get_current_vllm_config
 
             cfg_p16 = get_current_vllm_config()
-            if (
-                getattr(cfg_p16, "kv_transfer_config", None) is None
-                and int(getattr(getattr(cfg_p16, "cache_config", None), "block_size", 0) or 0)
-                == _ANCHOR_PAGE_SIZE
-            ):
-                return True
+            cfg_has_kvt = getattr(cfg_p16, "kv_transfer_config", None) is not None
+            cfg_bs = int(
+                getattr(getattr(cfg_p16, "cache_config", None), "block_size", 0) or 0
+            )
         except Exception:
             pass
-        return False
+        if cfg_has_kvt or cfg_bs > _ANCHOR_PAGE_SIZE:
+            return False
+        if _is_anchor_page_16_env_enabled():
+            return True
+        return cfg_bs == _ANCHOR_PAGE_SIZE
     if block_size != _ANCHOR_PAGE_SIZE:
         return False
     if (
@@ -2492,6 +2650,14 @@ class ManifoldAttentionMetadataBuilder(TurboQuantMetadataBuilder):
                 spec_pad = _resolve_p16_spec_pad(self.kv_cache_spec)
                 if spec_pad is not None:
                     layer._mkv_p16_spec_pad = spec_pad
+                is_ext_cg = (
+                    bool(getattr(layer, "_mkv_p16_is_extensible", False))
+                    or _is_extensible_kv_cache_enabled(self.vllm_config)
+                )
+                if is_ext_cg:
+                    layer._mkv_p16_is_extensible = True
+                comm_cg = getattr(layer, "_mkv_p16_committed_blocks", None)
+                zi_cg = False if (is_ext_cg and comm_cg is None) else None
                 pre_aliased_adc = None
                 if (
                     cur_adc is not None
@@ -2506,6 +2672,8 @@ class ManifoldAttentionMetadataBuilder(TurboQuantMetadataBuilder):
                         hk_adc,
                         d_adc,
                         spec_pad=spec_pad,
+                        zero_init=zi_cg,
+                        committed_blocks=comm_cg,
                     )
                 need_rebind_adc = (
                     cur_adc is None
@@ -2530,6 +2698,8 @@ class ManifoldAttentionMetadataBuilder(TurboQuantMetadataBuilder):
                             hk_adc,
                             d_adc,
                             spec_pad=spec_pad,
+                            zero_init=zi_cg,
+                            committed_blocks=comm_cg,
                         )
                     )
                     with torch.inference_mode(False), torch.no_grad():
@@ -2545,7 +2715,9 @@ class ManifoldAttentionMetadataBuilder(TurboQuantMetadataBuilder):
                         layer._mkv_anchor_dc_is_alias = aliased_adc is not None
                 elif cur_adc is not None:
                     with torch.inference_mode(False), torch.no_grad():
-                        cur_adc.zero_()
+                        _zero_p16_anchor_dc_slab_safe(
+                            layer, cur_adc, kv_cache_ref=layer_kv_tensor
+                        )
             layer._mkv_prefill_rot = None
             layer._mkv_ready_sig = None
             layer._mkv_b2s_dirty = False
@@ -2644,6 +2816,11 @@ class ManifoldAttentionMetadataBuilder(TurboQuantMetadataBuilder):
             positions_cpu=getattr(cam, "positions_cpu", None),
             dequant_slab_tokens=self._dequant_slab_tokens,
             causal=causal_flag,
+            seq_keys=(
+                tuple(getattr(cam, "req_ids"))
+                if getattr(cam, "req_ids", None) is not None
+                else None
+            ),
         )
 
     def build_for_cudagraph_capture(
@@ -2739,9 +2916,12 @@ class ManifoldAttentionMetadataBuilder(TurboQuantMetadataBuilder):
             if (not is_p16_anchor and (self._use_bp_tail or self._use_local_tail))
             else None
         )
-        return self._make_metadata(
+        meta_cg = self._make_metadata(
             cam, num_decodes, num_decode_tokens, bp_view, uniform_query_len=u_qlen
         )
+        with contextlib.suppress(Exception):
+            meta_cg._mkv_is_cg_capture = True  # type: ignore[attr-defined]
+        return meta_cg
 
     def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
         self._in_cg_capture = False
@@ -3828,12 +4008,21 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                         or cur_adc.shape[3] != self.head_size
                     )
                 ):
+                    is_ext_e = (
+                        bool(getattr(layer, "_mkv_p16_is_extensible", False))
+                        or _is_extensible_kv_cache_enabled(cfg)
+                    )
+                    if is_ext_e:
+                        layer._mkv_p16_is_extensible = True
+                    comm_e = getattr(layer, "_mkv_p16_committed_blocks", None)
                     aliased = _try_alias_p16_anchor_dc_slab(
                         kv_cache_ref,
                         num_blocks,
                         self.num_kv_heads,
                         self.head_size,
                         spec_pad=getattr(layer, "_mkv_p16_spec_pad", None),
+                        zero_init=(False if (is_ext_e and comm_e is None) else None),
+                        committed_blocks=comm_e,
                     )
                     with torch.inference_mode(False), torch.no_grad():
                         layer._mkv_anchor_dc_slab = (
@@ -4081,12 +4270,21 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                 ):
                     pass
                 else:
+                    is_ext_c = (
+                        bool(getattr(layer, "_mkv_p16_is_extensible", False))
+                        or _is_extensible_kv_cache_enabled(cfg)
+                    )
+                    if is_ext_c:
+                        layer._mkv_p16_is_extensible = True
+                    comm_c = getattr(layer, "_mkv_p16_committed_blocks", None)
                     aliased = _try_alias_p16_anchor_dc_slab(
                         kv_cache_ref,
                         num_blocks,
                         self.num_kv_heads,
                         D,
                         spec_pad=getattr(layer, "_mkv_p16_spec_pad", None),
+                        zero_init=(False if (is_ext_c and comm_c is None) else None),
+                        committed_blocks=comm_c,
                     )
                     layer._mkv_anchor_dc_slab = (
                         aliased
@@ -4278,31 +4476,32 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                 sl_cpu = getattr(meta, "seq_lens_cpu", None)
                 if sl_cpu is None and meta.seq_lens.device.type == "cpu":
                     sl_cpu = meta.seq_lens
-                if pos_cpu is None or sl_cpu is None:
-                    # Cannot verify GPU-only `meta.positions` without a forbidden host-device
-                    # sync on hot decode/verify: fail closed (`ok = False`) so non-contiguous
-                    # GPU positions (e.g. M-RoPE / jumps) never fail open!
-                    ok = False
-                elif not meta.is_prefill:
-                    n_chk = min(int(pos_cpu.shape[0]), int(sl_cpu.shape[0]))
-                    if n_chk > 0:
-                        sl_v = sl_cpu[:n_chk].to(dtype=torch.int64)
-                        nz = sl_v > 0
-                        if bool(nz.any()):
-                            exp = (sl_v[nz] - 1 + pos_off).clamp_min(0)
-                            ok = bool(torch.equal(pos_cpu[:n_chk].to(dtype=torch.int64)[nz], exp))
-                else:
-                    u_q = int(getattr(meta, "uniform_query_len", 0))
-                    if u_q > 0:
-                        B_u = min(int(sl_cpu.shape[0]), int(pos_cpu.shape[0]) // max(1, u_q))
-                        if B_u > 0:
-                            sl_v = sl_cpu[:B_u].to(dtype=torch.int64)
-                            q_offs = torch.arange(u_q, dtype=torch.int64)
-                            nz_b = sl_v > 0
-                            if bool(nz_b.any()):
-                                exp = (sl_v[nz_b, None] - u_q + q_offs[None, :] + pos_off).clamp_min(0).reshape(-1)
-                                got = pos_cpu[: B_u * u_q].to(dtype=torch.int64).view(B_u, u_q)[nz_b].reshape(-1)
-                                ok = bool(torch.equal(got, exp))
+                if pos_cpu is not None and sl_cpu is not None:
+                    if not meta.is_prefill:
+                        n_chk = min(int(pos_cpu.shape[0]), int(sl_cpu.shape[0]))
+                        if n_chk > 0:
+                            sl_v = sl_cpu[:n_chk].to(dtype=torch.int64)
+                            nz = sl_v > 0
+                            if bool(nz.any()):
+                                exp = (sl_v[nz] - 1 + pos_off).clamp_min(0)
+                                ok = bool(torch.equal(pos_cpu[:n_chk].to(dtype=torch.int64)[nz], exp))
+                    else:
+                        u_q = int(getattr(meta, "uniform_query_len", 0))
+                        if u_q > 0:
+                            B_u = min(int(sl_cpu.shape[0]), int(pos_cpu.shape[0]) // max(1, u_q))
+                            if B_u > 0:
+                                sl_v = sl_cpu[:B_u].to(dtype=torch.int64)
+                                q_offs = torch.arange(u_q, dtype=torch.int64)
+                                nz_b = sl_v > 0
+                                if bool(nz_b.any()):
+                                    exp = (sl_v[nz_b, None] - u_q + q_offs[None, :] + pos_off).clamp_min(0).reshape(-1)
+                                    got = pos_cpu[: B_u * u_q].to(dtype=torch.int64).view(B_u, u_q)[nz_b].reshape(-1)
+                                    ok = bool(torch.equal(got, exp))
+                # Note: Real vLLM V1 `CommonAttentionMetadata` passes 1D GPU `positions`
+                # without `positions_cpu` (and sets `seq_lens_cpu=None` under spec-decode).
+                # Keep `ok = True` (0 host-device syncs!) for 1D GPU `positions` since
+                # `pos_t.ndim != 1` above already rejects 2D/3D M-RoPE and `do_kv_cache_update`
+                # uses `force_logical=True` so `(k - X) + X == k` cancels identically!
             else:
                 qsl_cpu = getattr(meta, "query_start_loc_cpu", None)
                 qsl_t = qsl_cpu if qsl_cpu is not None else getattr(meta, "query_start_loc", None)
@@ -5398,12 +5597,19 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             with contextlib.suppress(Exception):
                 attn_metadata._mkv_cached_track_batch = cached_tb  # type: ignore[attr-defined]
         sl_l, bt_l, max_blk = cached_tb
+        raw_skeys = getattr(attn_metadata, "seq_keys", None)
+        skeys_int = (
+            [_stable_seq_key_int(k) for k in raw_skeys]
+            if raw_skeys is not None
+            else None
+        )
         ctrl.track_batch(
             attn_metadata.block_table,
             attn_metadata.seq_lens,
             block_size=block_size,
             num_blocks=num_blocks,
             is_prefill=bool(attn_metadata.is_prefill),
+            seq_keys=skeys_int,
             sl_list=sl_l,
             bt_list=bt_l,
             max_blk=max_blk,
@@ -8127,8 +8333,6 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             if layer is not None:
                 layer._mkv_prefill_rot = None
             return output.fill_(0)
-        if layer is not None and not _is_graph_capturing(query.device):
-            layer._mkv_has_served_live_step = True
 
         try:
             q = query[:N].reshape(N, self.num_heads, self.head_size)
@@ -8224,6 +8428,20 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                 prefill_positions = (
                     pos_all[..., num_decode_tokens:N] if pos_all is not None else None
                 )
+                pos_cpu_all = getattr(attn_metadata, "positions_cpu", None)
+                decode_positions_cpu = (
+                    pos_cpu_all[..., :num_decode_tokens] if pos_cpu_all is not None else None
+                )
+                prefill_positions_cpu = (
+                    pos_cpu_all[..., num_decode_tokens:N] if pos_cpu_all is not None else None
+                )
+                skeys_all = getattr(attn_metadata, "seq_keys", None)
+                decode_seq_keys = (
+                    tuple(skeys_all[:num_decodes]) if skeys_all is not None else None
+                )
+                prefill_seq_keys = (
+                    tuple(skeys_all[num_decodes:]) if skeys_all is not None else None
+                )
                 sl_cpu_all = attn_metadata.seq_lens_cpu
                 dec_sl_slice = (
                     sl_cpu_all[:num_decodes]
@@ -8262,7 +8480,9 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                     use_anchor_page_16=use_anchor16,
                     pos_offset=int(getattr(attn_metadata, "pos_offset", 0)),
                     positions=decode_positions,
+                    positions_cpu=decode_positions_cpu,
                     kv_usage_ratio=getattr(attn_metadata, "kv_usage_ratio", None),
+                    seq_keys=decode_seq_keys,
                 )
                 parent_bp_done = getattr(attn_metadata, "_mkv_bp_tail_done_layers", None)
                 if isinstance(parent_bp_done, set):
@@ -8325,11 +8545,13 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                         use_anchor_page_16=use_anchor16,
                         pos_offset=int(getattr(attn_metadata, "pos_offset", 0)),
                         positions=prefill_positions,
+                        positions_cpu=prefill_positions_cpu,
                         kv_usage_ratio=getattr(attn_metadata, "kv_usage_ratio", None),
                         dequant_slab_tokens=int(
                             getattr(attn_metadata, "dequant_slab_tokens", _DEFAULT_DEQUANT_SLAB_TOKENS)
                         ),
                         causal=self._resolve_is_causal(layer, attn_metadata),
+                        seq_keys=prefill_seq_keys,
                     )
                     parent_sinks_done = getattr(attn_metadata, "_mkv_sinks_saved_layers", None)
                     if isinstance(parent_sinks_done, set):
