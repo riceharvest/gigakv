@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import gc
 import importlib
 import math
 import os
@@ -332,6 +333,7 @@ def test_p0_1_profile_run_sidecar_prealloc_zero_post_profile_leak(monkeypatch):
         vllm_ops.prewarm_manifold_device_caches(
             dev, impl.preset, layer._tq_PiT, layer._mkv_R_k, layer._mkv_R_q, active_dtype=torch.bfloat16
         )
+        gc.collect()
         torch.cuda.synchronize()
         mem_before = torch.cuda.memory_allocated(dev)
 
@@ -349,6 +351,7 @@ def test_p0_1_profile_run_sidecar_prealloc_zero_post_profile_leak(monkeypatch):
         for attr in ("_mkv_subblock_plan", "_mkv_b64_prefill_plan", "_mkv_blk0_list"):
             if hasattr(meta, attr):
                 delattr(meta, attr)
+        gc.collect()
         torch.cuda.synchronize()
         mem_after = torch.cuda.memory_allocated(dev)
 

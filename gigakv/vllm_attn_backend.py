@@ -441,11 +441,40 @@ def _try_alias_p16_anchor_dc_slab(
     return None
 
 
+def _tensors_storage_overlap(a: torch.Tensor, b: torch.Tensor | None) -> bool:
+    """Return True iff `a` and `b` share overlapping byte ranges in the same storage."""
+    if b is None or a.numel() == 0 or b.numel() == 0 or a.device != b.device:
+        return False
+    try:
+        if a.untyped_storage().data_ptr() != b.untyped_storage().data_ptr():
+            return False
+    except Exception:
+        return a.data_ptr() == b.data_ptr()
+    def _byte_bounds(t: torch.Tensor) -> tuple[int, int]:
+        base = int(t.data_ptr())
+        es = int(t.element_size())
+        min_e = 0
+        max_e = 0
+        for sz, st in zip(t.shape, t.stride()):
+            if sz > 1:
+                delta = (int(sz) - 1) * int(st)
+                if delta < 0:
+                    min_e += delta
+                else:
+                    max_e += delta
+        return base + min_e * es, base + (max_e + 1) * es
+    lo_a, hi_a = _byte_bounds(a)
+    lo_b, hi_b = _byte_bounds(b)
+    return lo_a < hi_b and lo_b < hi_a
+
+
 def reset_sidecars_for_cache_reset(
     layers: Any = None,
     *,
     zero_gpu_tensors: bool = True,
     drop_p16_alias: bool = False,
+    clear_device_caches_flag: bool = False,
+    reset_builders: bool | None = None,
 ) -> None:
     """Clear all GigaKV per-layer sidecar caches, live builder local-tail maps,
     & global scratch slabs on vLLM `reset_prefix_cache()` or `sleep()`/`wake_up()`.
@@ -454,7 +483,14 @@ def reset_sidecars_for_cache_reset(
     `wake_up(tags=["weights"])` so unmapped VMM addresses (such as aliased P=16
     `_mkv_anchor_dc_slab`) are never touched; pass `zero_gpu_tensors=True` after
     `wake_up(tags=["kv_cache"])` remaps physical pages.
+    Pass `clear_device_caches_flag=True` on `sleep(level=2)` / full weight discard
+    so cached rotation matrices (`_SHARED_RHT_CACHE`, `layer._tq_PiT`/`_mkv_R_k`/`_mkv_R_q`)
+    are invalidated and rebuilt cleanly after `wake_up()`.
     """
+    if clear_device_caches_flag:
+        with _CACHE_LOCK:
+            _SHARED_RHT_CACHE.clear()
+        clear_scratch_kv()
     target_layers = list(layers) if layers is not None else list(_ACTIVE_LAYERS)
     for layer in target_layers:
         if zero_gpu_tensors:
@@ -480,7 +516,7 @@ def reset_sidecars_for_cache_reset(
         layer._mkv_b2s_cg_invalidated = False
         layer._mkv_sinks_saved_meta_id = None
         layer._mkv_bp_tail_updated_meta_id = None
-        if drop_p16_alias:
+        if drop_p16_alias or clear_device_caches_flag:
             layer._mkv_anchor_dc_slab = None
             layer._mkv_cg_locked = False
         elif zero_gpu_tensors:
@@ -509,9 +545,28 @@ def reset_sidecars_for_cache_reset(
         layer._mkv_stored_unstripped = False
         layer._mkv_prefill_rot = None
         layer._mkv_ready_sig = None
+        if clear_device_caches_flag:
+            with contextlib.suppress(Exception):
+                delattr(layer, "_tq_cached")
+            for _attr in (
+                "_tq_Pi",
+                "_tq_PiT",
+                "_tq_centroids",
+                "_mkv_R_k",
+                "_mkv_R_q",
+                "_mkv_R_v_bf16",
+                "_mkv_R_k_bf16",
+                "_mkv_R_vT_bf16",
+                "_mkv_sinks_f32",
+                "_mkv_sinks_f32_meta",
+            ):
+                if hasattr(layer, _attr):
+                    setattr(layer, _attr, None)
 
+    do_reset_builders = (layers is None) if reset_builders is None else bool(reset_builders)
     if layers is None:
         clear_scratch_kv()
+    if do_reset_builders:
         for builder in list(_ACTIVE_BUILDERS):
             builder._local_tail_lru.clear()
             builder._local_tail_owner.clear()
@@ -524,6 +579,9 @@ def reset_sidecars_for_cache_reset(
             builder._local_tail_dec_prev_sl = None
             builder._bp_tail_high_water = 0
             builder._in_cg_capture = False
+            if clear_device_caches_flag or drop_p16_alias:
+                builder._cg_locked = False
+                builder._has_served_live_step = False
 
 
 def sync_sidecars_on_block_copy(
@@ -545,11 +603,15 @@ def sync_sidecars_on_block_copy(
             pairs.append((int(row[0]), int(row[1])))
     elif copies is not None:
         for item in copies:
-            if isinstance(item, (list, tuple)) and len(item) >= 2:
+            if hasattr(item, "src_block_id") and hasattr(item, "dst_block_id"):
+                pairs.append((int(item.src_block_id), int(item.dst_block_id)))
+            elif isinstance(item, (list, tuple)) and len(item) >= 2:
                 pairs.append((int(item[0]), int(item[1])))
     if not pairs:
         return
+    src_blks = {s for s, _ in pairs}
     dst_blks = {d for _, d in pairs}
+    protected_cow = src_blks | dst_blks
     target_layers = list(layers) if layers is not None else list(_ACTIVE_LAYERS)
     for layer in target_layers:
         adc = getattr(layer, "_mkv_anchor_dc_slab", None)
@@ -561,6 +623,8 @@ def sync_sidecars_on_block_copy(
         st = getattr(layer, "_mkv_nested_staging", None)
         po = getattr(layer, "_mkv_nested_page_owner", None)
         impl_obj = getattr(layer, "impl", None)
+        if impl_obj is not None and hasattr(impl_obj, "_touch_active_sinks"):
+            impl_obj._touch_active_sinks(layer, src_blks)
         for src_b, dst_b in pairs:
             if (
                 isinstance(adc, torch.Tensor)
@@ -578,8 +642,10 @@ def sync_sidecars_on_block_copy(
                     and sv is not None
                     and src_slot < sk.shape[0]
                 ):
-                    dst_slot = impl_obj._alloc_sink_slot(layer, dst_b)
-                    if 0 <= dst_slot < sk.shape[0]:
+                    dst_slot = impl_obj._alloc_sink_slot(
+                        layer, dst_b, protected=protected_cow
+                    )
+                    if 0 <= dst_slot < sk.shape[0] and dst_slot != src_slot:
                         sk[dst_slot].copy_(sk[src_slot])
                         sv[dst_slot].copy_(sv[src_slot])
                 elif impl_obj is not None:
@@ -670,6 +736,7 @@ def unlock_cudagraph_workspaces(layers: Any = None) -> None:
         for builder in list(_ACTIVE_BUILDERS):
             builder._cg_locked = False
             builder._in_cg_capture = False
+            builder._has_served_live_step = False
 
 
 def _scratch_kv_put(key: str, buf: torch.Tensor, dev: torch.device) -> None:
@@ -1173,42 +1240,82 @@ class ManifoldAttentionBackend(TurboQuantAttentionBackend):
             # causing vLLM's unify_kv_cache_spec_page_size to pad Global by +101% instead of
             # scaling Global block_size 64 -> 128. Align p_small up by <= 5% to p_large // k
             # so vLLM scales block_size *= k with ~0.6% slack instead of +101% waste!
-            hf_cfg = getattr(getattr(cfg_cur, "model_config", None), "hf_text_config", None)
-            if hf_cfg is None:
-                hf_cfg = getattr(getattr(cfg_cur, "model_config", None), "hf_config", None)
+            model_cfg_cur = getattr(cfg_cur, "model_config", None)
+            hf_raw = getattr(model_cfg_cur, "hf_config", None)
+            hf_cfg = (
+                getattr(model_cfg_cur, "hf_text_config", None)
+                or getattr(hf_raw, "text_config", None)
+                or hf_raw
+            )
             if hf_cfg is not None:
-                tp_sz = max(
-                    1,
-                    int(
-                        getattr(
-                            getattr(cfg_cur, "parallel_config", None),
-                            "tensor_parallel_size",
-                            1,
-                        )
-                        or 1
-                    ),
+                par_cfg_cur = getattr(cfg_cur, "parallel_config", None)
+                tp_sz = (
+                    1
+                    if bool(getattr(par_cfg_cur, "enable_dp_attention", False))
+                    else max(1, int(getattr(par_cfg_cur, "tensor_parallel_size", 1) or 1))
                 )
+
+                def _pos_ints(val: Any) -> list[int]:
+                    if isinstance(val, bool) or val is None:
+                        return []
+                    if isinstance(val, (int, float)):
+                        iv = int(val)
+                        return [iv] if iv > 0 else []
+                    if isinstance(val, (list, tuple)):
+                        out_i: list[int] = []
+                        for x in val:
+                            if not isinstance(x, bool) and isinstance(x, (int, float)) and int(x) > 0:
+                                out_i.append(int(x))
+                        return out_i
+                    return []
+
+                def _cfg_get(obj: Any, key: str) -> Any:
+                    if isinstance(obj, dict):
+                        return obj.get(key)
+                    return getattr(obj, key, None)
+
                 cand_geoms: set[tuple[int, int]] = set()
-                base_hk = int(getattr(hf_cfg, "num_key_value_heads", 0) or 0)
-                base_d = int(getattr(hf_cfg, "head_dim", 0) or 0)
-                if base_hk > 0 and base_d > 0:
-                    cand_geoms.add((max(1, base_hk // tp_sz), base_d))
+                base_hks = _pos_ints(_cfg_get(hf_cfg, "num_key_value_heads"))
+                base_ds = _pos_ints(_cfg_get(hf_cfg, "head_dim"))
+                if not base_ds:
+                    hs_c = _pos_ints(_cfg_get(hf_cfg, "hidden_size"))
+                    nh_c = _pos_ints(_cfg_get(hf_cfg, "num_attention_heads"))
+                    if hs_c and nh_c and nh_c[0] > 0 and (hs_c[0] % nh_c[0]) == 0:
+                        base_ds = [hs_c[0] // nh_c[0]]
+                if not base_hks:
+                    base_hks = _pos_ints(_cfg_get(hf_cfg, "num_attention_heads"))
+                if base_hks and base_ds:
+                    if len(base_hks) == len(base_ds) and len(base_hks) > 1:
+                        for bhk, bd in zip(base_hks, base_ds):
+                            cand_geoms.add((max(1, bhk // tp_sz), bd))
+                    else:
+                        for bhk in set(base_hks):
+                            for bd in set(base_ds):
+                                cand_geoms.add((max(1, bhk // tp_sz), bd))
+                fallback_hk = base_hks[0] if base_hks else 0
+                fallback_d = base_ds[0] if base_ds else 0
                 for hk_attr, d_attr in (
                     ("num_global_key_value_heads", "global_head_dim"),
                     ("num_key_value_heads", "global_head_dim"),
                     ("num_key_value_heads", "sliding_window_head_dim"),
                 ):
-                    ghk = int(getattr(hf_cfg, hk_attr, 0) or base_hk or 0)
-                    gd = int(getattr(hf_cfg, d_attr, 0) or 0)
-                    if ghk > 0 and gd > 0:
-                        cand_geoms.add((max(1, ghk // tp_sz), gd))
-                plc = getattr(hf_cfg, "per_layer_config", None)
+                    ghks = _pos_ints(_cfg_get(hf_cfg, hk_attr)) or ([fallback_hk] if fallback_hk > 0 else [])
+                    gds = _pos_ints(_cfg_get(hf_cfg, d_attr))
+                    for ghk in set(ghks):
+                        for gd in set(gds):
+                            cand_geoms.add((max(1, ghk // tp_sz), gd))
+                plc = _cfg_get(hf_cfg, "per_layer_config")
                 if isinstance(plc, (list, tuple)):
                     for pc in plc:
-                        phk = int(getattr(pc, "num_key_value_heads", 0) or base_hk or 0)
-                        pd = int(getattr(pc, "head_dim", 0) or base_d or 0)
-                        if phk > 0 and pd > 0:
-                            cand_geoms.add((max(1, phk // tp_sz), pd))
+                        phks = _pos_ints(_cfg_get(pc, "num_key_value_heads")) or (
+                            [fallback_hk] if fallback_hk > 0 else []
+                        )
+                        pds = _pos_ints(_cfg_get(pc, "head_dim")) or (
+                            [fallback_d] if fallback_d > 0 else []
+                        )
+                        for phk in set(phks):
+                            for pd in set(pds):
+                                cand_geoms.add((max(1, phk // tp_sz), pd))
                 if len(cand_geoms) >= 2:
                     p_small = int(spec.block_size) * int(spec.num_kv_heads) * int(ss)
                     best_pad: int | None = None
@@ -1651,6 +1758,7 @@ class ManifoldAttentionMetadataBuilder(TurboQuantMetadataBuilder):
         self._local_tail_ring_idx = 0
         self._in_cg_capture = False
         self._cg_locked = False
+        self._has_served_live_step = False
         self._bp_tail_high_water: int = 0
         self._local_tail_dec_cache_key: tuple[Any, ...] | None = None
         self._local_tail_dec_cache_r: int = 0
@@ -1708,8 +1816,29 @@ class ManifoldAttentionMetadataBuilder(TurboQuantMetadataBuilder):
 
     def update_draft_decode_metadata(self, metadata: ManifoldMetadata) -> None:
         """Capture-safe in-place draft decode metadata hook for vLLM V1 async speculators
-        (`EAGLE`/`MTP`/`StandaloneAR`/`DFlash`): all GPU tensors (`seq_lens`, `block_table`,
-        `slot_mapping`, `query_start_loc`) are persistent views updated directly by vLLM."""
+        (`EAGLE`/`MTP`/`StandaloneAR`/`DFlash`): invalidate all per-step dynamic host caches
+        on `metadata` (pure Python, zero GPU ops) while keeping GPU buffer views intact."""
+        if metadata is None:
+            return None
+        for _attr in (
+            "_mkv_d_sm_list",
+            "_mkv_v_sm_list",
+            "_mkv_pids0_cache",
+            "_mkv_exact_sl_list",
+            "_mkv_cached_track_batch",
+            "_mkv_pos_contiguous",
+            "_mkv_tail_blk0_list",
+            "_mkv_blk0_list",
+            "_mkv_sinks_saved_layers",
+            "_mkv_bp_tail_done_layers",
+            "_mkv_prefill_tail_done_layers",
+            "_mkv_p16_prefill_plan",
+            "_mkv_b64_prefill_plan",
+            "_mkv_subblock_plan",
+        ):
+            if hasattr(metadata, _attr):
+                with contextlib.suppress(Exception):
+                    delattr(metadata, _attr)
         return None
 
     def _ensure_tail_buf(self, num_reqs: int) -> None:
@@ -2152,7 +2281,11 @@ class ManifoldAttentionMetadataBuilder(TurboQuantMetadataBuilder):
         eff_num_decodes = num_decodes
         eff_num_decode_tokens = num_decode_tokens
         sl_cpu_eff = None if self._has_spec_decode else _cam_seq_lens_cpu(cam)
-        if not is_prefill_flag and not _is_graph_capturing(self.device):
+        if (
+            not is_prefill_flag
+            and not self._in_cg_capture
+            and not _is_graph_capturing(self.device)
+        ):
             num_reqs_m = int(cam.seq_lens.shape[0])
             has_zero_q_row = (
                 int(cam.num_actual_tokens) < num_reqs_m and int(cam.num_actual_tokens) > 0
@@ -2203,9 +2336,12 @@ class ManifoldAttentionMetadataBuilder(TurboQuantMetadataBuilder):
     def build_for_cudagraph_capture(
         self, common_attn_metadata: CommonAttentionMetadata
     ) -> ManifoldMetadata:
-        # Always reset mutable warmup dirt (b2s/sinks/adc/local_tail/nested) on every
-        # capture descriptor while keeping locked buffer allocations pointer-stable!
-        self._reset_warmup_state_for_capture()
+        # Reset mutable warmup dirt during initial capture while keeping allocations
+        # pointer-stable; once real serving has started (`_cg_locked and _has_served_live_step`),
+        # runtime DP idle dummy FULL-CG replays MUST NOT wipe live P=16 DC, exact sinks,
+        # Dual-Band carriers, local tails, or nested pages!
+        if not (self._cg_locked and self._has_served_live_step):
+            self._reset_warmup_state_for_capture()
         self._in_cg_capture = True
         cam = common_attn_metadata
         assert self.reorder_batch_threshold is not None
@@ -2272,6 +2408,7 @@ class ManifoldAttentionMetadataBuilder(TurboQuantMetadataBuilder):
 
     def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
         self._in_cg_capture = False
+        self._has_served_live_step = True
         cam = common_attn_metadata
         assert self.reorder_batch_threshold is not None
         num_decodes, _, num_decode_tokens, _ = split_decodes_and_prefills(
@@ -3044,6 +3181,60 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                 )
         return layer
 
+    def _resolve_sink_slot_budget(
+        self,
+        eff_tail_slots: int,
+        *,
+        cfg: Any,
+        use_local_tail: bool,
+        explicit_sink_slots: int,
+        is_grow: bool = False,
+    ) -> tuple[int, bool]:
+        """Compute bounded exact-sink slot count (`<= _DEFAULT_SINK_BUDGET_BYTES` aggregate
+        across all layers and `<= 64` for SWA) shared across cold-init, `cached_ok` grow,
+        and `ready_sig` checks. Returns `(n_sink_slots, capped_by_budget)`."""
+        if explicit_sink_slots > 0:
+            return explicit_sink_slots, True
+        prefix_cache_on = bool(
+            getattr(getattr(cfg, "cache_config", None), "enable_prefix_caching", False)
+        )
+        cfg_seqs_s = int(
+            getattr(getattr(cfg, "scheduler_config", None), "max_num_seqs", 0) or 0
+        )
+        if is_grow:
+            n_sink_slots = max(8, int(eff_tail_slots))
+        else:
+            if prefix_cache_on and use_local_tail and cfg_seqs_s > 0:
+                base_sink = max(2, cfg_seqs_s + min(cfg_seqs_s, 4))
+            else:
+                base_sink = (
+                    max(cfg_seqs_s, eff_tail_slots) if cfg_seqs_s > 0 else eff_tail_slots
+                )
+            sink_mult = 2 if prefix_cache_on else 1
+            sink_cap = max(2048, base_sink)
+            n_sink_slots = max(8, min(sink_cap, base_sink * sink_mult))
+        capped = False
+        if self.sliding_window is not None and self.sliding_window > 0:
+            if n_sink_slots > 64:
+                n_sink_slots = 64
+                capped = True
+        model_cfg_s = getattr(cfg, "model_config", None)
+        hf_raw_s = getattr(model_cfg_s, "hf_config", None)
+        hf_cfg_s = (
+            getattr(model_cfg_s, "hf_text_config", None)
+            or getattr(hf_raw_s, "text_config", None)
+            or hf_raw_s
+        )
+        n_layers_s = int(getattr(hf_cfg_s, "num_hidden_layers", 0) or 0)
+        if n_layers_s > 0:
+            bytes_per_sink_all = n_layers_s * 16 * self.num_kv_heads * self.head_size
+            if bytes_per_sink_all > 0:
+                budget_slots = max(8, _DEFAULT_SINK_BUDGET_BYTES // bytes_per_sink_all)
+                if n_sink_slots > budget_slots:
+                    n_sink_slots = budget_slots
+                    capped = True
+        return n_sink_slots, capped
+
     def _ensure_on_device(
         self,
         layer: Any,
@@ -3108,6 +3299,7 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                 and (
                     (not r_want_sinks)
                     or tail_slots <= r_tslots
+                    or bool(getattr(layer, "_mkv_sink_budget_capped", False))
                     or bool(getattr(layer, "_mkv_cg_locked", False))
                     or _parse_pos_int_env("VLLM_MANIFOLD_SINK_SLOTS") > 0
                 )
@@ -3147,7 +3339,7 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             and num_blocks >= 1
             and not _is_graph_capturing(dev)
         ):
-            reset_sidecars_for_cache_reset([layer])
+            reset_sidecars_for_cache_reset([layer], drop_p16_alias=True)
         if kv_ptr != 0 and num_blocks >= 1:
             layer._mkv_last_kv_ptr = kv_ptr
 
@@ -3240,9 +3432,14 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                 cur_sv = getattr(layer, "_mkv_sink_v", None)
                 if cur_sk is not None and cur_sv is not None:
                     old_n = int(cur_sk.shape[0])
-                    new_n = max(8, eff_tail_slots)
-                    if self.sliding_window is not None and self.sliding_window > 0:
-                        new_n = min(new_n, 64)
+                    new_n, sink_capped_g = self._resolve_sink_slot_budget(
+                        eff_tail_slots,
+                        cfg=cfg,
+                        use_local_tail=use_local_tail,
+                        explicit_sink_slots=explicit_sink_slots,
+                        is_grow=True,
+                    )
+                    layer._mkv_sink_budget_capped = bool(sink_capped_g)
                     if new_n > old_n:
                         with torch.inference_mode(False), torch.no_grad():
                             new_sk = torch.zeros(
@@ -3505,49 +3702,15 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                 layer._mkv_local_tail_kv = None
 
             if want_exact_sinks:
-                if explicit_sink_slots > 0:
-                    n_sink_slots = explicit_sink_slots
-                else:
-                    prefix_cache_on = bool(
-                        getattr(
-                            getattr(cfg, "cache_config", None),
-                            "enable_prefix_caching",
-                            False,
-                        )
-                    )
-                    cfg_seqs_s = int(
-                        getattr(getattr(cfg, "scheduler_config", None), "max_num_seqs", 0) or 0
-                    )
-                    if prefix_cache_on and use_local_tail and cfg_seqs_s > 0:
-                        # Avoid 4x APC sink bloat when eff_tail_slots includes 2x local_tail_cap.
-                        base_sink = max(2, cfg_seqs_s + min(cfg_seqs_s, 4))
-                    else:
-                        base_sink = max(cfg_seqs_s, eff_tail_slots) if cfg_seqs_s > 0 else eff_tail_slots
-                    sink_mult = 2 if prefix_cache_on else 1
-                    sink_cap = max(2048, base_sink)
-                    n_sink_slots = max(8, min(sink_cap, base_sink * sink_mult))
-                    # SWA layers evict tokens 0..3 once seq_len > sw: cap SWA sinks <= 64!
-                    if self.sliding_window is not None and self.sliding_window > 0:
-                        n_sink_slots = min(n_sink_slots, 64)
-                    # Cap aggregate exact-sink VRAM across all layers <= 512 MiB by default
-                    n_layers_s = int(
-                        getattr(
-                            getattr(getattr(cfg, "model_config", None), "hf_text_config", None)
-                            or getattr(getattr(cfg, "model_config", None), "hf_config", None),
-                            "num_hidden_layers",
-                            0,
-                        )
-                        or 0
-                    )
-                    if n_layers_s > 0:
-                        # 2 sides * 4 sinks * 2 B = 16 B per (Hk, D) per slot per layer
-                        bytes_per_sink_all = n_layers_s * 16 * self.num_kv_heads * D
-                        if bytes_per_sink_all > 0:
-                            n_sink_slots = min(
-                                n_sink_slots,
-                                max(8, _DEFAULT_SINK_BUDGET_BYTES // bytes_per_sink_all),
-                            )
+                n_sink_slots, sink_capped_c = self._resolve_sink_slot_budget(
+                    eff_tail_slots,
+                    cfg=cfg,
+                    use_local_tail=use_local_tail,
+                    explicit_sink_slots=explicit_sink_slots,
+                    is_grow=False,
+                )
                 layer._mkv_sink_slots = n_sink_slots
+                layer._mkv_sink_budget_capped = bool(sink_capped_c)
                 layer._mkv_sink_k = torch.zeros(
                     (n_sink_slots, NUM_EXACT_SINKS, self.num_kv_heads, D),
                     device=dev,
@@ -5269,8 +5432,63 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                 done_bp.add(id(layer))
                 return
             d = int(meta.num_decode_tokens)
+            n_dec_bp = min(
+                int(meta.num_decodes),
+                d,
+                int(meta.seq_lens.shape[0]),
+                int(meta.block_table.shape[0]),
+                int(meta.tail_blk_table.shape[0]),
+                N,
+            )
             if d > 0 and ctrl_pre is not None and not in_cg_cap:
                 self._evict_nested_on_slot_zero(layer, ctrl_pre, slot_mapping[: min(d, N)], block_size, meta=meta)
+            if n_dec_bp > 0:
+                k_bp = key[:n_dec_bp].reshape(n_dec_bp, self.num_kv_heads, self.head_size)
+                v_bp = value[:n_dec_bp].reshape(n_dec_bp, self.num_kv_heads, self.head_size)
+                if k_bp.stride(-1) != 1:
+                    k_bp = k_bp.contiguous()
+                if v_bp.stride(-1) != 1:
+                    v_bp = v_bp.contiguous()
+                kv_bp = kv_cache.transpose(1, 2)
+                R_bp = layer._tq_PiT
+                R_k_bp = getattr(layer, "_mkv_R_k", R_bp)
+                pos_off_bp = int(getattr(meta, "pos_offset", 0))
+                carrier_bp = self._resolve_dual_band_carrier(
+                    layer,
+                    meta=meta,
+                    require_meta_contiguous=True,
+                )
+                if carrier_bp is not None:
+                    layer._mkv_stored_stripped = True
+                else:
+                    layer._mkv_stored_unstripped = True
+                manifold_tail_update_and_flush(
+                    key=k_bp,
+                    value=v_bp,
+                    kv_cache=kv_bp,
+                    block_table=meta.block_table[:n_dec_bp],
+                    seq_lens=meta.seq_lens[:n_dec_bp],
+                    R_v=R_bp,
+                    R_k=R_k_bp,
+                    preset=self.preset,
+                    tail_blk_table=meta.tail_blk_table[:n_dec_bp],
+                    blk_to_sink=getattr(layer, "_mkv_blk_to_sink", None) if self.sinks is None else None,
+                    sink_k=getattr(layer, "_mkv_sink_k", None) if self.sinks is None else None,
+                    sink_v=getattr(layer, "_mkv_sink_v", None) if self.sinks is None else None,
+                    tail_kv_buf=None,
+                    tail_sub_blk=tail_sub_blk,
+                    dual_band_carrier=carrier_bp,
+                    pos_offset=pos_off_bp,
+                    absorbed_rv=is_absorbed_rv_enabled(layer),
+                    slot_mapping=slot_mapping[:n_dec_bp],
+                    skip_sinks_blk0=(self.sinks is None),
+                )
+                done_bp = getattr(meta, "_mkv_bp_tail_done_layers", None)
+                if not isinstance(done_bp, set):
+                    done_bp = set()
+                    with contextlib.suppress(Exception):
+                        meta._mkv_bp_tail_done_layers = done_bp  # type: ignore[attr-defined]
+                done_bp.add(id(layer))
             if d > 0 and d >= N:
                 return
 
@@ -6173,18 +6391,29 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             )
         else:
             want_nested = want_nested_stage and ctrl is not None
-            need_sink_sync = (
+            # OPT-7: Fuse inline exact-sink updates directly inside `manifold_store` for
+            # single-token decode (`not meta.is_prefill`) and `b64_uniform_verify` so
+            # `return_rotated` stays False (preserving `absorbed_rv` V-sanitize elision and
+            # eliminating a second `_manifold_update_existing_sinks_kernel` per layer!).
+            inline_sink_store = (
                 have_sinks_upd
                 and meta is not None
                 and (
                     not meta.is_prefill
-                    or (d == 0 and int(meta.num_decodes) > 0)
                     or (
                         b64_uniform_verify
                         and int(meta.num_decodes) == 0
                         and k.shape[0] >= u_qlen_upd
                     )
                 )
+            )
+            need_sink_sync = (
+                have_sinks_upd
+                and not inline_sink_store
+                and meta is not None
+                and meta.is_prefill
+                and d == 0
+                and int(meta.num_decodes) > 0
             )
             skip_sinks_b64 = self.sinks is None
             k_in = k
@@ -6440,6 +6669,9 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                     skip_sinks_blk0=skip_sinks_b64,
                     copy_sub_src=store_copy_src,
                     copy_sub_dst=store_copy_dst,
+                    blk_to_sink=(b2s_upd if inline_sink_store else None),
+                    sink_k=(sink_k_upd if inline_sink_store else None),
+                    sink_v=(sink_v_upd if inline_sink_store else None),
                 )
                 if do_store
                 else None
@@ -6528,6 +6760,113 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                     is_uniform_verify=b64_uniform_verify,
                     u_qlen=u_qlen_upd,
                 )
+        # Fulfill `forward_includes_kv_cache_update = False` for `use_local_tail` decode
+        # (pure decode + mixed-batch decode) AND prefill trailing partial sub-blocks (both
+        # `use_bp_tail` and `use_local_tail`), so `do_kv_cache_update(k, v) -> forward(q, None, None)`
+        # never reads stale/zero tail slots and `forward(q, k, v)` never double-writes!
+        if (
+            not is_anchor_cache_pre
+            and meta is not None
+            and device.type in ("cuda", "xpu")
+            and _HAVE_MANIFOLD_TRITON
+            and meta.tail_blk_table is not None
+            and not getattr(meta, "has_spec_decode", False)
+            and _is_tail_block_size_compatible(int(block_size), tail_sub_blk)
+        ):
+            use_loc_upd = bool(getattr(meta, "use_local_tail", False))
+            tail_kv_loc_upd = (
+                getattr(layer, "_mkv_local_tail_kv", None)
+                if (use_loc_upd and layer is not None)
+                else None
+            )
+            if use_loc_upd and tail_kv_loc_upd is not None:
+                n_dec_loc = 0
+                if not meta.is_prefill:
+                    n_dec_loc = min(
+                        int(meta.seq_lens.shape[0]),
+                        int(meta.block_table.shape[0]),
+                        int(meta.tail_blk_table.shape[0]),
+                        int(k.shape[0]),
+                    )
+                elif d == 0 and int(meta.num_decodes) > 0 and int(meta.num_decode_tokens) > 0:
+                    n_dec_loc = min(
+                        int(meta.num_decodes),
+                        int(meta.num_decode_tokens),
+                        int(meta.seq_lens.shape[0]),
+                        int(meta.block_table.shape[0]),
+                        int(meta.tail_blk_table.shape[0]),
+                        int(k.shape[0]),
+                    )
+                if n_dec_loc > 0:
+                    R_loc_u = layer._tq_PiT
+                    R_k_loc_u = getattr(layer, "_mkv_R_k", R_loc_u)
+                    manifold_tail_update_and_flush(
+                        key=k[:n_dec_loc],
+                        value=v[:n_dec_loc],
+                        kv_cache=kv_cache,
+                        block_table=meta.block_table[:n_dec_loc],
+                        seq_lens=meta.seq_lens[:n_dec_loc],
+                        R_v=R_loc_u,
+                        R_k=R_k_loc_u,
+                        preset=self.preset,
+                        tail_blk_table=meta.tail_blk_table[:n_dec_loc],
+                        blk_to_sink=(b2s_upd if have_sinks_upd else None),
+                        sink_k=(sink_k_upd if have_sinks_upd else None),
+                        sink_v=(sink_v_upd if have_sinks_upd else None),
+                        tail_kv_buf=tail_kv_loc_upd,
+                        tail_sub_blk=tail_sub_blk,
+                        dual_band_carrier=carrier,
+                        pos_offset=pos_off,
+                        absorbed_rv=absorbed_rv,
+                        slot_mapping=sm_slice[:n_dec_loc],
+                        skip_sinks_blk0=(self.sinks is None),
+                    )
+                    done_bp_l = getattr(meta, "_mkv_bp_tail_done_layers", None)
+                    if not isinstance(done_bp_l, set):
+                        done_bp_l = set()
+                        with contextlib.suppress(Exception):
+                            meta._mkv_bp_tail_done_layers = done_bp_l  # type: ignore[attr-defined]
+                    done_bp_l.add(id(layer))
+            if (
+                meta.is_prefill
+                and not in_cg_cap
+                and not b64_uniform_verify
+                and not is_p16_uniform_verify_upd
+                and (not use_loc_upd or tail_kv_loc_upd is not None)
+            ):
+                qsl_pt = (
+                    meta.query_start_loc_cpu.tolist()
+                    if meta.query_start_loc_cpu is not None
+                    else meta.query_start_loc.tolist()
+                )
+                sl_pt = self._exact_seq_lens_list(meta)
+                start_r_pt = int(meta.num_decodes) if int(meta.num_decode_tokens) > 0 else 0
+                nr_pt = min(len(qsl_pt) - 1, len(sl_pt), int(meta.tail_blk_table.shape[0]))
+                if nr_pt > start_r_pt:
+                    k_full_pt = key[:N].reshape(N, self.num_kv_heads, self.head_size)
+                    v_full_pt = value[:N].reshape(N, self.num_kv_heads, self.head_size)
+                    if k_full_pt.stride(-1) != 1:
+                        k_full_pt = k_full_pt.contiguous()
+                    if v_full_pt.stride(-1) != 1:
+                        v_full_pt = v_full_pt.contiguous()
+                    self._update_prefill_tail(
+                        layer,
+                        k_full_pt,
+                        v_full_pt,
+                        kv_cache,
+                        meta,
+                        qsl_pt,
+                        sl_pt,
+                        layer._tq_PiT,
+                        req_indices=list(range(start_r_pt, nr_pt)),
+                    )
+                    done_pt_l = getattr(meta, "_mkv_prefill_tail_done_layers", None)
+                    if not isinstance(done_pt_l, set):
+                        done_pt_l = set()
+                        with contextlib.suppress(Exception):
+                            meta._mkv_prefill_tail_done_layers = done_pt_l  # type: ignore[attr-defined]
+                    done_pt_l.add(id(layer))
+
         if need_rot and rot_pair is not None and meta is not None and layer is not None:
             rot_map = getattr(meta, "_mkv_prefill_rot_by_layer", None)
             if not isinstance(rot_map, dict):
@@ -6571,6 +6910,9 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
         skip_sinks_blk0: bool = True,
         copy_sub_src: torch.Tensor | None = None,
         copy_sub_dst: torch.Tensor | None = None,
+        blk_to_sink: torch.Tensor | None = None,
+        sink_k: torch.Tensor | None = None,
+        sink_v: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         eff_absorbed = (
             is_absorbed_rv_enabled(layer) if absorbed_rv is None else bool(absorbed_rv)
@@ -6596,6 +6938,9 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             skip_sinks_blk0=skip_sinks_blk0,
             copy_sub_src=copy_sub_src,
             copy_sub_dst=copy_sub_dst,
+            blk_to_sink=blk_to_sink,
+            sink_k=sink_k,
+            sink_v=sink_v,
             is_swa=(self.sliding_window is not None and self.sliding_window > 0),
         )
 
@@ -6768,6 +7113,9 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
         skip_reqs: set[int] | None = None,
     ) -> None:
         """Populate/flush the BlockPool-backed 64-token BF16 tail after prefill."""
+        done_pt = getattr(attn_metadata, "_mkv_prefill_tail_done_layers", None)
+        if isinstance(done_pt, set) and layer is not None and id(layer) in done_pt:
+            return
         tail_blk_table = getattr(attn_metadata, "tail_blk_table", None)
         tail_sub_blk = int(getattr(attn_metadata, "tail_sub_blk", _TAIL_SUB_BLK))
         tail_ring_pages = int(getattr(attn_metadata, "tail_ring_pages", 1))
@@ -7340,9 +7688,9 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
 
             out_view: torch.Tensor | None = None
             out_aliases_in = (
-                output.data_ptr() == query.data_ptr()
-                or (key is not None and output.data_ptr() == key.data_ptr())
-                or (value is not None and output.data_ptr() == value.data_ptr())
+                _tensors_storage_overlap(output[:N], query[:N])
+                or _tensors_storage_overlap(output[:N], key)
+                or _tensors_storage_overlap(output[:N], value)
             )
             if (
                 output_scale is None
@@ -7418,6 +7766,10 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                     positions=decode_positions,
                     kv_usage_ratio=getattr(attn_metadata, "kv_usage_ratio", None),
                 )
+                parent_bp_done = getattr(attn_metadata, "_mkv_bp_tail_done_layers", None)
+                if isinstance(parent_bp_done, set):
+                    with contextlib.suppress(Exception):
+                        decode_meta._mkv_bp_tail_done_layers = parent_bp_done  # type: ignore[attr-defined]
                 dec_out = self._decode_attention(
                     q[:num_decode_tokens],
                     kv_cache,
@@ -7485,6 +7837,10 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                     if isinstance(parent_sinks_done, set):
                         with contextlib.suppress(Exception):
                             prefill_meta._mkv_sinks_saved_layers = parent_sinks_done  # type: ignore[attr-defined]
+                    parent_pt_done = getattr(attn_metadata, "_mkv_prefill_tail_done_layers", None)
+                    if isinstance(parent_pt_done, set):
+                        with contextlib.suppress(Exception):
+                            prefill_meta._mkv_prefill_tail_done_layers = parent_pt_done  # type: ignore[attr-defined]
                     # Forward mixed-batch prefill_rot slice from parent metadata
                     parent_rmap = getattr(attn_metadata, "_mkv_prefill_rot_by_layer", None)
                     if (
@@ -7668,10 +8024,18 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
         ctrl = getattr(kv_layer, "_mkv_nested_controller", None) if kv_layer is not None else None
         bp_done_set = getattr(attn_metadata, "_mkv_bp_tail_done_layers", None)
         bp_already_done = isinstance(bp_done_set, set) and layer is not None and id(layer) in bp_done_set
+        is_true_kv_sharing_dec = self._kv_sharing_target_name(layer) is not None
+        is_kv_none_dec = self._is_kv_sharing_layer(layer, key, value, check_kv_none=True)
+        # If an owning layer entered decode with `key=None/value=None` WITHOUT having
+        # updated tail via `do_kv_cache_update()`, bypass tail reads so stale/uninitialized
+        # tail slots can never be read over write-through `kv_cache`!
+        if (not bp_already_done) and is_kv_none_dec and (not is_true_kv_sharing_dec):
+            tail_blk_table = None
+            tail_kv_buf = None
         tail_updated_here = bp_already_done
         if (
             not bp_already_done
-            and not self._is_kv_sharing_layer(layer, key, value, check_kv_none=True)
+            and not is_kv_none_dec
             and tail_blk_table is not None
             and _is_tail_block_size_compatible(int(kv_cache.shape[1]), tail_sub_blk)
         ):
@@ -10075,7 +10439,10 @@ class Manifold5B4BFP16Backend(ManifoldAttentionBackend):
 
 
 class Manifold5B5BFP16Backend(ManifoldAttentionBackend):
-    supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = ["manifold_5b5b_fp16"]
+    supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
+        "manifold_5b5b_fp16",
+        "manifold_5b5b",
+    ]
     _preset_name: ClassVar[str | None] = "manifold_5b5b_fp16"
 
     @staticmethod
@@ -10084,7 +10451,7 @@ class Manifold5B5BFP16Backend(ManifoldAttentionBackend):
 
     @classmethod
     def supports_kv_cache_dtype(cls, kv_cache_dtype: CacheDType | None) -> bool:
-        return kv_cache_dtype == "manifold_5b5b_fp16"
+        return kv_cache_dtype in ("manifold_5b5b_fp16", "manifold_5b5b")
 
 
 class Giga2B2BBackend(ManifoldAttentionBackend):
