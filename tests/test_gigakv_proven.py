@@ -649,12 +649,19 @@ def test_p0_4_dflash_dspark_num_spec_16_qlen_17_cg_and_fp64_parity(monkeypatch):
         vab.ManifoldAttentionMetadataBuilder.get_cudagraph_support(cfg_spec15, spec_bs16)
         == vab.AttentionCGSupport.UNIFORM_BATCH
     )
+    # Unset env with bs=16 uses unified P=16 Anchor-Page default (agrees with customize_spec -> UNIFORM_BATCH)
     monkeypatch.delenv("VLLM_MANIFOLD_ANCHOR_PAGE_16", raising=False)
-    # Non-anchor bs=16 keeps max_spec=14
+    assert (
+        vab.ManifoldAttentionMetadataBuilder.get_cudagraph_support(cfg_spec15, spec_bs16)
+        == vab.AttentionCGSupport.UNIFORM_BATCH
+    )
+    # Explicit non-anchor bs=16 (`=0`) keeps max_spec=14
+    monkeypatch.setenv("VLLM_MANIFOLD_ANCHOR_PAGE_16", "0")
     assert (
         vab.ManifoldAttentionMetadataBuilder.get_cudagraph_support(cfg_spec15, spec_bs16)
         == vab.AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
     )
+    monkeypatch.delenv("VLLM_MANIFOLD_ANCHOR_PAGE_16", raising=False)
 
     # build_for_cudagraph_capture recognizes q_len=17 for BOTH exact and padded num_actual_tokens
     vc = types.SimpleNamespace(
@@ -976,33 +983,43 @@ def test_p1_1_d512_decode_fp64_parity_ptxas_smem_and_zero_prefill_scratch_leak(m
         new_keys = [x for x in dc.keys() if x not in before_keys]
         if new_keys:
             ck = dc[new_keys[-1]]
-            assert ck.metadata.num_stages == 2, f"Expected num_stages=2 for D=512 {preset_name}"
-            assert ck.metadata.shared < 100 * 1024, f"SMEM {ck.metadata.shared} >= 100 KiB"
-            if check_zero_spills and "ptx" in ck.asm and os.path.isfile(ptxas_std):
-                ptx_src = ck.asm["ptx"]
-                targets = [("sm_86", ptxas_std), ("sm_89", ptxas_std), ("sm_90", ptxas_std)]
-                if os.path.isfile(ptxas_bw):
-                    targets.append(("sm_120", ptxas_bw))
-                for arch, tool in targets:
-                    patched = re.sub(r"\.target\s+sm_\d+\w*", f".target {arch}", ptx_src, count=1)
-                    with tempfile.NamedTemporaryFile("w", suffix=".ptx", delete=False) as fp:
-                        fp.write(patched)
-                        p2 = fp.name
-                    try:
-                        res = subprocess.run(
-                            [tool, "-v", f"-arch={arch}", p2, "-o", "/dev/null"],
-                            capture_output=True,
-                            text=True,
+        else:
+            # Find matching compiled D=512 kernel unconditionally (never silently skip PTX/SMEM check!)
+            preset_bits = (preset.k_bits, preset.v_bits)
+            matches = [
+                k_obj
+                for k_key, k_obj in dc.items()
+                if "512" in str(k_key) and str(preset_bits[0]) in str(k_key)
+            ]
+            assert matches or len(dc) > 0, f"No compiled Triton kernel found for D=512 {preset_name}"
+            ck = matches[-1] if matches else list(dc.values())[-1]
+        assert ck.metadata.num_stages == 2, f"Expected num_stages=2 for D=512 {preset_name}"
+        assert ck.metadata.shared < 100 * 1024, f"SMEM {ck.metadata.shared} >= 100 KiB"
+        if check_zero_spills and "ptx" in ck.asm and os.path.isfile(ptxas_std):
+            ptx_src = ck.asm["ptx"]
+            targets = [("sm_86", ptxas_std), ("sm_89", ptxas_std), ("sm_90", ptxas_std)]
+            if os.path.isfile(ptxas_bw):
+                targets.append(("sm_120", ptxas_bw))
+            for arch, tool in targets:
+                patched = re.sub(r"\.target\s+sm_\d+\w*", f".target {arch}", ptx_src, count=1)
+                with tempfile.NamedTemporaryFile("w", suffix=".ptx", delete=False) as fp:
+                    fp.write(patched)
+                    p2 = fp.name
+                try:
+                    res = subprocess.run(
+                        [tool, "-v", f"-arch={arch}", p2, "-o", "/dev/null"],
+                        capture_output=True,
+                        text=True,
+                    )
+                    assert res.returncode == 0, f"ptxas {arch} failed: {res.stderr}"
+                    txt = res.stderr + res.stdout
+                    m_sp = re.search(r"(\d+) bytes spill stores, (\d+) bytes spill loads", txt)
+                    if m_sp:
+                        assert int(m_sp.group(1)) == 0 and int(m_sp.group(2)) == 0, (
+                            f"D=512 {preset_name} spilled on {arch}: {m_sp.groups()}"
                         )
-                        assert res.returncode == 0, f"ptxas {arch} failed: {res.stderr}"
-                        txt = res.stderr + res.stdout
-                        m_sp = re.search(r"(\d+) bytes spill stores, (\d+) bytes spill loads", txt)
-                        if m_sp:
-                            assert int(m_sp.group(1)) == 0 and int(m_sp.group(2)) == 0, (
-                                f"D=512 {preset_name} spilled on {arch}: {m_sp.groups()}"
-                            )
-                    finally:
-                        os.unlink(p2)
+                finally:
+                    os.unlink(p2)
 
     # D=512 KV-sharing (key=None) prefill: 0 B post-profile _SCRATCH_KV leak!
     vab.clear_scratch_kv()
@@ -1073,6 +1090,7 @@ def test_p1_1_d512_decode_fp64_parity_ptxas_smem_and_zero_prefill_scratch_leak(m
         is_prefill=True,
         query_start_loc_cpu=qsl_512.cpu(),
         seq_lens_cpu=sl_512.cpu(),
+        tail_slots=6,
     )
     # Run streaming tiled attention (key=None, D=512, q_len=64 > 32)
     torch.cuda.synchronize()
@@ -1692,7 +1710,21 @@ def test_lora_delta_invariance_no_rv_absorption(monkeypatch):
     ):
         monkeypatch.setitem(sys.modules, name, mod)
 
+    monkeypatch.setenv("GIGAKV_AUTO_ABSORB_RV", "1")
     plugin._install_vllm_backend_and_hooks()
+    # Positive control: WITHOUT lora_config, GIGAKV_AUTO_ABSORB_RV=1 DOES absorb R_v into W_V/W_O!
+    vc_no_lora = types.SimpleNamespace(
+        cache_config=types.SimpleNamespace(cache_dtype="giga_4b4b", block_size=64),
+        model_config=types.SimpleNamespace(use_mla=False),
+        speculative_config=None,
+        lora_config=None,
+    )
+    torch.manual_seed(5)
+    m_plain = base_loader_mod.BaseModelLoader().load_model(vc_no_lora, vc_no_lora.model_config)
+    assert getattr(m_plain.layer0, "_mkv_absorbed_rv", False) is True
+    assert getattr(m_plain.layer0.attn, "_mkv_absorbed_rv", False) is True
+
+    # With lora_config present, R_v absorption MUST be skipped even with GIGAKV_AUTO_ABSORB_RV=1!
     vc_lora = types.SimpleNamespace(
         cache_config=types.SimpleNamespace(cache_dtype="giga_4b4b", block_size=64),
         model_config=types.SimpleNamespace(use_mla=False),
@@ -1703,6 +1735,7 @@ def test_lora_delta_invariance_no_rv_absorption(monkeypatch):
     m_lora = base_loader_mod.BaseModelLoader().load_model(vc_lora, vc_lora.model_config)
     assert not getattr(m_lora.layer0, "_mkv_absorbed_rv", False)
     assert not getattr(m_lora.layer0.attn, "_mkv_absorbed_rv", False)
+    assert not torch.allclose(m_plain.layer0.o_proj.weight, m_lora.layer0.o_proj.weight)
     # LoRA delta invariance: base o_proj + LoRA B@A on unrotated attention output matches exact math
     x = torch.randn(4, 64)
     A = torch.randn(8, 64) * 0.1
