@@ -1014,6 +1014,17 @@ def register(force: bool = False) -> RegistrationResult:
             reg_items = {k: v for k, v in registry.items() if k in _BACKEND_ENUM_MAP}
         else:
             reg_items = dict(registry)
+        # Register compat alias `manifold_5b5b` alongside `manifold_5b5b_fp16` so
+        # vLLM's `get_kv_quant_mode("manifold_5b5b")` returns a real quantized mode
+        # instead of KVQuantMode.NONE (#486 P0-1).
+        if "manifold_5b5b_fp16" in reg_items and "manifold_5b5b" not in reg_items:
+            h_5b = reg_items["manifold_5b5b_fp16"]
+            try:
+                reg_items["manifold_5b5b"] = type(h_5b)(
+                    dtype="manifold_5b5b", cfg=PRESETS["manifold_5b5b_fp16"]
+                )
+            except Exception:  # noqa: BLE001
+                reg_items["manifold_5b5b"] = h_5b
         reg_dtypes = tuple(reg_items)
 
         hook_path, hook, custom_mode, errors = _find_hook()
@@ -2110,6 +2121,7 @@ def _install_metadata_builder_dtype_hook() -> None:
                                     if lyr is not None:
                                         lyr._mkv_p16_spec_pad = scaled_pad
                                         lyr._mkv_p16_block_ratio = ratio
+                                        lyr._mkv_p16_kernel_ratio = ratio
         except Exception:  # noqa: BLE001
             pass
         return res
@@ -3921,6 +3933,11 @@ def _install_vllm_backend_and_hooks() -> List[str]:
                         attn_selector_config = _fallback_selector_config(
                             attn_selector_config, kv_dtype
                         )
+                elif selected_backend in registered_enums.values():
+                    # Explicit --attention-backend GIGA_*/MANIFOLD_* on a non-compressed
+                    # layer ("auto"/"fp8" skip layer, VLM encoder, draft, or downgraded layer):
+                    # clear selected_backend so upstream selects a valid backend (#486 P1-2).
+                    selected_backend = None
                 return _orig(
                     cls, selected_backend, attn_selector_config, *args, **kwargs
                 )
@@ -4079,6 +4096,8 @@ def _install_vllm_backend_and_hooks() -> List[str]:
                             attn_selector_config = _fallback_selector_config(
                                 attn_selector_config, kv_dtype
                             )
+                        elif selected_backend in registered_enums.values():
+                            selected_backend = None
                         return _orig(
                             cls, selected_backend, attn_selector_config, *args, **kwargs
                         )

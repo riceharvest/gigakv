@@ -3706,3 +3706,106 @@ def test_wave10_all_plugin_codec_kernels_backend_proofs(monkeypatch):
     ldr_w10 = ml_pkg_w10.get_model_loader()
     ldr_w10.load_model(vc_diff, diff_mc)
     assert ldr_w10.last_dt == "auto" and vc_diff.cache_config.cache_dtype == "auto"
+
+
+def test_wave11_plugin_compat_alias_and_explicit_backend_proofs(monkeypatch):
+    """Wave-11 mechanistic proofs (#486-#488) for gigakv/plugin.py:
+    1. #486 P0 (#1): `plugin.register()` registers compat alias `"manifold_5b5b"` via
+       `register_kv_cache_dtype` alongside `"manifold_5b5b_fp16"` so `get_kv_quant_mode("manifold_5b5b")`
+       returns a real quantized handler (not `KVQuantMode.NONE`).
+    2. #486 P1 (#2): Explicit `--attention-backend GIGA_*`/`MANIFOLD_*` clears `selected_backend = None`
+       on non-compressed `"auto"`/`"fp8"` layers in BOTH `_mkv_plat_get_attn_backend_cls` (CUDA/ROCm)
+       and `_mkv_xpu_get_attn_backend_cls` (XPU).
+    3. #483/#487 cleanup: `_mkv_create_metadata_builders` stamps `lyr._mkv_p16_kernel_ratio = ratio`.
+    """
+    from dataclasses import dataclass, replace
+    from gigakv import plugin
+
+    # 1. #486 P0 (#1): register() registers "manifold_5b5b" via register_kv_cache_dtype
+    reg_handlers: dict = {}
+    cache_mod = types.ModuleType("vllm.config.cache")
+    def _fake_register_kv(name, handler):
+        reg_handlers[name] = handler
+    cache_mod.register_kv_cache_dtype = _fake_register_kv
+    cache_mod.get_kv_cache_dtype_handler = lambda name: reg_handlers.get(name)
+    monkeypatch.setitem(sys.modules, "vllm.config.cache", cache_mod)
+
+    reg_mod = types.ModuleType("vllm.v1.attention.backends.registry")
+    class _FakeEnumW11:
+        @classmethod
+        def register(cls, name, path):
+            obj = types.SimpleNamespace(name=name, get_path=lambda p=path: p)
+            setattr(cls, name, obj)
+            return obj
+    reg_mod.AttentionBackendEnum = _FakeEnumW11
+    monkeypatch.setitem(sys.modules, "vllm.v1.attention.backends.registry", reg_mod)
+
+    # 2. #486 P1 (#2): explicit GIGA_5B5B backend on "auto"/"fp8" layer clears selected_backend=None on CUDA & XPU
+    cuda_seen: list = []
+    cuda_mod = types.ModuleType("vllm.platforms.cuda")
+    class _FakeCudaW11:
+        @classmethod
+        def get_attn_backend_cls(cls, selected_backend, attn_selector_config, *args, **kwargs):
+            cuda_seen.append((selected_backend, attn_selector_config.kv_cache_dtype))
+            return "DEFAULT_CUDA" if selected_backend is None else selected_backend.get_path()
+    cuda_mod.CudaPlatformBase = _FakeCudaW11
+    monkeypatch.setitem(sys.modules, "vllm.platforms.cuda", cuda_mod)
+
+    xpu_seen: list = []
+    xpu_mod = types.ModuleType("vllm.platforms.xpu")
+    class _FakeXpuW11:
+        @classmethod
+        def get_attn_backend_cls(cls, selected_backend, attn_selector_config, *args, **kwargs):
+            xpu_seen.append((selected_backend, attn_selector_config.kv_cache_dtype))
+            return "DEFAULT_XPU" if selected_backend is None else selected_backend.get_path()
+    xpu_mod.XPUPlatformBase = _FakeXpuW11
+    monkeypatch.setitem(sys.modules, "vllm.platforms.xpu", xpu_mod)
+
+    monkeypatch.setattr(plugin, "have_vllm", lambda: True)
+    plugin.reset_registration()
+    try:
+        res = plugin.register(force=True)
+        assert "manifold_5b5b" in reg_handlers, f"manifold_5b5b missing from register_kv_cache_dtype: {sorted(reg_handlers)}"
+        assert reg_handlers["manifold_5b5b"].dtype == "manifold_5b5b"
+        assert "manifold_5b5b" in res.registered
+
+        giga_enum = getattr(_FakeEnumW11, "GIGA_5B5B")
+        for non_comp_dt in ("auto", "fp8_e4m3"):
+            assert _FakeCudaW11.get_attn_backend_cls(
+                giga_enum, types.SimpleNamespace(kv_cache_dtype=non_comp_dt)
+            ) == "DEFAULT_CUDA"
+            assert cuda_seen[-1] == (None, non_comp_dt)
+            assert _FakeXpuW11.get_attn_backend_cls(
+                giga_enum, types.SimpleNamespace(kv_cache_dtype=non_comp_dt)
+            ) == "DEFAULT_XPU"
+            assert xpu_seen[-1] == (None, non_comp_dt)
+    finally:
+        plugin.reset_registration()
+
+    # 3. #483/#487 cleanup: _mkv_create_metadata_builders stamps lyr._mkv_p16_kernel_ratio = ratio
+    @dataclass
+    class _SpecW11:
+        block_size: int = 64
+        page_size_padded: int | None = 4 * 2128
+        kv_quant_mode: object = None
+        dtype: torch.dtype = torch.uint8
+
+    wu_mod = types.ModuleType("vllm.v1.worker.utils")
+    class _FakeAGW11:
+        def __init__(self):
+            self.backend = types.SimpleNamespace(get_name=lambda: "GIGA_5B5B", is_ssm=lambda: False)
+            self.layer_names = ["layer0"]
+            self.kv_cache_spec = _SpecW11(block_size=64, page_size_padded=4 * 2128)
+            self.metadata_builders = []
+        def create_metadata_builders(self, vllm_config, device):
+            self.metadata_builders = [types.SimpleNamespace(kv_cache_spec=replace(self.kv_cache_spec, block_size=16))]
+    wu_mod.AttentionGroup = _FakeAGW11
+    monkeypatch.setitem(sys.modules, "vllm.v1.worker.utils", wu_mod)
+    plugin._install_metadata_builder_dtype_hook()
+    lyr0 = types.SimpleNamespace()
+    vc_ag = types.SimpleNamespace(
+        cache_config=types.SimpleNamespace(cache_dtype="giga_5b5b"),
+        compilation_config=types.SimpleNamespace(static_forward_context={"layer0": lyr0}),
+    )
+    _FakeAGW11().create_metadata_builders(vc_ag, "cpu")
+    assert lyr0._mkv_p16_kernel_ratio == 4 and lyr0._mkv_p16_block_ratio == 4
