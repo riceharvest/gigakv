@@ -285,8 +285,9 @@ class ManifoldNestedDemotionController:
         self._k1_py: List[int] = [-1] * self.max_pages
         self._v1_py: List[int] = [-1] * self.max_pages
         self._pages: Dict[int, Any] = {}
-        self._active_seq_pages: Dict[int, List[int]] = {}
-        self._seq_turn_starts: Dict[int, List[int]] = {}
+        self._active_seq_pages: Dict[Any, List[int]] = {}
+        self._seq_turn_starts: Dict[Any, List[int]] = {}
+        self._next_anon_skey: int = -1
         self._registered_pages: set[int] = set()
         self.freed_block_ids: List[int] = []
         self.total_reclaimed_plane1_blocks: int = 0
@@ -383,6 +384,7 @@ class ManifoldNestedDemotionController:
         self._pages.clear()
         self._active_seq_pages.clear()
         self._seq_turn_starts.clear()
+        self._next_anon_skey = -1
         self._registered_pages.clear()
         self.freed_block_ids.clear()
         self.tiers.fill_(TIER_K4V4)
@@ -439,10 +441,21 @@ class ManifoldNestedDemotionController:
             return total
         return sum(self._page_physical_bytes(p) for p in self._pages.values())
 
-    def record_turn(self, seq_key: int, page_indices: List[int]) -> None:
+    @staticmethod
+    def _normalize_seq_key(seq_key: Any) -> Any:
+        if isinstance(seq_key, int):
+            return int(seq_key)
+        try:
+            hash(seq_key)
+            return seq_key
+        except TypeError:
+            return str(seq_key)
+
+    def record_turn(self, seq_key: Any, page_indices: List[int]) -> None:
         """Record a turn boundary for `seq_key` so recent turns stay protected at K4V4."""
         n_pages = len(page_indices)
-        starts = self._seq_turn_starts.setdefault(int(seq_key), [])
+        nk = self._normalize_seq_key(seq_key)
+        starts = self._seq_turn_starts.setdefault(nk, [])
         if not starts or starts[-1] < n_pages:
             starts.append(n_pages)
             if len(starts) > 512:
@@ -456,11 +469,11 @@ class ManifoldNestedDemotionController:
         *,
         num_blocks: int,
         is_prefill: bool = False,
-        seq_keys: Optional[List[int]] = None,
+        seq_keys: Optional[List[Any]] = None,
         sl_list: Optional[List[int]] = None,
         bt_list: Optional[List[List[int]]] = None,
         max_blk: Optional[int] = None,
-    ) -> Dict[int, List[int]]:
+    ) -> Dict[Any, List[int]]:
         """Register newly active pages from a live batch and record turn growth."""
         if block_table.numel() == 0 or seq_lens.numel() == 0 or block_size <= 0:
             return {}
@@ -482,7 +495,7 @@ class ManifoldNestedDemotionController:
         max_cols = int(block_table.shape[1])
         sl_l = sl_list if sl_list is not None else seq_lens[:B].tolist()
         bt_l = bt_list if bt_list is not None else block_table[:B].tolist()
-        batch_pages: Dict[int, List[int]] = {}
+        rows: List[Tuple[int, List[int]]] = []
         for r in range(min(B, len(sl_l), len(bt_l))):
             sl_r = int(sl_l[r])
             if sl_r <= 0:
@@ -491,20 +504,99 @@ class ManifoldNestedDemotionController:
             pids = [int(p) for p in bt_l[r][:n_p] if 0 <= int(p) < self.max_pages]
             if not pids:
                 continue
-            if seq_keys is not None and r < len(seq_keys):
-                skey = int(seq_keys[r])
-            else:
+            rows.append((r, pids))
+        if not rows:
+            if seq_keys is None:
+                self._active_seq_pages.clear()
+                self._seq_turn_starts.clear()
+            return {}
+
+        row_skeys: Dict[int, Any] = {}
+        if seq_keys is not None:
+            for r, pids in rows:
+                if r < len(seq_keys) and seq_keys[r] is not None:
+                    row_skeys[r] = self._normalize_seq_key(seq_keys[r])
+
+        # Fallback identity matching when seq_keys are absent (or partial):
+        # match existing _active_seq_pages by longest exact prefix (or SWA zero-evicted
+        # aligned continuation) across batch reorders, and allocate strictly disjoint
+        # negative keys on APC/SWA blk0 collisions instead of raw row index `r` (#445 P1-2).
+        unmatched_rows = [(r, pids) for r, pids in rows if r not in row_skeys]
+        if unmatched_rows:
+            claimed_keys: set[Any] = set(row_skeys.values())
+            candidates: List[Tuple[int, int, int, Any]] = []
+            for r, pids in unmatched_rows:
+                n_cur = len(pids)
+                for ek, prev in self._active_seq_pages.items():
+                    if ek in claimed_keys or not prev:
+                        continue
+                    n_prev = len(prev)
+                    if n_cur < n_prev:
+                        continue
+                    if pids[:n_prev] == prev:
+                        candidates.append((2, n_prev, -r, ek))
+                    else:
+                        # SWA continuation: evicted prefix slots replaced by 0 while
+                        # retained live non-zero slots remain at identical logical indices.
+                        aligned_nz = 0
+                        swa_ok = True
+                        for a_p, b_p in zip(prev, pids):
+                            if a_p == b_p:
+                                if a_p > 0:
+                                    aligned_nz += 1
+                            elif b_p != 0:
+                                swa_ok = False
+                                break
+                        if swa_ok and aligned_nz > 0:
+                            candidates.append((1, aligned_nz, -r, ek))
+            candidates.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+            for _, _, neg_r, ek in candidates:
+                r_m = -neg_r
+                if r_m in row_skeys or ek in claimed_keys:
+                    continue
+                row_skeys[r_m] = ek
+                claimed_keys.add(ek)
+
+            blk0_counts: Dict[int, int] = {}
+            for _, pids in rows:
+                b0 = pids[0]
+                blk0_counts[b0] = blk0_counts.get(b0, 0) + 1
+            for r, pids in unmatched_rows:
+                if r in row_skeys:
+                    continue
                 blk0 = pids[0]
-                if blk0 not in batch_pages:
-                    skey = blk0
-                elif r not in batch_pages:
-                    skey = r
+                if (
+                    blk0_counts.get(blk0, 0) == 1
+                    and blk0 not in claimed_keys
+                    and blk0 not in self._active_seq_pages
+                ):
+                    skey_new: Any = blk0
                 else:
-                    skey = -((blk0 + 1) * 1_000_003 + r)
+                    while (
+                        self._next_anon_skey in claimed_keys
+                        or self._next_anon_skey in self._active_seq_pages
+                    ):
+                        self._next_anon_skey -= 1
+                    skey_new = self._next_anon_skey
+                    self._next_anon_skey -= 1
+                row_skeys[r] = skey_new
+                claimed_keys.add(skey_new)
+
+        batch_pages: Dict[Any, List[int]] = {}
+        for r, pids in rows:
+            skey = row_skeys[r]
             prev = self._active_seq_pages.get(skey, [])
-            if prev and (len(pids) < len(prev) or pids[: len(prev)] != prev):
-                self._seq_turn_starts.pop(skey, None)
-                prev = []
+            if prev:
+                exact_cont = len(pids) >= len(prev) and pids[: len(prev)] == prev
+                swa_cont = (
+                    not exact_cont
+                    and len(pids) >= len(prev)
+                    and all(b_p == a_p or b_p == 0 for a_p, b_p in zip(prev, pids))
+                    and any(a_p > 0 and b_p == a_p for a_p, b_p in zip(prev, pids))
+                )
+                if not exact_cont and not swa_cont:
+                    self._seq_turn_starts.pop(skey, None)
+                    prev = []
             for pid in pids:
                 if pid not in self._registered_pages:
                     # Synthetic unique Plane-1 IDs when not supplied by an external BlockPool
@@ -525,10 +617,10 @@ class ManifoldNestedDemotionController:
                 self._seq_turn_starts.pop(dk, None)
         return batch_pages
 
-    def _protected_cutoff(self, seq_key: int, seq_page_indices: List[int]) -> int:
+    def _protected_cutoff(self, seq_key: Any, seq_page_indices: List[int]) -> int:
         n = len(seq_page_indices)
         cutoff = max(0, n - self.protected_recent_pages)
-        starts = self._seq_turn_starts.get(int(seq_key))
+        starts = self._seq_turn_starts.get(self._normalize_seq_key(seq_key))
         if starts and self.protected_recent_turns > 0:
             if len(starts) <= self.protected_recent_turns:
                 turn_cutoff = 0

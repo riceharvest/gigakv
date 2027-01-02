@@ -2662,7 +2662,7 @@ if HAVE_TRITON:
             ).to(tl.int64)
             page_ok = bt_p_ok & (phys_page >= 0) & (phys_page < np_i64)
             anc_ok = bt_a_ok & (phys_anc >= 0) & (phys_anc < ndc_i64)
-            valid = valid & page_ok & anc_ok
+            valid = valid & page_ok
             p_safe = tl.where(page_ok, phys_page, 0)
             a_safe = tl.where(anc_ok, phys_anc, 0)
 

@@ -3208,3 +3208,228 @@ def test_wave8_plugin_and_kernels_proofs(monkeypatch):
         c_w8, spec=spec_db, codebooks=(cb4, cb4), out_dtype=torch.float32,
     )
     assert torch.isfinite(db_all_inv).all() and (db_all_inv == 0).all()
+
+
+def test_wave9_plugin_kernels_and_backend_proofs(monkeypatch):
+    """Wave-9 mechanistic proofs (#444-#446) for plugin.py, kernels.py, and vllm_backend.py:
+    1. #444 P0-1: `Worker.extend_kv_cache` & `ExtensibleKVCache.commit` hooks call
+       `narrow_p16_aliased_anchor_dc_slabs(num_committed_blocks=..., kv_caches=..., is_extensible=True)`.
+    2. #444 P1-3: `_mkv_align_heterogeneous_kv_block_size` proxies `customize_spec(block_size=1)`
+       to B=64 inline-DC bytes + `MultipleOf(64)` ONLY when BOTH `kv_cache_dtype_skip_layers` is
+       non-empty AND `VLLM_MANIFOLD_ANCHOR_PAGE_16=1` is active (unproxied `mkv_cls` otherwise).
+    3. #445 P1-1: `_mkv_v4_causal_anchor_decode_kernel` (`valid = valid & page_ok`) matches
+       `decode_manifold_causal_anchor_torch` on a valid follower page whose anchor slot is `-1`/OOB
+       (never dropping live tokens!).
+    4. #445 P1-2: `ManifoldNestedDemotionController.track_batch` prevents `skey` collisions on
+       shared APC `blk0` / SWA `blk0 == 0` across batch reorders & tenant completions (preserving
+       multi-turn protection + auto-demotion), and supports string `seq_keys`.
+    """
+    from dataclasses import dataclass, replace
+    import gigakv as _gigakv_pkg
+    from gigakv import kernels, layout, plugin, vllm_backend
+
+    # 1. #444 P0-1: Worker.extend_kv_cache & ExtensibleKVCache.commit hooks
+    narrow_calls: list[dict] = []
+    fake_vab = types.ModuleType("gigakv.vllm_attn_backend")
+    fake_vab.narrow_p16_aliased_anchor_dc_slabs = (
+        lambda *, num_committed_blocks=None, kv_caches=None, is_extensible=None: narrow_calls.append(
+            {
+                "num_committed_blocks": num_committed_blocks,
+                "kv_caches": kv_caches,
+                "is_extensible": is_extensible,
+            }
+        )
+    )
+    monkeypatch.setitem(sys.modules, "gigakv.vllm_attn_backend", fake_vab)
+    monkeypatch.setattr(_gigakv_pkg, "vllm_attn_backend", fake_vab, raising=False)
+
+    gw_mod = types.ModuleType("vllm.v1.worker.gpu_worker")
+    class _FakeWorkerW9:
+        def __init__(self):
+            self.model_runner = types.SimpleNamespace(kv_caches=["kv0"])
+        def extend_kv_cache(self, num_blocks):
+            return None
+    gw_mod.Worker = _FakeWorkerW9
+    monkeypatch.setitem(sys.modules, "vllm.v1.worker.gpu_worker", gw_mod)
+
+    ekv_mod = types.ModuleType("vllm.v1.worker.extensible_kv_cache")
+    class _FakeExtKVCacheW9:
+        def __init__(self):
+            self.num_committed_blocks = 0
+        def commit(self, num_blocks, defragment=False, shrink=False):
+            self.num_committed_blocks = int(num_blocks)
+    ekv_mod.ExtensibleKVCache = _FakeExtKVCacheW9
+    ekv_mod.extend_kv_cache = lambda runner, cfg, num_blocks: None
+    monkeypatch.setitem(sys.modules, "vllm.v1.worker.extensible_kv_cache", ekv_mod)
+
+    plugin._install_worker_lifecycle_hooks()
+    ekv = _FakeExtKVCacheW9()
+    ekv.commit(2, shrink=True)
+    _FakeWorkerW9().extend_kv_cache(64)
+    ekv_mod.extend_kv_cache(types.SimpleNamespace(kv_caches=["kv1"]), None, 128)
+    assert narrow_calls == [
+        {"num_committed_blocks": 2, "kv_caches": None, "is_extensible": True},
+        {"num_committed_blocks": 64, "kv_caches": ["kv0"], "is_extensible": True},
+        {"num_committed_blocks": 128, "kv_caches": ["kv1"], "is_extensible": True},
+    ]
+
+    # 2. #444 P1-3: _mkv_align_heterogeneous_kv_block_size with P=16 env + skip layers vs without
+    @dataclass
+    class _FakeSpecW9:
+        block_size: int = 1
+        num_kv_heads: int = 8
+        head_size: int = 128
+        dtype: torch.dtype = torch.uint8
+        kv_quant_mode: object = None
+        state_content_bytes: int | None = None
+        page_size_padded: int | None = None
+
+    class _FakeMkvW9:
+        @classmethod
+        def get_supported_kernel_block_sizes(cls, kv_cache_spec=None):
+            return [types.SimpleNamespace(base=16)]
+        @classmethod
+        def customize_spec(cls, spec):
+            # P=16 when block_size==1 vs B=64 inline-DC when block_size==64
+            if spec.block_size == 1:
+                return replace(spec, state_content_bytes=196, page_size_padded=1569)
+            return replace(spec, state_content_bytes=147, page_size_padded=None)
+
+    reg_mod_w9 = types.ModuleType("vllm.v1.attention.backends.registry")
+    class _FakeEnumW9:
+        @classmethod
+        def register(cls, name, path):
+            obj = types.SimpleNamespace(name=name, get_path=lambda p=path: p)
+            setattr(cls, name, obj)
+            return obj
+    reg_mod_w9.AttentionBackendEnum = _FakeEnumW9
+    monkeypatch.setitem(sys.modules, "vllm.v1.attention.backends.registry", reg_mod_w9)
+
+    plat_iface_w9 = types.ModuleType("vllm.platforms.interface")
+    seen_hetero_w9: list = []
+    class _FakePlatW9:
+        @classmethod
+        def _align_heterogeneous_kv_block_size(cls, vllm_config, backend_cls):
+            seen_hetero_w9.append(backend_cls)
+            return backend_cls
+    plat_iface_w9.Platform = _FakePlatW9
+    monkeypatch.setitem(sys.modules, "vllm.platforms.interface", plat_iface_w9)
+    fake_vab.MANIFOLD_BACKEND_CLASSES = {"giga_5b5b": _FakeMkvW9}
+    plugin._install_vllm_backend_and_hooks()
+
+    # (a) P=16 OFF + skip_layers -> unproxied _FakeMkvW9
+    monkeypatch.setenv("VLLM_MANIFOLD_ANCHOR_PAGE_16", "0")
+    vc_skip = types.SimpleNamespace(
+        cache_config=types.SimpleNamespace(cache_dtype="giga_5b5b", kv_cache_dtype_skip_layers=["l0"]),
+        model_config=types.SimpleNamespace(use_mla=False),
+    )
+    _FakePlatW9._align_heterogeneous_kv_block_size(vc_skip, object)
+    assert seen_hetero_w9[-1] is _FakeMkvW9
+
+    # (b) P=16 ON + NO skip_layers -> unproxied _FakeMkvW9
+    monkeypatch.setenv("VLLM_MANIFOLD_ANCHOR_PAGE_16", "1")
+    vc_noskip = types.SimpleNamespace(
+        cache_config=types.SimpleNamespace(cache_dtype="giga_5b5b", kv_cache_dtype_skip_layers=[]),
+        model_config=types.SimpleNamespace(use_mla=False),
+    )
+    _FakePlatW9._align_heterogeneous_kv_block_size(vc_noskip, object)
+    assert seen_hetero_w9[-1] is _FakeMkvW9
+
+    # (c) P=16 ON + skip_layers -> B=64 inline-DC proxy (state_content_bytes=147, page_size_padded=None, MultipleOf(64))
+    _FakePlatW9._align_heterogeneous_kv_block_size(vc_skip, object)
+    proxy_cls = seen_hetero_w9[-1]
+    assert proxy_cls is not _FakeMkvW9
+    probed = proxy_cls.customize_spec(_FakeSpecW9(block_size=1))
+    assert probed.state_content_bytes == 147 and probed.page_size_padded is None
+    bf16_skip_spec = _FakeSpecW9(block_size=1, dtype=torch.bfloat16)
+    assert proxy_cls.customize_spec(bf16_skip_spec) is bf16_skip_spec
+    kbs_list = proxy_cls.get_supported_kernel_block_sizes()
+    assert len(kbs_list) == 1 and int(getattr(kbs_list[0], "base", 0)) == 64
+
+    # 3. #445 P1-1: Causal Anchor-Page Triton kernel keeps live follower page when anchor slot is -1 (GPU vs PyTorch parity)
+    acfg = layout.CausalAnchorConfig(head_dim=64, k_bits=4, v_bits=4, page_size=16, macro_period=4)
+    P_a, D_a, Hkv_a, Hq_a = acfg.page_size, acfg.head_dim, 2, 4
+    g_w9 = torch.Generator().manual_seed(99)
+    cb4 = kernels.default_codebook(4)
+    kv_pages = torch.zeros((2, Hkv_a, acfg.page_bytes), dtype=torch.uint8)
+    dc_slab = torch.zeros((2, Hkv_a, 2, D_a), dtype=torch.float16)
+    offs_a = acfg.page_payload_layout()
+    # Non-zero codes + scales on page 1 (follower page at p_idx=1 whose anchor p_idx=0 has phys_anc=-1!)
+    sg_a = kernels.pack_scale_gate_torch(
+        torch.ones((Hkv_a, P_a), dtype=torch.float32) * 0.8,
+        torch.zeros((Hkv_a, P_a), dtype=torch.bool),  # gate=0 (DC zeroed even if anchor existed)
+    ).view(torch.uint8).reshape(Hkv_a, -1)
+    kv_pages[1, :, offs_a["k_sc"][0] : offs_a["k_sc"][1]] = sg_a
+    kv_pages[1, :, offs_a["v_sc"][0] : offs_a["v_sc"][1]] = sg_a
+    kv_pages[1, :, offs_a["k_codes"][0] : offs_a["k_codes"][1]] = 0xEE  # high positive codebook index
+    kv_pages[1, :, offs_a["v_codes"][0] : offs_a["v_codes"][1]] = 0xFF
+    q_a = torch.randn((1, Hq_a, D_a), generator=g_w9, dtype=torch.float32)
+    bt_evicted_anc = torch.tensor([[-1, 1]], dtype=torch.int32)  # p_idx=0 evicted (-1), p_idx=1 valid!
+    sl_evicted_anc = torch.tensor([32], dtype=torch.int32)
+
+    ref_torch = kernels.decode_manifold_causal_anchor_torch(
+        q_a, kv_pages, dc_slab, bt_evicted_anc, sl_evicted_anc, acfg, codebooks=(cb4, cb4), out_dtype=torch.float32,
+    )
+    assert ref_torch.abs().mean().item() > 0.5, "follower page 1 must produce strongly non-zero output"
+    if torch.cuda.is_available() and kernels.triton_usable():
+        dev = torch.device("cuda:0")
+        out_gpu = kernels.decode_manifold_causal_anchor(
+            q_a.to(dev), kv_pages.to(dev), dc_slab.to(dev),
+            bt_evicted_anc.to(dev), sl_evicted_anc.to(dev),
+            acfg, codebooks=(cb4.to(dev), cb4.to(dev)), out_dtype=torch.float32,
+        ).cpu()
+        assert out_gpu.abs().mean().item() > 0.5, "Triton kernel dropped live follower page when phys_anc == -1!"
+        assert torch.allclose(out_gpu, ref_torch, atol=1e-2, rtol=1e-2), (
+            f"Triton vs PyTorch divergence on evicted anchor: max_diff={(out_gpu - ref_torch).abs().max().item()}"
+        )
+
+    # 4. #445 P1-2: ManifoldNestedDemotionController.track_batch multi-tenant APC/SWA skey isolation + string seq_keys
+    ctrl = vllm_backend.ManifoldNestedDemotionController(
+        max_pages=64, protected_recent_pages=1, protected_recent_turns=2,
+    )
+    # 3 tenants: Agent A (blk0=5), Agent B (blk0=5, shared APC prefix at row=1!), Agent C (blk0=1 == row of B!)
+    for turn in range(4):
+        bt_t = torch.tensor(
+            [
+                [5, 10, 11, 12, 13][: 2 + turn] + [0] * (5 - (2 + turn)),
+                [5, 20, 21, 22, 23][: 2 + turn] + [0] * (5 - (2 + turn)),
+                [1, 30, 31, 32, 33][: 2 + turn] + [0] * (5 - (2 + turn)),
+            ],
+            dtype=torch.int32,
+        )
+        sl_t = torch.tensor([(2 + turn) * 16] * 3, dtype=torch.int32)
+        bp = ctrl.track_batch(bt_t, sl_t, block_size=16, num_blocks=64, is_prefill=True)
+        assert len(bp) == 3, f"expected 3 disjoint seq keys, got {bp}"
+    # Record keys of Agent B & Agent C before Agent A completes and batch reorders!
+    key_b = [k for k, v in ctrl._active_seq_pages.items() if 20 in v][0]
+    key_c = [k for k, v in ctrl._active_seq_pages.items() if 30 in v][0]
+    assert key_b != 1 and key_b != key_c
+    assert len(ctrl._seq_turn_starts[key_b]) == 4 and len(ctrl._seq_turn_starts[key_c]) == 4
+
+    # Agent A finishes; Agent B moves to row 0 (and grows), Agent C moves to row 1 (and grows)
+    bt_after = torch.tensor(
+        [
+            [5, 20, 21, 22, 23, 24],
+            [1, 30, 31, 32, 33, 34],
+        ],
+        dtype=torch.int32,
+    )
+    sl_after = torch.tensor([6 * 16, 6 * 16], dtype=torch.int32)
+    bp_after = ctrl.track_batch(bt_after, sl_after, block_size=16, num_blocks=64, is_prefill=True)
+    assert key_b in bp_after and key_c in bp_after and len(bp_after) == 2
+    assert len(ctrl._seq_turn_starts[key_b]) == 5, "Agent B lost turn history across batch reorder!"
+    assert len(ctrl._seq_turn_starts[key_c]) == 5, "Agent C lost turn history across batch reorder!"
+    # Protected cutoff is > 0 (not paralyzed at 0!)
+    assert ctrl._protected_cutoff(key_b, bp_after[key_b]) > 0
+
+    # String seq_keys support (e.g. vLLM cam.req_ids)
+    ctrl_str = vllm_backend.ManifoldNestedDemotionController(max_pages=32, protected_recent_pages=1, protected_recent_turns=1)
+    bp_str = ctrl_str.track_batch(
+        torch.tensor([[5, 10], [5, 20]], dtype=torch.int32),
+        torch.tensor([32, 32], dtype=torch.int32),
+        block_size=16,
+        num_blocks=32,
+        is_prefill=True,
+        seq_keys=["req-A", "req-B"],
+    )
+    assert set(bp_str.keys()) == {"req-A", "req-B"}

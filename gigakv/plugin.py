@@ -2328,7 +2328,7 @@ def _make_fixed_page_backend_proxy(
     """
     class _HybridAlignBackendProxy(mkv_cls):  # type: ignore[misc, valid-type]
         @classmethod
-        def get_supported_kernel_block_sizes(cls) -> List[Any]:
+        def get_supported_kernel_block_sizes(cls, kv_cache_spec: Any = None) -> List[Any]:
             if kernel_block_multiple is not None and int(kernel_block_multiple) > 0:
                 base = int(kernel_block_multiple)
                 try:
@@ -2338,7 +2338,12 @@ def _make_fixed_page_backend_proxy(
                 except Exception:  # noqa: BLE001
                     return [types.SimpleNamespace(base=base)]
             parent_fn = getattr(mkv_cls, "get_supported_kernel_block_sizes", None)
-            return parent_fn() if callable(parent_fn) else []
+            if not callable(parent_fn):
+                return []
+            try:
+                return parent_fn(kv_cache_spec)
+            except TypeError:
+                return parent_fn()
 
         @classmethod
         def customize_spec(cls, spec: Any) -> Any:
@@ -3221,6 +3226,7 @@ def _install_worker_lifecycle_hooks() -> None:
             "wake_up",
             "discard",
             "reset_prefix_cache",
+            "extend_kv_cache",
             "clear_cudagraph_cache",
             "release_graphs",
             "profile_cudagraph_memory",
@@ -3232,6 +3238,27 @@ def _install_worker_lifecycle_hooks() -> None:
 
             def _make_wrap(_orig, _mname):
                 def _wrapped(self, *args, **kwargs):
+                    if _mname == "extend_kv_cache":
+                        res = _orig(self, *args, **kwargs)
+                        num_blks = kwargs.get("num_blocks", args[0] if args else None)
+                        runner_obj = getattr(self, "model_runner", self)
+                        kv_caches_obj = getattr(runner_obj, "kv_caches", None)
+                        try:
+                            _vab = _get_vllm_attn_backend()
+                            narrow_fn = getattr(_vab, "narrow_p16_aliased_anchor_dc_slabs", None)
+                            if callable(narrow_fn):
+                                narrow_fn(
+                                    num_committed_blocks=(
+                                        int(num_blks)
+                                        if isinstance(num_blks, int) and num_blks > 0
+                                        else None
+                                    ),
+                                    kv_caches=kv_caches_obj,
+                                    is_extensible=True,
+                                )
+                        except Exception:  # noqa: BLE001
+                            pass
+                        return res
                     if _mname in (
                         "profile_cudagraph_memory",
                         "_teardown_profiling_state",
@@ -3468,6 +3495,67 @@ def _install_worker_lifecycle_hooks() -> None:
 
             _mkv_teardown_profiling_state._mkv_td_patched = True  # type: ignore[attr-defined]
             _cgu_mod._teardown_profiling_state = _mkv_teardown_profiling_state
+    except Exception:  # noqa: BLE001
+        pass
+
+    # Hook ExtensibleKVCache.commit & module-level extensible_kv_cache.extend_kv_cache
+    # so P=16 aliased _mkv_anchor_dc_slab tracks committed blocks & narrows without changing
+    # base GPU pointer (#444 P0-1).
+    try:
+        _ekv_mod = importlib.import_module("vllm.v1.worker.extensible_kv_cache")
+        _ekv_cls = getattr(_ekv_mod, "ExtensibleKVCache", None)
+        if _ekv_cls is not None and not _ekv_cls.__dict__.get("_mkv_ekv_patched", False):
+            _orig_commit = getattr(_ekv_cls, "commit", None)
+            if callable(_orig_commit):
+                def _make_ekv_commit_wrap(_oc):
+                    def _mkv_ekv_commit(self, *c_args, **c_kwargs):
+                        res = _oc(self, *c_args, **c_kwargs)
+                        committed = getattr(self, "num_committed_blocks", None)
+                        if not isinstance(committed, int) or committed <= 0:
+                            nb_arg = c_kwargs.get("num_blocks", c_args[0] if c_args else None)
+                            committed = int(nb_arg) if isinstance(nb_arg, int) and nb_arg > 0 else None
+                        try:
+                            _vab = _get_vllm_attn_backend()
+                            narrow_fn = getattr(_vab, "narrow_p16_aliased_anchor_dc_slabs", None)
+                            if callable(narrow_fn):
+                                narrow_fn(
+                                    num_committed_blocks=committed,
+                                    kv_caches=None,
+                                    is_extensible=True,
+                                )
+                        except Exception:  # noqa: BLE001
+                            pass
+                        return res
+
+                    return _mkv_ekv_commit
+
+                _ekv_cls.commit = _make_ekv_commit_wrap(_orig_commit)
+                _ekv_cls._mkv_ekv_patched = True
+
+        _orig_ekv_ext = getattr(_ekv_mod, "extend_kv_cache", None)
+        if callable(_orig_ekv_ext) and not getattr(_orig_ekv_ext, "_mkv_ekv_ext_patched", False):
+            def _mkv_ekv_extend(runner, kv_cache_config, num_blocks, *e_args, **e_kwargs):
+                res = _orig_ekv_ext(runner, kv_cache_config, num_blocks, *e_args, **e_kwargs)
+                kv_caches_obj = getattr(runner, "kv_caches", None)
+                try:
+                    _vab = _get_vllm_attn_backend()
+                    narrow_fn = getattr(_vab, "narrow_p16_aliased_anchor_dc_slabs", None)
+                    if callable(narrow_fn):
+                        narrow_fn(
+                            num_committed_blocks=(
+                                int(num_blocks)
+                                if isinstance(num_blocks, int) and num_blocks > 0
+                                else None
+                            ),
+                            kv_caches=kv_caches_obj,
+                            is_extensible=True,
+                        )
+                except Exception:  # noqa: BLE001
+                    pass
+                return res
+
+            _mkv_ekv_extend._mkv_ekv_ext_patched = True  # type: ignore[attr-defined]
+            _ekv_mod.extend_kv_cache = _mkv_ekv_extend
     except Exception:  # noqa: BLE001
         pass
 
@@ -4018,9 +4106,8 @@ def _install_vllm_backend_and_hooks() -> List[str]:
 
             @classmethod  # type: ignore[misc]
             def _mkv_align_heterogeneous_kv_block_size(cls, vllm_config, backend_cls):
-                cache_dtype = getattr(
-                    getattr(vllm_config, "cache_config", None), "cache_dtype", ""
-                )
+                cache_cfg = getattr(vllm_config, "cache_config", None)
+                cache_dtype = getattr(cache_cfg, "cache_dtype", "") if cache_cfg is not None else ""
                 if (
                     isinstance(cache_dtype, str)
                     and cache_dtype in _ALL_BACKEND_ENUM_MAP
@@ -4030,9 +4117,66 @@ def _install_vllm_backend_and_hooks() -> List[str]:
 
                     mkv_cls = MANIFOLD_BACKEND_CLASSES.get(cache_dtype)
                     if mkv_cls is not None:
-                        # Pass real unproxied mkv_cls so upstream _align_heterogeneous_kv_block_size
-                        # sees the true compressed primary_page (never spoofed to BF16/LCM, #370 P0-3).
-                        backend_cls = mkv_cls
+                        skip_layers = getattr(cache_cfg, "kv_cache_dtype_skip_layers", None)
+                        try:
+                            from gigakv.vllm_ops import is_anchor_page_16_enabled
+                            p16_active = bool(is_anchor_page_16_enabled())
+                        except Exception:  # noqa: BLE001
+                            p16_active = (
+                                os.environ.get("VLLM_MANIFOLD_ANCHOR_PAGE_16", "")
+                                .strip()
+                                .lower()
+                                in ("1", "true", "yes", "on")
+                            )
+                        if bool(skip_layers) and p16_active:
+                            # Against BF16/FP16 skip layers with P=16 env enabled, upstream bumps
+                            # block_size >= 48 where real primary layers switch to B=64 inline-DC.
+                            # Proxy customize_spec(block_size=1) to B=64 inline-DC per-token bytes
+                            # + MultipleOf(64) so skip_page_size_padded matches real primary layers 1:1 (#444 P1-3).
+                            class _HeteroB64InlineDCProxy(mkv_cls):  # type: ignore[misc, valid-type]
+                                @classmethod
+                                def get_supported_kernel_block_sizes(
+                                    cls, kv_cache_spec: Any = None
+                                ) -> List[Any]:
+                                    try:
+                                        from vllm.v1.attention.backend import MultipleOf
+
+                                        return [MultipleOf(64)]
+                                    except Exception:  # noqa: BLE001
+                                        return [types.SimpleNamespace(base=64)]
+
+                                @classmethod
+                                def customize_spec(cls, spec: Any) -> Any:
+                                    spec_dt = getattr(spec, "dtype", None)
+                                    if spec_dt is not None and spec_dt != torch.uint8:
+                                        return spec
+                                    qmode = getattr(spec, "kv_quant_mode", None)
+                                    if (
+                                        qmode is not None
+                                        and str(getattr(qmode, "name", qmode)).upper() == "NONE"
+                                    ):
+                                        return spec
+                                    bs = max(1, int(getattr(spec, "block_size", 1) or 1))
+                                    if bs == 1 and dataclasses.is_dataclass(spec):
+                                        b64_res = mkv_cls.customize_spec(
+                                            dataclasses.replace(spec, block_size=64)
+                                        )
+                                        ss_b64 = getattr(b64_res, "state_content_bytes", None)
+                                        if ss_b64 is not None:
+                                            fnames = {f.name for f in dataclasses.fields(spec)}
+                                            upd: Dict[str, Any] = {
+                                                "state_content_bytes": int(ss_b64)
+                                            }
+                                            if "page_size_padded" in fnames:
+                                                upd["page_size_padded"] = None
+                                            return dataclasses.replace(spec, **upd)
+                                    return mkv_cls.customize_spec(spec)
+
+                            backend_cls = _HeteroB64InlineDCProxy
+                        else:
+                            # Pass real unproxied mkv_cls so upstream _align_heterogeneous_kv_block_size
+                            # sees the true compressed primary_page (never spoofed to BF16/LCM, #370 P0-3).
+                            backend_cls = mkv_cls
                 _vc_ctx = contextlib.nullcontext()
                 try:
                     _vcm = importlib.import_module("vllm.config.vllm")
