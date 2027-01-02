@@ -3076,3 +3076,135 @@ def test_wave7_plugin_and_kernels_proofs(monkeypatch):
         acfg, codebooks=(cb4, cb4), out_dtype=torch.float32,
     )
     assert torch.isfinite(a_all_inv).all() and (a_all_inv == 0).all()
+
+
+def test_wave8_plugin_and_kernels_proofs(monkeypatch):
+    """Wave-8 mechanistic proofs (#418-#425) for plugin.py and kernels.py:
+    1. #422 P0-2: `profile_cudagraph_memory()` finally & `cudagraph_utils._teardown_profiling_state`
+       call `reset_sidecars_for_cache_reset(drop_p16_alias=True, zero_gpu_tensors=False, preserve_cg_ptrs=False)`
+       + `unlock_cudagraph_workspaces()` + `empty_cache()` so profiling KV cache is never pinned.
+    2. #422 P1-5: `_mkv_attention_init` checks `quant_config.kv_cache_scheme["strategy"] == "attn_head"`
+       and downgrades `cache_config.cache_dtype` to `"auto"`.
+    3. #418 P1-3: `kernels.prewarm_dual_band_carrier_tensors` skips FP64 pow-table prewarm on
+       non-FP64 devices (`_device_supports_fp64(dev) == False`, e.g. XPU/MPS).
+    4. #421 P1-2 + #423 P1-7: `decode_manifold_dual_band_torch` masks invalid/OOB (`phys < 0` or OOB)
+       blocks to `-inf` AFTER adding carrier logits `delta_z`, matching valid-only output to `1e-6`
+       and returning exact finite zeros when all blocks are invalid.
+    """
+    import gigakv as _gigakv_pkg
+    from gigakv import codec, kernels, plugin
+
+    # 1. #422 P0-2: profile_cudagraph_memory finally & _teardown_profiling_state drop P=16 alias + unlock + empty_cache
+    events: list[tuple] = []
+    fake_vab = types.ModuleType("gigakv.vllm_attn_backend")
+    fake_vab.reset_sidecars_for_cache_reset = (
+        lambda *, drop_p16_alias=False, zero_gpu_tensors=False, preserve_cg_ptrs=True: events.append(
+            ("reset", drop_p16_alias, zero_gpu_tensors, preserve_cg_ptrs)
+        )
+    )
+    fake_vab.unlock_cudagraph_workspaces = lambda: events.append(("unlock",))
+    monkeypatch.setitem(sys.modules, "gigakv.vllm_attn_backend", fake_vab)
+    monkeypatch.setattr(_gigakv_pkg, "vllm_attn_backend", fake_vab, raising=False)
+
+    empty_cache_hits: list[int] = []
+    if hasattr(torch, "accelerator") and hasattr(torch.accelerator, "empty_cache"):
+        monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: empty_cache_hits.append(1))
+    else:
+        monkeypatch.setattr(torch.cuda, "empty_cache", lambda: empty_cache_hits.append(1))
+
+    mr_mod = types.ModuleType("vllm.v1.worker.gpu.model_runner")
+    class _FakeRunnerW8:
+        def profile_cudagraph_memory(self):
+            events.append(("orig_profile",))
+            return 123
+    mr_mod.GPUModelRunner = _FakeRunnerW8
+    monkeypatch.setitem(sys.modules, "vllm.v1.worker.gpu.model_runner", mr_mod)
+
+    cgu_mod = types.ModuleType("vllm.v1.worker.gpu.cudagraph_utils")
+    cgu_mod._teardown_profiling_state = lambda runner: events.append(("orig_teardown",))
+    monkeypatch.setitem(sys.modules, "vllm.v1.worker.gpu.cudagraph_utils", cgu_mod)
+
+    plugin._install_worker_lifecycle_hooks()
+    assert _FakeRunnerW8().profile_cudagraph_memory() == 123
+    assert ("reset", True, False, False) in events
+    assert ("unlock",) in events
+    assert len(empty_cache_hits) >= 1
+
+    events.clear()
+    cgu_mod._teardown_profiling_state(None)
+    assert events == [("reset", True, False, False), ("unlock",), ("orig_teardown",)]
+
+    # 2. #422 P1-5: quant_config.kv_cache_scheme["strategy"] == "attn_head" downgrades cache_dtype -> "auto"
+    attn_mod = types.ModuleType("vllm.model_executor.layers.attention.attention")
+    class _FakeAttnW8:
+        def __init__(self, num_heads, head_size, cache_config=None, quant_config=None):
+            self.seen_dt = getattr(cache_config, "cache_dtype", None)
+    attn_mod.Attention = _FakeAttnW8
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.layers.attention.attention", attn_mod)
+    plugin._install_attention_layer_fallback_hook()
+
+    qc_per_head = types.SimpleNamespace(kv_cache_scheme={"strategy": "attn_head"})
+    qc_tensor = types.SimpleNamespace(kv_cache_scheme={"strategy": "tensor"})
+    a_ph = _FakeAttnW8(8, 128, cache_config=types.SimpleNamespace(cache_dtype="giga_5b5b"), quant_config=qc_per_head)
+    a_ok = _FakeAttnW8(8, 128, cache_config=types.SimpleNamespace(cache_dtype="giga_5b5b"), quant_config=qc_tensor)
+    assert a_ph.seen_dt == "auto", "quant_config kv_cache_scheme strategy=attn_head must downgrade to auto"
+    assert a_ok.seen_dt == "giga_5b5b", "non-attn_head kv_cache_scheme should preserve giga_5b5b"
+
+    # 3. #418 P1-3: prewarm_dual_band_carrier_tensors skips FP64 pow tables when _device_supports_fp64 is False
+    c_w8 = codec.DualBandCarrier(
+        omega_fast=torch.tensor([0.1, 0.2], dtype=torch.float64),
+        fast_pair_indices=torch.tensor([0, 1], dtype=torch.long),
+        c_fast=torch.ones((2, 2, 2), dtype=torch.float32) * 3.0,
+        active_mask=torch.ones(2, dtype=torch.bool),
+        rotary_dim=64,
+        is_neox_style=True,
+    )
+    pow_called: list[int] = []
+    monkeypatch.setattr(kernels, "_device_supports_fp64", lambda dev: False)
+    monkeypatch.setattr(
+        kernels,
+        "_get_dual_band_carrier_pow_tensors",
+        lambda *a, **kw: pow_called.append(1),
+    )
+    kernels.prewarm_dual_band_carrier_tensors(c_w8, torch.device("cpu"))
+    assert pow_called == [], "FP64 pow-table prewarm must be skipped when _device_supports_fp64(dev) is False"
+
+    # 4. #421 P1-2 + #423 P1-7: decode_manifold_dual_band_torch masks invalid/OOB blocks to -inf after delta_z
+    spec_db = kernels.RecordSpec(head_dim=64, k_bits=4, v_bits=4, sub_blk=16, block_size=16)
+    D_d, Hkv_d, Hq_d = spec_db.head_dim, 2, 4
+    g_w8 = torch.Generator().manual_seed(88)
+    cb4 = kernels.default_codebook(4)
+    off_d = kernels.record_layout(spec_db)
+    kv_sub_d = torch.zeros((1, Hkv_d, spec_db.record_bytes), dtype=torch.uint8)
+    sg_d = kernels.pack_scale_gate_torch(
+        torch.ones((Hkv_d, spec_db.sub_blk), dtype=torch.float32),
+        torch.ones((Hkv_d, spec_db.sub_blk), dtype=torch.bool),
+    ).view(torch.uint8).reshape(Hkv_d, -1)
+    kv_sub_d[0, :, off_d["k_sc"][0] : off_d["k_sc"][1]] = sg_d
+    kv_sub_d[0, :, off_d["v_sc"][0] : off_d["v_sc"][1]] = sg_d
+    kv_sub_d[0, :, off_d["k_mu"][0] : off_d["k_mu"][1]] = (
+        torch.full((Hkv_d, D_d), 1.5, dtype=torch.float16).view(torch.uint8).reshape(Hkv_d, -1)
+    )
+    kv_sub_d[0, :, off_d["v_mu"][0] : off_d["v_mu"][1]] = (
+        torch.full((Hkv_d, D_d), 5.0, dtype=torch.float16).view(torch.uint8).reshape(Hkv_d, -1)
+    )
+    q_rot_d = torch.randn((1, Hq_d, D_d), generator=g_w8, dtype=torch.float32)
+    q_pr_d = torch.randn((1, Hq_d, D_d), generator=g_w8, dtype=torch.float32) * 4.0  # strong non-zero delta_z!
+
+    db_valid = kernels.decode_manifold_dual_band_torch(
+        q_rot_d, q_pr_d, kv_sub_d, torch.tensor([[0]], dtype=torch.int32), torch.tensor([16], dtype=torch.int32),
+        c_w8, spec=spec_db, codebooks=(cb4, cb4), out_dtype=torch.float32,
+    )
+    assert db_valid.abs().mean().item() > 1.0
+    db_with_inv = kernels.decode_manifold_dual_band_torch(
+        q_rot_d, q_pr_d, kv_sub_d, torch.tensor([[0, -1, 99]], dtype=torch.int32), torch.tensor([48], dtype=torch.int32),
+        c_w8, spec=spec_db, codebooks=(cb4, cb4), out_dtype=torch.float32,
+    )
+    assert torch.allclose(db_valid, db_with_inv, atol=1e-6), (
+        f"dual_band_torch diluted valid output with invalid blocks: max_diff={(db_valid - db_with_inv).abs().max().item()}"
+    )
+    db_all_inv = kernels.decode_manifold_dual_band_torch(
+        q_rot_d, q_pr_d, kv_sub_d, torch.tensor([[-1, 99]], dtype=torch.int32), torch.tensor([32], dtype=torch.int32),
+        c_w8, spec=spec_db, codebooks=(cb4, cb4), out_dtype=torch.float32,
+    )
+    assert torch.isfinite(db_all_inv).all() and (db_all_inv == 0).all()

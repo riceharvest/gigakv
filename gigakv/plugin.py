@@ -1741,10 +1741,23 @@ def _install_attention_layer_fallback_hook() -> None:
                         use_batch_inv = bool(getattr(_envs_mod, "VLLM_BATCH_INVARIANT", False))
                     except Exception:  # noqa: BLE001
                         use_batch_inv = _parse_bool_env("VLLM_BATCH_INVARIANT", default=False)
+                _qc_obj = arg_map.get("quant_config", None)
+                _qc_kv_scheme = (
+                    getattr(_qc_obj, "kv_cache_scheme", None)
+                    if _qc_obj is not None
+                    else None
+                )
+                use_per_head_qscales = bool(
+                    arg_map.get("use_per_head_quant_scales", False)
+                ) or (
+                    isinstance(_qc_kv_scheme, Mapping)
+                    and str(_qc_kv_scheme.get("strategy", "") or "").strip().lower()
+                    == "attn_head"
+                )
                 use_extra_unsup = (
                     bool(arg_map.get("use_alibi_sqrt", False))
                     or (arg_map.get("chunk_lookback", None) is not None)
-                    or bool(arg_map.get("use_per_head_quant_scales", False))
+                    or use_per_head_qscales
                     or use_batch_inv
                 )
                 attn_chunk_sz = arg_map.get("attention_chunk_size", None)
@@ -3145,6 +3158,48 @@ def _install_worker_lifecycle_hooks() -> None:
             ("vllm.v1.worker.xpu_model_runner", "XPUModelRunner"),
         ])
 
+    def _cleanup_cg_profiling_state(*, call_empty_cache: bool = True) -> None:
+        """Drop P=16 aliased `_mkv_anchor_dc_slab` views, reset sidecars, unlock
+        CG workspaces, and release allocator blocks so `profile_cudagraph_memory()`
+        never pins the minimal profiling KV cache across `determine_available_memory()`
+        (#422 P0-2).
+        """
+        try:
+            _vab = _get_vllm_attn_backend()
+            reset_fn = getattr(_vab, "reset_sidecars_for_cache_reset", None)
+            if callable(reset_fn):
+                try:
+                    _rparams = inspect.signature(reset_fn).parameters
+                except (ValueError, TypeError):
+                    _rparams = {}
+                _rkw: Dict[str, Any] = {}
+                for _k, _v in (
+                    ("drop_p16_alias", True),
+                    ("zero_gpu_tensors", False),
+                    ("preserve_cg_ptrs", False),
+                ):
+                    if _k in _rparams:
+                        _rkw[_k] = _v
+                if _rkw:
+                    reset_fn(**_rkw)
+                else:
+                    reset_fn()
+            unlock_fn = getattr(_vab, "unlock_cudagraph_workspaces", None)
+            if callable(unlock_fn):
+                unlock_fn()
+        except Exception:  # noqa: BLE001
+            pass
+        if call_empty_cache:
+            try:
+                _acc = getattr(torch, "accelerator", None)
+                _ec = getattr(_acc, "empty_cache", None) if _acc is not None else None
+                if callable(_ec):
+                    _ec()
+                elif torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:  # noqa: BLE001
+                pass
+
     for mod_path, cls_name in worker_targets:
         try:
             mod = importlib.import_module(mod_path)
@@ -3178,10 +3233,16 @@ def _install_worker_lifecycle_hooks() -> None:
             def _make_wrap(_orig, _mname):
                 def _wrapped(self, *args, **kwargs):
                     if _mname in (
-                        "clear_cudagraph_cache",
-                        "release_graphs",
                         "profile_cudagraph_memory",
                         "_teardown_profiling_state",
+                    ):
+                        try:
+                            return _orig(self, *args, **kwargs)
+                        finally:
+                            _cleanup_cg_profiling_state(call_empty_cache=True)
+                    if _mname in (
+                        "clear_cudagraph_cache",
+                        "release_graphs",
                     ):
                         try:
                             return _orig(self, *args, **kwargs)
@@ -3394,6 +3455,21 @@ def _install_worker_lifecycle_hooks() -> None:
             cg_cls._mkv_cg_unlock_patched = True
         except Exception:  # noqa: BLE001
             pass
+
+    # Also hook module-level `vllm.v1.worker.gpu.cudagraph_utils._teardown_profiling_state`
+    # so P=16 aliased slabs are dropped BEFORE its own `gc.collect()`/`empty_cache()` (#422 P0-2).
+    try:
+        _cgu_mod = importlib.import_module("vllm.v1.worker.gpu.cudagraph_utils")
+        _orig_td = getattr(_cgu_mod, "_teardown_profiling_state", None)
+        if callable(_orig_td) and not getattr(_orig_td, "_mkv_td_patched", False):
+            def _mkv_teardown_profiling_state(*td_args, **td_kwargs):
+                _cleanup_cg_profiling_state(call_empty_cache=False)
+                return _orig_td(*td_args, **td_kwargs)
+
+            _mkv_teardown_profiling_state._mkv_td_patched = True  # type: ignore[attr-defined]
+            _cgu_mod._teardown_profiling_state = _mkv_teardown_profiling_state
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _install_vllm_backend_and_hooks() -> List[str]:

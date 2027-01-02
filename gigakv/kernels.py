@@ -807,7 +807,8 @@ def prewarm_dual_band_carrier_tensors(carrier: object, device: torch.device | st
     if callable(get_dt):
         with torch.inference_mode(False), torch.no_grad():
             get_dt(dev)
-    _get_dual_band_carrier_pow_tensors(carrier, M_fast, M_pad, dev)
+    if _device_supports_fp64(dev):
+        _get_dual_band_carrier_pow_tensors(carrier, M_fast, M_pad, dev)
     _get_s4d_shapes_f32_u32(dev)
 
 
@@ -2782,21 +2783,26 @@ def decode_manifold_dual_band_torch(
             outs.append(torch.zeros(Hq, D, device=q_rot.device, dtype=torch.float32))
             continue
         base_off = 0 if pos_offsets is None else int(pos_offsets.reshape(-1)[b].item())
-        k = _tokens_from_blocks(k_all, bt[b], L, rspec)
+        k, valid_tok = _tokens_from_blocks(k_all, bt[b], L, rspec, return_valid=True)
         v = _tokens_from_blocks(v_all, bt[b], L, rspec)
-        logits = torch.einsum("hgd,thd->hgt", qf[b], k)
-        # Re-anchor in FP64 at every sub-block base so recurrence steps only 0..sub_blk-1
-        dz_chunks = []
-        for pos0 in range(0, L, rspec.sub_blk):
-            tlen = min(rspec.sub_blk, L - pos0)
-            dz_chunks.append(
-                _codec.phase_recurrence_carrier_logits(q_pr[b], base_off + pos0, tlen, carrier)
-            )
-        delta_z = torch.cat(dz_chunks, dim=-1)  # [Hkv, g, L]
-        p = torch.softmax((logits + delta_z) * sc, dim=-1)
-        out_rot = torch.einsum("hgt,thd->hgd", p, v).reshape(Hq, D)
-        if rv_f is not None:
-            out_rot = out_rot @ rv_f
+        if not bool(valid_tok.any().item()):
+            out_rot = torch.zeros(Hq, D, device=q_rot.device, dtype=torch.float32)
+        else:
+            logits = torch.einsum("hgd,thd->hgt", qf[b], k)
+            # Re-anchor in FP64 at every sub-block base so recurrence steps only 0..sub_blk-1
+            dz_chunks = []
+            for pos0 in range(0, L, rspec.sub_blk):
+                tlen = min(rspec.sub_blk, L - pos0)
+                dz_chunks.append(
+                    _codec.phase_recurrence_carrier_logits(q_pr[b], base_off + pos0, tlen, carrier)
+                )
+            delta_z = torch.cat(dz_chunks, dim=-1)  # [Hkv, g, L]
+            tot_logits = (logits + delta_z) * sc
+            tot_logits = tot_logits.masked_fill(~valid_tok.view(1, 1, -1), float("-inf"))
+            p = torch.softmax(tot_logits, dim=-1)
+            out_rot = torch.einsum("hgt,thd->hgd", p, v).reshape(Hq, D)
+            if rv_f is not None:
+                out_rot = out_rot @ rv_f
         outs.append(out_rot)
     out = torch.stack(outs, dim=0)
     return out if out_dtype is None else out.to(out_dtype)
