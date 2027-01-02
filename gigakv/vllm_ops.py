@@ -11,6 +11,7 @@ Planar head-major sub-block layout `(num_blocks, n_sub, Hk, sub_bytes)`:
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import math
 import os
 import re
@@ -237,6 +238,16 @@ _R_KV_PAIR_CACHE: dict[
         torch.Tensor,
     ],
 ] = {}
+# Weakref-backed registry of live cast/pair buffers derived from each R tensor so
+# multi-step RLHF refreshes update CUDA-graph-captured buffers in-place even after
+# `_R_CAST_CACHE`/`_R_KV_PAIR_CACHE` have been cleared (#398 #2).
+_R_DERIVED_BUFS: dict[
+    int,
+    tuple[
+        weakref.ReferenceType[torch.Tensor],
+        list[tuple[weakref.ReferenceType[torch.Tensor], str]],
+    ],
+] = {}
 _DUAL_BAND_QAB_CACHE: dict[
     tuple[object, ...],
     tuple[object, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
@@ -419,6 +430,7 @@ def clear_device_caches(device: torch.device | str | None = None) -> None:
             else:
                 d_str.pop(dev_str, None)
         if dev_str is None:
+            _R_DERIVED_BUFS.clear()
             _UNPACK_CB5_CACHE.clear()
             _SM_COUNT_CACHE.clear()
             _SM_MAJOR_CACHE.clear()
@@ -564,6 +576,43 @@ def _is_graph_capturing(device: torch.device) -> bool:
     return False
 
 
+def _register_r_derived_buf(R: torch.Tensor, out: torch.Tensor, kind: str) -> None:
+    """Record a weakref to `out` under `R` (caller holds `_CACHE_LOCK`)."""
+    rid = id(R)
+    entry = _R_DERIVED_BUFS.get(rid)
+    if entry is not None and entry[0]() is R:
+        ref_r, bufs = entry
+        alive: list[tuple[weakref.ReferenceType[torch.Tensor], str]] = []
+        seen = False
+        for br, bk in bufs:
+            b = br()
+            if b is None:
+                continue
+            if b is out and bk == kind:
+                seen = True
+            alive.append((br, bk))
+        if not seen:
+            alive.append((weakref.ref(out), kind))
+        if len(alive) > 32:
+            alive = alive[-32:]
+        _R_DERIVED_BUFS[rid] = (ref_r, alive)
+        return
+    if len(_R_DERIVED_BUFS) >= 512:
+        dead = [k for k, (rr, _) in _R_DERIVED_BUFS.items() if rr() is None]
+        for k in dead:
+            _R_DERIVED_BUFS.pop(k, None)
+        while len(_R_DERIVED_BUFS) >= 512:
+            _R_DERIVED_BUFS.pop(next(iter(_R_DERIVED_BUFS)))
+
+    def _cleanup_rd(_r: object, _k: int = rid) -> None:
+        with _CACHE_LOCK:
+            cur = _R_DERIVED_BUFS.get(_k)
+            if cur is not None and cur[0] is _r:
+                _R_DERIVED_BUFS.pop(_k, None)
+
+    _R_DERIVED_BUFS[rid] = (weakref.ref(R, _cleanup_rd), [(weakref.ref(out), kind)])
+
+
 def _cast_r(R: torch.Tensor, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
     dev = _canon_device(device)
     if _canon_device(R.device) == dev and R.dtype == dtype and R.is_contiguous():
@@ -600,6 +649,7 @@ def _cast_r(R: torch.Tensor, device: torch.device, dtype: torch.dtype) -> torch.
                     _R_CAST_CACHE.pop(_k, None)
 
         _R_CAST_CACHE[key] = (weakref.ref(R, _cleanup_r), r_ver, out)
+        _register_r_derived_buf(R, out, "cast")
     return out
 
 
@@ -638,6 +688,7 @@ def _cast_r_t(
                     _R_T_CAST_CACHE.pop(_k, None)
 
         _R_T_CAST_CACHE[key] = (weakref.ref(R, _cleanup_rt), r_ver, out)
+        _register_r_derived_buf(R, out, "cast_t")
     return out
 
 
@@ -696,6 +747,8 @@ def _cast_r_kv_pair(
             rv_ver,
             out,
         )
+        _register_r_derived_buf(R_k, out, "pair0")
+        _register_r_derived_buf(R_v, out, "pair1")
     return out
 
 
@@ -1173,7 +1226,11 @@ def get_manifold_preset(
     if v_mode in ("ols", "mse", "default"):
         return replace(preset, v_use_proj_exact=False, v_use_coherence=False)
     if v_mode in ("coherence", "online", "cb_star"):
-        return replace(preset, v_use_proj_exact=False, v_use_coherence=True)
+        return replace(
+            preset,
+            v_use_proj_exact=False,
+            v_use_coherence=(not is_anchor_page_16_enabled()),
+        )
     if v_mode == "auto":
         if v_proj_env:
             return replace(preset, v_use_proj_exact=True, v_use_coherence=False)
@@ -1990,6 +2047,12 @@ def compute_weight_cs_precond(
     wq_f = torch.nan_to_num(w_q.detach().float(), nan=0.0, posinf=0.0, neginf=0.0).to(
         wk_f.device
     )
+    if wk_f.numel() > 0 and wq_f.numel() > 0:
+        w_amax = torch.maximum(wk_f.abs().amax(), wq_f.abs().amax())
+        if float(w_amax.item()) > 1e12:
+            w_inv = 1.0 / w_amax.clamp_min(1.0)
+            wk_f = wk_f * w_inv
+            wq_f = wq_f * w_inv
     wk_norm = torch.linalg.vector_norm(wk_f, dim=-1)
     wq_norm = torch.linalg.vector_norm(wq_f, dim=-1)
     if k_norm_w is not None:
@@ -1998,24 +2061,39 @@ def compute_weight_cs_precond(
         ).abs().to(wk_norm.device)
         if kn.ndim == 1 and wk_norm.ndim == 2:
             kn = kn.unsqueeze(0)
-        wk_norm = wk_norm * kn
+        wk_norm = torch.nan_to_num(wk_norm * kn, nan=0.0, posinf=0.0, neginf=0.0)
+    # Apply (D,) or (H_q, D) q_norm_w BEFORE GQA pooling; defer (H_kv, D) q_norm_w until AFTER pooling (#280 P1-1 / #399 #3)
+    q_norm_after_pool: torch.Tensor | None = None
     if q_norm_w is not None:
         qn = torch.nan_to_num(
             q_norm_w.detach().float(), nan=0.0, posinf=0.0, neginf=0.0
         ).abs().to(wq_norm.device)
         if qn.ndim == 1 and wq_norm.ndim == 2:
             qn = qn.unsqueeze(0)
-        wq_norm = wq_norm * qn
+        if (
+            wk_norm.ndim == 2
+            and wq_norm.ndim == 2
+            and qn.ndim == 2
+            and qn.shape[0] == wk_norm.shape[0]
+            and qn.shape[0] != wq_norm.shape[0]
+        ):
+            q_norm_after_pool = qn
+        else:
+            wq_norm = torch.nan_to_num(wq_norm * qn, nan=0.0, posinf=0.0, neginf=0.0)
     if wk_norm.ndim == 2 and wq_norm.ndim == 2 and wq_norm.shape[0] != wk_norm.shape[0]:
         Hk, Hq = wk_norm.shape[0], wq_norm.shape[0]
         if Hk > 0 and Hq % Hk == 0:
             G = Hq // Hk
             wq_norm = (
-                wq_norm.reshape(Hk, G, wq_norm.shape[-1])
-                .square()
-                .mean(dim=1)
-                .sqrt()
+                torch.linalg.vector_norm(
+                    wq_norm.reshape(Hk, G, wq_norm.shape[-1]), dim=1
+                )
+                / math.sqrt(float(G))
             )
+    if q_norm_after_pool is not None:
+        wq_norm = torch.nan_to_num(
+            wq_norm * q_norm_after_pool, nan=0.0, posinf=0.0, neginf=0.0
+        )
     return compute_postrope_cs_precond(
         wk_norm,
         wq_norm,
@@ -2040,6 +2118,13 @@ def compute_online_v_coherence_scale(
     """
     yf = torch.nan_to_num(y.float(), nan=0.0, posinf=0.0, neginf=0.0)
     yhf = torch.nan_to_num(y_hat_ols.float(), nan=0.0, posinf=0.0, neginf=0.0)
+    # Rescale per head by amax before squaring so large FP32/BF16 inputs (>= 1e19)
+    # cannot overflow to Inf/NaN (#280 P1-1 / #399 #3).
+    h_amax = torch.maximum(yf.abs().amax(dim=(0, -1)), yhf.abs().amax(dim=(0, -1)))
+    h_scale = h_amax.clamp_min(1e-12).unsqueeze(0).unsqueeze(-1)
+    h_pos = h_amax.unsqueeze(0).unsqueeze(-1) > 0.0
+    yf = torch.where(h_pos, yf / h_scale, torch.zeros_like(yf))
+    yhf = torch.where(h_pos, yhf / h_scale, torch.zeros_like(yhf))
     tot_y_sq = yf.square().sum(dim=(0, -1))
     err_sq = (yf - yhf).square().sum(dim=(0, -1))
     delta_b = (err_sq / tot_y_sq.clamp_min(1e-12)).clamp(0.0, 0.5)
@@ -2048,12 +2133,21 @@ def compute_online_v_coherence_scale(
     rho_v = sum_y.square().sum(dim=-1) / tot_y_sq.clamp_min(1e-12)
     eta = yhf - one_m_d.unsqueeze(0).unsqueeze(-1) * yf
     tot_eta_sq = eta.square().sum(dim=(0, -1))
-    rho_eta = eta.sum(dim=0).square().sum(dim=-1) / tot_eta_sq.clamp_min(1e-12)
+    rho_eta = torch.where(
+        tot_eta_sq > 1e-12,
+        eta.sum(dim=0).square().sum(dim=-1) / tot_eta_sq.clamp_min(1e-12),
+        torch.zeros_like(tot_eta_sq),
+    )
     denom = one_m_d + delta_b * (rho_eta / rho_v.clamp_min(1.0))
     c_star = (1.0 / denom.clamp_min(1e-3)).clamp(min=1.0)
     c_star = torch.minimum(c_star, 1.0 / one_m_d)
-    # Only apply c* > 1 when genuine positive residual coherence exists (rho_v > 1.0).
-    return torch.where((tot_y_sq > 1e-12) & (rho_v > 1.0), c_star, torch.ones_like(c_star))
+    # Only apply c* > 1 when genuine positive residual coherence exists (rho_v > 1.0)
+    # and c_star is finite.
+    return torch.where(
+        (tot_y_sq > 1e-12) & (rho_v > 1.0) & torch.isfinite(c_star),
+        c_star,
+        torch.ones_like(c_star),
+    )
 
 
 def _is_unit_offset_norm(norm_mod: object, w: torch.Tensor | None) -> bool:
@@ -2299,13 +2393,21 @@ def _extract_rope_layout_hints(
     return None, 0
 
 
-def attach_manifold_qk_norm_weights(model: torch.nn.Module) -> int:
+def attach_manifold_qk_norm_weights(
+    model: torch.nn.Module,
+    *,
+    require_manifold_attn: bool = False,
+) -> int:
     is_hybrid = _detect_hybrid_attention_model(model)
     attached = 0
     for mod_name, mod in model.named_modules():
         if _is_mm_encoder_subpath(mod_name):
             continue
-        attns = [a for a in _iter_child_attns(mod) if not _is_non_manifold_attn(a)]
+        attns = [
+            a
+            for a in _iter_child_attns(mod)
+            if not _is_non_manifold_attn(a, require_manifold_attn=require_manifold_attn)
+        ]
         if not attns:
             continue
         if is_hybrid:
@@ -3307,13 +3409,30 @@ def _is_dflash_or_dspark_object(obj: object) -> bool:
 
 
 _MM_ENCODER_SUBPATH_RE = re.compile(
-    r"(?:^|\.)(?:vision_tower|vision_model|visual|audio_tower|audio_model|audio_encoder|multi_modal_projector|mm_projector)(?:\.|$)",
+    r"(?:^|\.)(?:vision_tower|vision_model|vision_encoder|vision|visual|vpm|audio_tower|audio_model|audio_encoder|multi_modal_projector|mm_projector)(?:\.|$)",
     re.IGNORECASE,
 )
 
 
 def _is_mm_encoder_subpath(mod_name: str) -> bool:
     return bool(mod_name and _MM_ENCODER_SUBPATH_RE.search(mod_name))
+
+
+def _model_has_attn_impl(model: torch.nn.Module) -> bool:
+    for mod_name, mod in model.named_modules():
+        if _is_mm_encoder_subpath(mod_name):
+            continue
+        for a in _iter_child_attns(mod):
+            if getattr(a, "impl", None) is not None:
+                return True
+        if getattr(mod, "impl", None) is not None and (
+            hasattr(mod, "head_size")
+            or hasattr(mod, "kv_cache_dtype")
+            or hasattr(mod, "attn_type")
+            or "attention" in type(mod).__name__.lower()
+        ):
+            return True
+    return False
 
 
 def _is_non_manifold_attn(attn: object | None, *, require_manifold_attn: bool = False) -> bool:
@@ -3331,6 +3450,7 @@ def _is_non_manifold_attn(attn: object | None, *, require_manifold_attn: bool = 
         "LINEAR",
         "MAMBA",
         "MLA",
+        "SDSA",
     ):
         if bad_tag in cls_up:
             return True
@@ -3361,7 +3481,8 @@ def _is_non_manifold_attn(attn: object | None, *, require_manifold_attn: bool = 
 # Weakref-backed storage tracking prevents ABA pointer-reuse bugs when an old model
 # is garbage-collected and a new model allocates weights at the same CUDA/CPU address.
 _ABSORBED_STORAGE_REFS: dict[
-    tuple[int, int, int, int], tuple[weakref.ReferenceType[torch.Tensor], int, bool, int]
+    tuple[int, int, int, int],
+    tuple[weakref.ReferenceType[torch.Tensor], int, bool, int, tuple[object, ...] | None],
 ] = {}
 
 
@@ -3370,13 +3491,35 @@ def _tensor_storage_key(t: torch.Tensor) -> tuple[int, int, int, int]:
     return (int(st.data_ptr()), int(t.storage_offset()), int(t.numel()), int(t.element_size()))
 
 
+def _weight_fingerprint(t: torch.Tensor) -> tuple[int, tuple[int, ...], bytes, float, bool]:
+    """Lightweight content fingerprint for detecting in-place weight reloads
+    (`param.copy_()`, `param.data.copy_()`, or NCCL direct-buffer transfer)."""
+    u = t.detach()
+    if u.numel() == 0 or u.device.type == "meta":
+        return (0, tuple(u.shape), b"", 0.0, False)
+    flat = u.reshape(-1)
+    n = int(flat.numel())
+    step = max(1, n // 4096)
+    samp = flat[::step].detach().to(device="cpu", copy=True).contiguous()
+    digest = hashlib.blake2b(
+        samp.view(torch.uint8).numpy().tobytes(), digest_size=16
+    ).digest()
+    total = float(u.sum(dtype=torch.float64).item())
+    is_nan = math.isnan(total)
+    return (n, tuple(u.shape), digest, 0.0 if is_nan else total, is_nan)
+
+
 def _storage_is_absorbed_live(
-    skey: tuple[int, int, int, int], seed: int, rht2_flag: bool, custom_r_id: int = 0
+    skey: tuple[int, int, int, int],
+    seed: int,
+    rht2_flag: bool,
+    custom_r_id: int = 0,
+    cur_fp: tuple[object, ...] | None = None,
 ) -> bool:
     entry = _ABSORBED_STORAGE_REFS.get(skey)
     if entry is None:
         return False
-    ref, saved_seed, saved_rht2, saved_rid = entry
+    ref, saved_seed, saved_rht2, saved_rid, saved_fp = entry
     alive = ref()
     if alive is None:
         _ABSORBED_STORAGE_REFS.pop(skey, None)
@@ -3388,7 +3531,11 @@ def _storage_is_absorbed_live(
     except Exception:
         _ABSORBED_STORAGE_REFS.pop(skey, None)
         return False
-    return (saved_seed == seed) and (saved_rht2 == rht2_flag) and (saved_rid == custom_r_id)
+    if (saved_seed != seed) or (saved_rht2 != rht2_flag) or (saved_rid != custom_r_id):
+        return False
+    if cur_fp is not None and saved_fp is not None and saved_fp != cur_fp:
+        return False
+    return True
 
 
 def _mark_storage_absorbed(
@@ -3397,6 +3544,7 @@ def _mark_storage_absorbed(
     seed: int,
     rht2_flag: bool,
     custom_r_id: int = 0,
+    fp: tuple[object, ...] | None = None,
 ) -> None:
     try:
         def _cleanup_abs(_r: object, _k: tuple[int, int, int, int] = skey) -> None:
@@ -3405,7 +3553,7 @@ def _mark_storage_absorbed(
                 _ABSORBED_STORAGE_REFS.pop(_k, None)
 
         ref = weakref.ref(t, _cleanup_abs)
-        _ABSORBED_STORAGE_REFS[skey] = (ref, int(seed), bool(rht2_flag), int(custom_r_id))
+        _ABSORBED_STORAGE_REFS[skey] = (ref, int(seed), bool(rht2_flag), int(custom_r_id), fp)
     except TypeError:
         pass
 
@@ -3453,6 +3601,7 @@ def absorb_value_rotation_into_model(
     )
     cfg = _resolve_text_config(model)
     absorbed = 0
+    already_absorbed = 0
     total_candidates = 0
     r_cache: dict[tuple[int, str], torch.Tensor] = {}
 
@@ -3504,11 +3653,16 @@ def absorb_value_rotation_into_model(
 
     custom_r_id = id(rotation_matrix) if rotation_matrix is not None else 0
 
-    with torch.no_grad():
+    with torch.inference_mode(False), torch.no_grad():
         for mod_name, mod in model.named_modules():
             if _is_mm_encoder_subpath(mod_name):
                 continue
-            if (not force_reabsorb) and getattr(mod, "_mkv_absorbed_rv", None) is True:
+            prev_abs_state = getattr(mod, "_mkv_rv_abs_state", None)
+            if (
+                (not force_reabsorb)
+                and getattr(mod, "_mkv_absorbed_rv", None) is True
+                and prev_abs_state is None
+            ):
                 continue
             o_proj = (
                 getattr(mod, "o_proj", None)
@@ -3609,26 +3763,6 @@ def absorb_value_rotation_into_model(
                 _mark_skipped(mod, child_attns)
                 continue
 
-            # Weakref-backed IPC shared-storage double-rotation guard (no ABA on freed models;
-            # bypassed on explicit `force_reabsorb=True` e.g. RL weight reload).
-            wo_skey = _tensor_storage_key(wo)
-            ws_skey = _tensor_storage_key(ws)
-            if not force_reabsorb:
-                wo_seen = _storage_is_absorbed_live(wo_skey, int(seed), rht2_flag, custom_r_id)
-                ws_seen = _storage_is_absorbed_live(ws_skey, int(seed), rht2_flag, custom_r_id)
-                if wo_seen and ws_seen:
-                    mod._mkv_absorbed_rv = True
-                    R_shared = _get_R(D, wo.device) if is_custom_r else None
-                    for a in child_attns:
-                        a._mkv_absorbed_rv = True
-                        if is_custom_r and R_shared is not None:
-                            a._mkv_R_v_override = R_shared.detach().clone()
-                    absorbed += 1
-                    continue
-                if wo_seen or ws_seen:
-                    _mark_skipped(mod, child_attns)
-                    continue
-
             attn_hq = getattr(attn, "num_heads", None)
             if isinstance(attn_hq, int) and attn_hq > 0 and attn_hq != Hq_local:
                 _mark_skipped(mod, child_attns)
@@ -3653,6 +3787,8 @@ def absorb_value_rotation_into_model(
                     _mark_skipped(mod, child_attns)
                     continue
                 v_slice: tuple[int, int] | None = None
+                ws_view = wv
+                bs_view = bv_chk
             else:
                 v_slice = _resolve_qkv_v_slice(qkv_proj, attn, mod, cfg, Hq_local, D)
                 if v_slice is None:
@@ -3660,6 +3796,88 @@ def absorb_value_rotation_into_model(
                     continue
                 bq_chk = getattr(qkv_proj, "bias", None)
                 if bq_chk is not None and int(bq_chk.numel()) < v_slice[0] + v_slice[1]:
+                    _mark_skipped(mod, child_attns)
+                    continue
+                ws_view = qkv_proj.weight[v_slice[0] : v_slice[0] + v_slice[1]]
+                bs_view = (
+                    bq_chk[v_slice[0] : v_slice[0] + v_slice[1]]
+                    if bq_chk is not None
+                    else None
+                )
+
+            wo_skey = _tensor_storage_key(wo)
+            ws_skey = _tensor_storage_key(ws_view)
+            bs_skey = _tensor_storage_key(bs_view) if bs_view is not None else None
+            do_rotate_v = True
+            do_rotate_bv = bs_view is not None
+            do_rotate_o = True
+
+            # Partial-reload & direct-buffer WeightTransferEngine guard (#400 #2):
+            # When this layer was previously absorbed with the same (seed, rht2, custom_r),
+            # check per-weight storage key + content fingerprint so untouched matrices are
+            # NEVER double-rotated, while direct-buffer in-place reloads (`copy_`/`data.copy_`
+            # /NCCL broadcast) or V-only / O-only partial reloads rotate ONLY the mutated
+            # matrix(es) and keep V and O consistently paired.
+            if (
+                (not force_reabsorb)
+                and isinstance(prev_abs_state, tuple)
+                and len(prev_abs_state) == 9
+                and prev_abs_state[6] == int(seed)
+                and prev_abs_state[7] == bool(rht2_flag)
+                and prev_abs_state[8] == int(custom_r_id)
+            ):
+                (
+                    saved_wo_skey,
+                    saved_wo_fp,
+                    saved_ws_skey,
+                    saved_ws_fp,
+                    saved_bs_skey,
+                    saved_bs_fp,
+                    _,
+                    _,
+                    _,
+                ) = prev_abs_state
+                cur_wo_fp = _weight_fingerprint(wo)
+                cur_ws_fp = _weight_fingerprint(ws_view)
+                cur_bs_fp = _weight_fingerprint(bs_view) if bs_view is not None else None
+                wo_changed = (wo_skey != saved_wo_skey) or (cur_wo_fp != saved_wo_fp)
+                ws_changed = (ws_skey != saved_ws_skey) or (cur_ws_fp != saved_ws_fp)
+                bs_changed = (bs_view is not None) and (
+                    (bs_skey != saved_bs_skey) or (cur_bs_fp != saved_bs_fp)
+                )
+                if (not wo_changed) and (not ws_changed) and (not bs_changed):
+                    mod._mkv_absorbed_rv = True
+                    R_shared = _get_R(D, wo.device) if is_custom_r else None
+                    for a in child_attns:
+                        a._mkv_absorbed_rv = True
+                        if is_custom_r and R_shared is not None:
+                            a._mkv_R_v_override = R_shared.detach().clone()
+                    already_absorbed += 1
+                    continue
+                do_rotate_v = ws_changed
+                do_rotate_bv = bs_changed
+                do_rotate_o = wo_changed
+            elif not force_reabsorb:
+                # Weakref-backed IPC shared-storage double-rotation guard (no ABA on freed models;
+                # bypassed on explicit `force_reabsorb=True`).
+                cur_wo_fp = _weight_fingerprint(wo)
+                cur_ws_fp = _weight_fingerprint(ws_view)
+                wo_seen = _storage_is_absorbed_live(
+                    wo_skey, int(seed), rht2_flag, custom_r_id, cur_wo_fp
+                )
+                ws_seen = _storage_is_absorbed_live(
+                    ws_skey, int(seed), rht2_flag, custom_r_id, cur_ws_fp
+                )
+                if wo_seen and ws_seen:
+                    mod._mkv_absorbed_rv = True
+                    R_shared = _get_R(D, wo.device) if is_custom_r else None
+                    for a in child_attns:
+                        a._mkv_absorbed_rv = True
+                        if is_custom_r and R_shared is not None:
+                            a._mkv_R_v_override = R_shared.detach().clone()
+                    absorbed += 1
+                    continue
+                if wo_seen or ws_seen:
                     _mark_skipped(mod, child_attns)
                     continue
 
@@ -3670,13 +3888,14 @@ def absorb_value_rotation_into_model(
                 wv = v_proj.weight
                 Hk = int(wv.shape[0]) // D
                 d_in = int(wv.shape[1])
-                R_v_dev = _get_R(D, wv.device)
-                RT_v = R_v_dev.T.contiguous()
-                wv_3d = wv.float().reshape(Hk, D, d_in)
-                wv_new = torch.matmul(RT_v.unsqueeze(0), wv_3d).reshape(Hk * D, d_in)
-                wv.copy_(wv_new.to(wv.dtype))
-                del wv_3d, wv_new
-                if getattr(v_proj, "bias", None) is not None and v_proj.bias is not None:
+                if do_rotate_v:
+                    R_v_dev = _get_R(D, wv.device)
+                    RT_v = R_v_dev.T.contiguous()
+                    wv_3d = wv.float().reshape(Hk, D, d_in)
+                    wv_new = torch.matmul(RT_v.unsqueeze(0), wv_3d).reshape(Hk * D, d_in)
+                    wv.copy_(wv_new.to(wv.dtype))
+                    del wv_3d, wv_new
+                if do_rotate_bv and getattr(v_proj, "bias", None) is not None and v_proj.bias is not None:
                     bv = v_proj.bias
                     R_bv = _get_R(D, bv.device)
                     bv_new = torch.matmul(bv.float().reshape(Hk, D), R_bv).reshape(Hk * D)
@@ -3687,13 +3906,14 @@ def absorb_value_rotation_into_model(
                 wqkv = qkv_proj.weight
                 Hk = v_sz // D
                 d_in = int(wqkv.shape[1])
-                R_v_dev = _get_R(D, wqkv.device)
-                RT_v = R_v_dev.T.contiguous()
-                wv_3d = wqkv[v_start : v_start + v_sz].float().reshape(Hk, D, d_in)
-                wv_new = torch.matmul(RT_v.unsqueeze(0), wv_3d).reshape(v_sz, d_in)
-                wqkv[v_start : v_start + v_sz].copy_(wv_new.to(wqkv.dtype))
-                del wv_3d, wv_new
-                if getattr(qkv_proj, "bias", None) is not None and qkv_proj.bias is not None:
+                if do_rotate_v:
+                    R_v_dev = _get_R(D, wqkv.device)
+                    RT_v = R_v_dev.T.contiguous()
+                    wv_3d = wqkv[v_start : v_start + v_sz].float().reshape(Hk, D, d_in)
+                    wv_new = torch.matmul(RT_v.unsqueeze(0), wv_3d).reshape(v_sz, d_in)
+                    wqkv[v_start : v_start + v_sz].copy_(wv_new.to(wqkv.dtype))
+                    del wv_3d, wv_new
+                if do_rotate_bv and getattr(qkv_proj, "bias", None) is not None and qkv_proj.bias is not None:
                     bqkv = qkv_proj.bias
                     R_bv = _get_R(D, bqkv.device)
                     bv_new = torch.matmul(
@@ -3702,17 +3922,32 @@ def absorb_value_rotation_into_model(
                     bqkv[v_start : v_start + v_sz].copy_(bv_new.to(bqkv.dtype))
 
             # 2. Absorb R_v into W_O in bounded row chunks to avoid 2.5x peak VRAM spike
-            d_out = int(wo.shape[0])
-            row_chunk = 1024
-            for r0 in range(0, d_out, row_chunk):
-                r1 = min(r0 + row_chunk, d_out)
-                wo_c = wo[r0:r1].float().reshape(r1 - r0, Hq_local, D)
-                wo_new_c = torch.matmul(wo_c, R).reshape(r1 - r0, Hq_local * D)
-                wo[r0:r1].copy_(wo_new_c.to(wo.dtype))
-                del wo_c, wo_new_c
+            if do_rotate_o:
+                d_out = int(wo.shape[0])
+                row_chunk = 1024
+                for r0 in range(0, d_out, row_chunk):
+                    r1 = min(r0 + row_chunk, d_out)
+                    wo_c = wo[r0:r1].float().reshape(r1 - r0, Hq_local, D)
+                    wo_new_c = torch.matmul(wo_c, R).reshape(r1 - r0, Hq_local * D)
+                    wo[r0:r1].copy_(wo_new_c.to(wo.dtype))
+                    del wo_c, wo_new_c
 
-            _mark_storage_absorbed(wo, wo_skey, int(seed), rht2_flag, custom_r_id)
-            _mark_storage_absorbed(ws, ws_skey, int(seed), rht2_flag, custom_r_id)
+            wo_fp_new = _weight_fingerprint(wo)
+            ws_fp_new = _weight_fingerprint(ws_view)
+            bs_fp_new = _weight_fingerprint(bs_view) if bs_view is not None else None
+            _mark_storage_absorbed(wo, wo_skey, int(seed), rht2_flag, custom_r_id, wo_fp_new)
+            _mark_storage_absorbed(ws, ws_skey, int(seed), rht2_flag, custom_r_id, ws_fp_new)
+            mod._mkv_rv_abs_state = (
+                wo_skey,
+                wo_fp_new,
+                ws_skey,
+                ws_fp_new,
+                bs_skey,
+                bs_fp_new,
+                int(seed),
+                bool(rht2_flag),
+                int(custom_r_id),
+            )
             mod._mkv_absorbed_rv = True
             mod._mkv_rv_absorbed_ever = True
             for a in child_attns:
@@ -3724,16 +3959,82 @@ def absorb_value_rotation_into_model(
 
     # Only set model-level absorbed_manifold_rv if EVERY candidate attention layer was absorbed.
     # On mixed-precision or quantized models, per-layer `_mkv_absorbed_rv` governs dispatch.
-    if absorbed > 0:
+    total_absorbed_now = absorbed + already_absorbed
+    if total_absorbed_now > 0:
         model._mkv_rv_absorbed_ever = True
         model._mkv_rv_absorb_cfg = (int(seed), bool(rht2_flag))
-        if absorbed == total_candidates:
+        if total_absorbed_now == total_candidates:
             model.absorbed_manifold_rv = True
         elif total_candidates > 0:
             model.absorbed_manifold_rv = False
     elif total_candidates > 0:
         model.absorbed_manifold_rv = False
     return absorbed
+
+
+def _refresh_r_cast_caches_inplace_for_tensor(R_src: torch.Tensor) -> None:
+    """In-place update any live `_R_CAST_CACHE` / `_R_T_CAST_CACHE` / `_R_KV_PAIR_CACHE`
+    AND weakref-tracked derived GPU buffers backed by `R_src` before clearing cache entries,
+    so already-captured FULL CUDA graphs holding those buffer pointers immediately see
+    updated post-RLHF values across arbitrarily many consecutive RLHF weight updates."""
+    r_ver = int(getattr(R_src, "_version", 0))
+    updated_ids: set[tuple[int, str]] = set()
+    with _CACHE_LOCK:
+        for k, (ref, _ver, cached_out) in list(_R_CAST_CACHE.items()):
+            if ref() is R_src:
+                try:
+                    cached_out.copy_(R_src.detach().to(device=cached_out.device, dtype=cached_out.dtype))
+                    _R_CAST_CACHE[k] = (ref, r_ver, cached_out)
+                    updated_ids.add((id(cached_out), "cast"))
+                except Exception:
+                    pass
+        for k, (ref, _ver, cached_out) in list(_R_T_CAST_CACHE.items()):
+            if ref() is R_src:
+                try:
+                    cached_out.copy_(R_src.detach().to(device=cached_out.device, dtype=cached_out.dtype).T)
+                    _R_T_CAST_CACHE[k] = (ref, r_ver, cached_out)
+                    updated_ids.add((id(cached_out), "cast_t"))
+                except Exception:
+                    pass
+        for k, (r1, r2, sv1, sv2, cached_out) in list(_R_KV_PAIR_CACHE.items()):
+            m1 = r1() is R_src
+            m2 = r2() is R_src
+            if m1 or m2:
+                try:
+                    if m1:
+                        cached_out[0].copy_(R_src.detach().to(device=cached_out.device, dtype=cached_out.dtype))
+                        sv1 = r_ver
+                        updated_ids.add((id(cached_out), "pair0"))
+                    if m2:
+                        cached_out[1].copy_(R_src.detach().to(device=cached_out.device, dtype=cached_out.dtype))
+                        sv2 = r_ver
+                        updated_ids.add((id(cached_out), "pair1"))
+                    _R_KV_PAIR_CACHE[k] = (r1, r2, sv1, sv2, cached_out)
+                except Exception:
+                    pass
+        rd_entry = _R_DERIVED_BUFS.get(id(R_src))
+        if rd_entry is not None and rd_entry[0]() is R_src:
+            ref_r, bufs = rd_entry
+            alive: list[tuple[weakref.ReferenceType[torch.Tensor], str]] = []
+            for br, bk in bufs:
+                b = br()
+                if b is None:
+                    continue
+                alive.append((br, bk))
+                if (id(b), bk) in updated_ids:
+                    continue
+                try:
+                    if bk == "cast":
+                        b.copy_(R_src.detach().to(device=b.device, dtype=b.dtype))
+                    elif bk == "cast_t":
+                        b.copy_(R_src.detach().to(device=b.device, dtype=b.dtype).T)
+                    elif bk == "pair0":
+                        b[0].copy_(R_src.detach().to(device=b.device, dtype=b.dtype))
+                    elif bk == "pair1":
+                        b[1].copy_(R_src.detach().to(device=b.device, dtype=b.dtype))
+                except Exception:
+                    pass
+            _R_DERIVED_BUFS[id(R_src)] = (ref_r, alive)
 
 
 def refresh_weight_derived_state(
@@ -3745,20 +4046,42 @@ def refresh_weight_derived_state(
     """Refresh all weight-derived GigaKV state after in-place weight reload (RLHF / sleep-wake).
 
     Handles both 100%-absorbed and partially-absorbed models (e.g. Gemma-4 KV-sharing,
-    hybrid GDN/Mamba, mixed-quant) even when `load_weights()` already cleared
-    `absorbed_manifold_rv` / `_mkv_absorbed_rv` before `on_target_weights_replaced()`.
+    hybrid GDN/Mamba, mixed-quant), scopes VLMs via `get_language_model()`, never
+    double-rotates untouched layers on partial `load_weights`, and immediately refreshes
+    GPU `_mkv_R_k`/`_mkv_R_q`/`_mkv_R_k_bf16`/`_mkv_R_q_bf16` and `_mkv_sinks_f32`
+    in-place so live FULL CUDA graphs stay pointer-valid and reflect reloaded weights.
     """
+    target_model = model
+    get_lm = getattr(model, "get_language_model", None)
+    if callable(get_lm):
+        try:
+            lm = get_lm()
+            if isinstance(lm, torch.nn.Module):
+                target_model = lm
+        except Exception:
+            pass
+
     want_rv = bool(
         getattr(model, "absorbed_manifold_rv", False)
         or getattr(model, "_mkv_rv_absorbed_ever", False)
+        or getattr(target_model, "absorbed_manifold_rv", False)
+        or getattr(target_model, "_mkv_rv_absorbed_ever", False)
     )
-    saved_cfg = getattr(model, "_mkv_rv_absorb_cfg", None)
-    saved_db_bs = getattr(model, "_mkv_dual_band_block_size", None)
-    saved_db_max_fp = getattr(model, "_mkv_dual_band_max_fast_pairs", None)
+    saved_cfg = getattr(target_model, "_mkv_rv_absorb_cfg", None) or getattr(
+        model, "_mkv_rv_absorb_cfg", None
+    )
+    saved_db_bs = getattr(target_model, "_mkv_dual_band_block_size", None)
+    if saved_db_bs is None:
+        saved_db_bs = getattr(model, "_mkv_dual_band_block_size", None)
+    saved_db_max_fp = getattr(target_model, "_mkv_dual_band_max_fast_pairs", None)
+    if saved_db_max_fp is None:
+        saved_db_max_fp = getattr(model, "_mkv_dual_band_max_fast_pairs", None)
     want_qk = False
     want_db = False
     layers_invalidated = 0
-    for mod in model.modules():
+    for mod_name, mod in target_model.named_modules():
+        if _is_mm_encoder_subpath(mod_name):
+            continue
         if (
             getattr(mod, "_mkv_absorbed_rv", False)
             or getattr(mod, "_mkv_rv_absorbed_ever", False)
@@ -3799,28 +4122,176 @@ def refresh_weight_derived_state(
     eff_rht2 = use_rht2 if use_rht2 is not None else (bool(saved_cfg[1]) if saved_cfg is not None else None)
     eff_db_bs = int(saved_db_bs) if saved_db_bs is not None else 64
     eff_db_max_fp = int(saved_db_max_fp) if saved_db_max_fp is not None else 16
+    has_attn_impl = _model_has_attn_impl(target_model)
 
     rv_reabsorbed = 0
     if want_rv:
         rv_reabsorbed = absorb_value_rotation_into_model(
-            model, seed=eff_seed, use_rht2=eff_rht2, force_reabsorb=True
+            target_model,
+            seed=eff_seed,
+            use_rht2=eff_rht2,
+            force_reabsorb=False,
+            require_manifold_attn=has_attn_impl,
         )
+        if target_model is not model and hasattr(target_model, "absorbed_manifold_rv"):
+            try:
+                model.absorbed_manifold_rv = target_model.absorbed_manifold_rv  # type: ignore[attr-defined]
+            except Exception:
+                pass
     qk_refreshed = 0
     if want_qk:
-        qk_refreshed = attach_manifold_qk_norm_weights(model)
+        qk_refreshed = attach_manifold_qk_norm_weights(
+            target_model, require_manifold_attn=has_attn_impl
+        )
     db_refreshed = 0
     if want_db:
         db_refreshed = attach_manifold_dual_band_carriers(
-            model,
+            target_model,
             block_size=eff_db_bs,
             max_fast_pairs=eff_db_max_fp,
             attach_carrier=True,
         )
+
+    # Immediately refresh existing GPU QK-norm rotations (`_mkv_R_k`, `_mkv_R_q`,
+    # `_mkv_R_k_bf16`, `_mkv_R_q_bf16`) and learned sinks (`_mkv_sinks_f32`) in-place
+    # so live FULL CUDA graphs see reloaded weights on the very next replay (#398 #2).
+    qk_rot_gpu_refreshed = 0
+    sinks_refreshed = 0
+    rht2_eff_flag = is_rht2_enabled() if eff_rht2 is None else bool(eff_rht2)
+    seen_gpu_refresh_ids: set[int] = set()
+
+    def _refresh_layer_gpu_inplace(obj: object, parent_mod: object | None = None) -> None:
+        nonlocal qk_rot_gpu_refreshed, sinks_refreshed
+        oid = id(obj)
+        if oid in seen_gpu_refresh_ids:
+            return
+        seen_gpu_refresh_ids.add(oid)
+        rk_cur = getattr(obj, "_mkv_R_k", None)
+        rq_cur = getattr(obj, "_mkv_R_q", None)
+        qk_norm = getattr(obj, "_mkv_qk_norm", None)
+        if (
+            qk_norm is not None
+            and isinstance(rk_cur, torch.Tensor)
+            and isinstance(rq_cur, torch.Tensor)
+            and rk_cur.ndim == 2
+            and rq_cur.ndim == 2
+            and rk_cur.shape == rq_cur.shape
+        ):
+            dev = rk_cur.device
+            D_r = int(rk_cur.shape[0])
+            R_base = getattr(obj, "_tq_PiT", None)
+            if not isinstance(R_base, torch.Tensor) or tuple(R_base.shape) != (D_r, D_r):
+                R_base = getattr(obj, "_tq_Pi", None)
+            if not isinstance(R_base, torch.Tensor) or tuple(R_base.shape) != (D_r, D_r):
+                cpu_r = (
+                    build_rht2_matrix(D_r, "cpu", seed=eff_seed)
+                    if rht2_eff_flag
+                    else build_rht_matrix(D_r, "cpu", seed=eff_seed)
+                )
+                R_base = cpu_r.to(device=dev, dtype=torch.float32)
+            else:
+                R_base = R_base.detach().to(device=dev, dtype=torch.float32)
+            is_neox = bool(getattr(obj, "_mkv_qk_norm_neox", True))
+            if len(qk_norm) >= 4:
+                kw, qw, rotary_dim, is_neox = qk_norm[:4]
+            else:
+                kw, qw, rotary_dim = qk_norm
+            rope_layout = getattr(obj, "_mkv_qk_norm_rope_layout", None)
+            act_pairs = (
+                rope_layout[0]
+                if (isinstance(rope_layout, (tuple, list)) and len(rope_layout) >= 1)
+                else None
+            )
+            rope_off = (
+                int(rope_layout[1])
+                if (
+                    isinstance(rope_layout, (tuple, list))
+                    and len(rope_layout) >= 2
+                    and rope_layout[1] is not None
+                )
+                else 0
+            )
+            d_q, d_k_inv = compute_postrope_cs_precond(
+                kw.to(dev),
+                qw.to(dev),
+                int(rotary_dim),
+                is_neox_style=bool(is_neox),
+                active_pairs=act_pairs,
+                rope_dim_offset=rope_off,
+            )
+            new_rk = (d_k_inv.unsqueeze(1) * R_base).contiguous()
+            new_rq = (d_q.unsqueeze(1) * R_base).contiguous()
+            orig_pi = getattr(obj, "_tq_PiT", None)
+            if rk_cur is not orig_pi:
+                rk_cur.copy_(new_rk.to(device=rk_cur.device, dtype=rk_cur.dtype))
+            if rq_cur is not orig_pi and rq_cur is not rk_cur:
+                rq_cur.copy_(new_rq.to(device=rq_cur.device, dtype=rq_cur.dtype))
+            rk_bf16 = getattr(obj, "_mkv_R_k_bf16", None)
+            rq_bf16 = getattr(obj, "_mkv_R_q_bf16", None)
+            rv_bf16 = getattr(obj, "_mkv_R_v_bf16", None)
+            if (
+                isinstance(rk_bf16, torch.Tensor)
+                and rk_bf16.shape == new_rk.shape
+                and rk_bf16 is not rv_bf16
+            ):
+                rk_bf16.copy_(new_rk.to(device=rk_bf16.device, dtype=rk_bf16.dtype))
+            if (
+                isinstance(rq_bf16, torch.Tensor)
+                and rq_bf16.shape == new_rq.shape
+                and rq_bf16 is not rv_bf16
+                and rq_bf16 is not rk_bf16
+            ):
+                rq_bf16.copy_(new_rq.to(device=rq_bf16.device, dtype=rq_bf16.dtype))
+            _refresh_r_cast_caches_inplace_for_tensor(rk_cur)
+            _refresh_r_cast_caches_inplace_for_tensor(rq_cur)
+            qk_rot_gpu_refreshed += 1
+
+        cached_sinks = getattr(obj, "_mkv_sinks_f32", None)
+        if isinstance(cached_sinks, torch.Tensor):
+            sinks_src = getattr(obj, "sinks", None)
+            if not isinstance(sinks_src, torch.Tensor):
+                sinks_src = getattr(getattr(obj, "impl", None), "sinks", None)
+            if not isinstance(sinks_src, torch.Tensor) and parent_mod is not None:
+                sinks_src = getattr(parent_mod, "sinks", None)
+            if isinstance(sinks_src, torch.Tensor):
+                s_new = (
+                    sinks_src.detach()
+                    .to(device=cached_sinks.device, dtype=torch.float32)
+                    .contiguous()
+                )
+                cur_meta = (
+                    int(sinks_src.data_ptr()),
+                    int(getattr(sinks_src, "_version", 0)),
+                    _canon_device(cached_sinks.device),
+                )
+                if cached_sinks.shape == s_new.shape and cached_sinks.is_contiguous():
+                    cached_sinks.copy_(s_new)
+                else:
+                    obj._mkv_sinks_f32 = s_new  # type: ignore[attr-defined]
+                obj._mkv_sinks_f32_meta = cur_meta  # type: ignore[attr-defined]
+                sinks_refreshed += 1
+
+    with torch.inference_mode(False), torch.no_grad():
+        for mod_name, mod in target_model.named_modules():
+            if _is_mm_encoder_subpath(mod_name):
+                continue
+            for child_a in _iter_child_attns(mod):
+                _refresh_layer_gpu_inplace(child_a, parent_mod=mod)
+            _refresh_layer_gpu_inplace(mod, parent_mod=None)
+
+    if want_qk or qk_rot_gpu_refreshed > 0:
+        with _CACHE_LOCK:
+            _R_CAST_CACHE.clear()
+            _R_T_CAST_CACHE.clear()
+            _R_KV_PAIR_CACHE.clear()
+
     return {
         "rv_reabsorbed": int(rv_reabsorbed),
         "qk_norm_refreshed": int(qk_refreshed),
         "dual_band_refreshed": int(db_refreshed),
         "layers_invalidated": int(layers_invalidated),
+        "qk_rot_gpu_refreshed": int(qk_rot_gpu_refreshed),
+        "sinks_refreshed": int(sinks_refreshed),
     }
 
 
@@ -11492,9 +11963,6 @@ def _quantize_rotated_tensor_cpu(
         if use_proj
         else num.clamp_min(0.0) / q_z.pow(2).sum(dim=-1, keepdim=True).add(1e-12)
     )
-    if is_value and preset.v_use_coherence and xf.shape[0] >= 2:
-        c_star = compute_online_v_coherence_scale(xf, sc * q_z)
-        sc = sc * c_star.unsqueeze(0).unsqueeze(-1)
     g_t = (
         gate
         if gate is not None
@@ -11662,6 +12130,7 @@ def _compute_full_subblock_dc(
     copy_sub_dst: torch.Tensor | None = None,
     defer_copy_subs: bool = False,
     dropped_idx_out: list[torch.Tensor] | None = None,
+    deferred_dst_subs_out: list[torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
     """Compute exact DC for full sub-blocks, Rule-A partial `off_t==0` sub-blocks
     (`>= 4` non-sink tokens), `copy_sub_src -> copy_sub_dst` carry-forward sub-blocks,
@@ -11732,6 +12201,7 @@ def _compute_full_subblock_dc(
             & (src_chk[:n_chk] < max_sid)
             & (dst_chk[:n_chk] >= 0)
             & (dst_chk[:n_chk] < max_sid)
+            & (src_chk[:n_chk] != dst_chk[:n_chk])
         )
         if bool(v_chk.any()):
             copy_dst_u = torch.isin(uniq_subs, dst_chk[:n_chk][v_chk])
@@ -11739,6 +12209,12 @@ def _compute_full_subblock_dc(
     # carry-forward donor (`~copy_dst_u`) and meet the non-sink count threshold.
     partial_exact_u = (counts < sub_blk) & has_off0_u & (ns_cnt >= 4) & (~copy_dst_u)
     cont_u = (counts < sub_blk) & (~has_off0_u)
+    # Record ONLY sub-blocks genuinely deferred to Call 2 (`copy_dst_u & (~full_u) & has_off0_u`),
+    # strictly excluding already-processed full sub-blocks (Step A) and continuations (Step D) (#399 #1).
+    if defer_copy_subs and deferred_dst_subs_out is not None:
+        deferred_u = copy_dst_u & (~full_u) & has_off0_u
+        if bool(deferred_u.any()):
+            deferred_dst_subs_out.append(uniq_subs[deferred_u].contiguous())
     comp_mask = cont_u & has_end_u
     completing_subs = (
         uniq_subs[comp_mask].contiguous() if bool(comp_mask.any()) else None
@@ -12908,15 +13384,31 @@ def manifold_store(
             return None, None
         n_sub_d = block_size // sub_blk
         max_bt_d = int(block_table.shape[1])
+        max_slots_d = int(kv_sub4d.shape[0]) * block_size
         idx_iter = (
             sel_orig_idx.tolist() if sel_orig_idx is not None else list(range(N))
         )
+        # Count distinct valid slot offsets per sub-block so full sub-blocks
+        # (`counts == sub_blk`) are NEVER emitted as carry-forward copy destinations (#399 #1).
+        sub_offs: dict[int, set[int]] = {}
+        for orig_i in idx_iter:
+            s_val = int(sm[orig_i].item())
+            if 0 <= s_val < max_slots_d:
+                sid = s_val // sub_blk
+                s_set = sub_offs.get(sid)
+                if s_set is None:
+                    sub_offs[sid] = {s_val - sid * sub_blk}
+                else:
+                    s_set.add(s_val - sid * sub_blk)
         src_l: list[int] = []
         dst_l: list[int] = []
         seen_dst: set[int] = set()
         for orig_i in idx_iter:
             s_val = int(sm[orig_i].item())
-            if s_val < 0 or (s_val % sub_blk) != 0:
+            if s_val < 0 or s_val >= max_slots_d or (s_val % sub_blk) != 0:
+                continue
+            cur_sub_id = s_val // sub_blk
+            if len(sub_offs.get(cur_sub_id, ())) >= sub_blk:
                 continue
             req_i = orig_i // eff_q
             if req_i >= B_d:
@@ -12943,7 +13435,6 @@ def manifold_store(
             )
             if is_null_prev:
                 continue
-            cur_sub_id = s_val // sub_blk
             prev_sub_id = prev_pb * n_sub_d + prev_sb
             if prev_sub_id == cur_sub_id or cur_sub_id in seen_dst:
                 continue
@@ -13193,6 +13684,7 @@ def manifold_store(
                         and cp_dst_rem.numel() > 0
                     )
                     dropped_rem: list[torch.Tensor] = []
+                    deferred_rem: list[torch.Tensor] = []
                     kg_rem, vg_rem, comp_rem = _compute_full_subblock_dc(
                         k_rem,
                         v_rem,
@@ -13210,17 +13702,20 @@ def manifold_store(
                         copy_sub_dst=cp_dst_rem,
                         defer_copy_subs=has_cp_rem,
                         dropped_idx_out=dropped_rem,
+                        deferred_dst_subs_out=deferred_rem,
                     )
                     if dropped_rem:
                         sm_rem = sm_rem.clone()
                         sm_rem[dropped_rem[0]] = -1
-                    if has_cp_rem and comp_rem is not None and comp_rem.numel() > 0:
-                        # 3-phase ordering when both completing & carry-forward subs exist:
+                    def_subs_rem = deferred_rem[0] if deferred_rem else None
+                    has_def_rem = def_subs_rem is not None and def_subs_rem.numel() > 0
+                    if has_def_rem and comp_rem is not None and comp_rem.numel() > 0:
+                        # 3-phase ordering when both completing & deferred carry-forward subs exist:
                         # store non-dst tokens -> finalize completing -> copy -> store dst tokens
-                        assert cp_src_rem is not None and cp_dst_rem is not None
+                        assert cp_src_rem is not None and cp_dst_rem is not None and def_subs_rem is not None
                         rem_subs = torch.where(sm_rem >= 0, sm_rem // sub_blk, -1)
                         is_dst_tok = (sm_rem >= 0) & torch.isin(
-                            rem_subs, cp_dst_rem.to(sm_rem.device)
+                            rem_subs, def_subs_rem.to(sm_rem.device)
                         )
                         p1_idx = (~is_dst_tok).nonzero(as_tuple=False).squeeze(-1)
                         p3_idx = is_dst_tok.nonzero(as_tuple=False).squeeze(-1)
@@ -13245,6 +13740,9 @@ def manifold_store(
                             k_p3 = k_rem[p3_idx].contiguous()
                             v_p3 = v_rem[p3_idx].contiguous()
                             sm_p3 = sm_rem[p3_idx].contiguous()
+                            keep_cp = torch.isin(
+                                cp_dst_rem.to(def_subs_rem.device), def_subs_rem
+                            )
                             kg_p3, vg_p3, _ = _compute_full_subblock_dc(
                                 k_p3,
                                 v_p3,
@@ -13253,8 +13751,8 @@ def manifold_store(
                                 block_size,
                                 sub_blk,
                                 layout,
-                                copy_sub_src=cp_src_rem,
-                                copy_sub_dst=cp_dst_rem,
+                                copy_sub_src=cp_src_rem[keep_cp.to(cp_src_rem.device)],
+                                copy_sub_dst=cp_dst_rem[keep_cp.to(cp_dst_rem.device)],
                             )
                             _launch_planar_store(
                                 k_p3,
@@ -13272,19 +13770,22 @@ def manifold_store(
                                 vg_p3,
                             )
                     else:
-                        if has_cp_rem:
-                            # Apply deferred carry-forward copy ONLY to p3_idx (is_dst_tok)
-                            # so already-centered k_rem/v_rem tokens are NEVER subtracted twice!
-                            assert cp_src_rem is not None and cp_dst_rem is not None
+                        if has_def_rem:
+                            # Apply deferred carry-forward copy ONLY to p3_idx (strictly deferred
+                            # partial sub-blocks, NEVER already-centered full/continuation subs!)
+                            assert cp_src_rem is not None and cp_dst_rem is not None and def_subs_rem is not None
                             rem_subs = torch.where(sm_rem >= 0, sm_rem // sub_blk, -1)
                             is_dst_tok = (sm_rem >= 0) & torch.isin(
-                                rem_subs, cp_dst_rem.to(sm_rem.device)
+                                rem_subs, def_subs_rem.to(sm_rem.device)
                             )
                             p3_idx = is_dst_tok.nonzero(as_tuple=False).squeeze(-1)
                             if p3_idx.numel() > 0:
                                 k_p3 = k_rem[p3_idx].contiguous()
                                 v_p3 = v_rem[p3_idx].contiguous()
                                 sm_p3 = sm_rem[p3_idx].contiguous()
+                                keep_cp = torch.isin(
+                                    cp_dst_rem.to(def_subs_rem.device), def_subs_rem
+                                )
                                 kg_p3, vg_p3, _ = _compute_full_subblock_dc(
                                     k_p3,
                                     v_p3,
@@ -13293,8 +13794,8 @@ def manifold_store(
                                     block_size,
                                     sub_blk,
                                     layout,
-                                    copy_sub_src=cp_src_rem,
-                                    copy_sub_dst=cp_dst_rem,
+                                    copy_sub_src=cp_src_rem[keep_cp.to(cp_src_rem.device)],
+                                    copy_sub_dst=cp_dst_rem[keep_cp.to(cp_dst_rem.device)],
                                     defer_copy_subs=False,
                                 )
                                 k_rem[p3_idx] = k_p3
@@ -13347,6 +13848,7 @@ def manifold_store(
     cp_src: torch.Tensor | None = None
     cp_dst: torch.Tensor | None = None
     has_cp_fb = False
+    def_subs_fb: torch.Tensor | None = None
     if not in_cg_cap:
         cp_src, cp_dst = _derive_copy_subs_from_bt(None)
         has_cp_fb = (
@@ -13356,6 +13858,7 @@ def manifold_store(
             and cp_dst.numel() > 0
         )
         dropped_fb: list[torch.Tensor] = []
+        deferred_fb: list[torch.Tensor] = []
         k_gate, v_gate, comp_subs = _compute_full_subblock_dc(
             k_work,
             v_work,
@@ -13369,10 +13872,14 @@ def manifold_store(
             copy_sub_dst=cp_dst,
             defer_copy_subs=has_cp_fb,
             dropped_idx_out=dropped_fb,
+            deferred_dst_subs_out=deferred_fb,
         )
         if dropped_fb:
             sm_run = sm_run.clone()
             sm_run[dropped_fb[0]] = -1
+        if deferred_fb:
+            def_subs_fb = deferred_fb[0]
+    has_def_fb = def_subs_fb is not None and def_subs_fb.numel() > 0
 
     def _store_cpu_subset(
         k_sub: torch.Tensor,
@@ -13380,6 +13887,7 @@ def manifold_store(
         sm_sub: torch.Tensor,
         kg_sub: torch.Tensor | None,
         vg_sub: torch.Tensor | None,
+        sink_mask_sub: torch.Tensor | None = None,
     ) -> None:
         kg_bits = (kg_sub & 1) if kg_sub is not None else None
         vg_bits = (vg_sub & 1) if vg_sub is not None else None
@@ -13389,14 +13897,62 @@ def manifold_store(
         v_codes, v_sc_b = _quantize_rotated_tensor_cpu(
             v_sub.float(), preset.v_bits, preset, gate=vg_bits, is_value=True
         )
+        v_idx_l = ((sm_sub >= 0) & (sm_sub < kv_sub4d.shape[0] * block_size)).nonzero(
+            as_tuple=False
+        ).squeeze(-1)
+        # Apply v_use_coherence strictly per FULL sub-block (excluding sink tokens),
+        # mirroring GPU `_apply_online_v_coherence_subblock` with zero cross-request leakage (#399 #2).
+        if preset.v_use_coherence and v_idx_l.numel() >= sub_blk:
+            sm_v_c = sm_sub[v_idx_l]
+            sub_v_c = sm_v_c // sub_blk
+            uniq_c, inv_c, cnt_c = torch.unique(
+                sub_v_c, return_inverse=True, return_counts=True
+            )
+            full_c = cnt_c == sub_blk
+            if bool(full_c.any()):
+                cb_v_c = (
+                    None
+                    if preset.is_s4d_v
+                    else get_lloyd_max_codebook(preset.v_bits, v_sub.device)[0]
+                )
+                for u_i in full_c.nonzero(as_tuple=False).squeeze(-1).tolist():
+                    pos_u = (inv_c == u_i).nonzero(as_tuple=False).squeeze(-1)
+                    idx_u = v_idx_l[pos_u]
+                    if sink_mask_sub is not None:
+                        ns_u = ~sink_mask_sub[idx_u].to(torch.bool)
+                    else:
+                        ns_u = torch.ones((idx_u.numel(),), device=v_sub.device, dtype=torch.bool)
+                    if not bool(ns_u.any()):
+                        continue
+                    v_sc_u16 = (
+                        v_sc_b[idx_u]
+                        .contiguous()
+                        .view(torch.uint16)
+                        .reshape(sub_blk, Hk)
+                    )
+                    sc_old, g_old = unpack_scale_gate_u16(v_sc_u16)
+                    if preset.is_s4d_v:
+                        q_v_u = s4d_decode_4d(v_codes[idx_u])
+                    else:
+                        assert cb_v_c is not None
+                        q_v_u = cb_v_c[unpack_bits(v_codes[idx_u], preset.v_bits, D)]
+                    y_ns = torch.nan_to_num(
+                        v_sub[idx_u][ns_u].float(),
+                        nan=0.0,
+                        posinf=65504.0,
+                        neginf=-65504.0,
+                    ).clamp(-65504.0, 65504.0)
+                    yh_ns = q_v_u[ns_u] * sc_old[ns_u].unsqueeze(-1)
+                    c_star = compute_online_v_coherence_scale(y_ns, yh_ns)
+                    v_sc_new_u16 = pack_scale_gate_u16(
+                        sc_old * c_star.unsqueeze(0), (g_old > 0.0).to(torch.uint8)
+                    )
+                    v_sc_b[idx_u] = v_sc_new_u16.view(torch.uint8).reshape(sub_blk, Hk, 2)
         kp_l, vp_l = (D * preset.k_bits) // 8, (D * preset.v_bits) // 8
         k0_l, v0_l = layout["k_codes"][0], layout["v_codes"][0]
         ksc0_l, vsc0_l = layout["k_sc"][0], layout["v_sc"][0]
         kmu0_l, kmu1_l = layout["k_mu"]
         vmu0_l, vmu1_l = layout["v_mu"]
-        v_idx_l = ((sm_sub >= 0) & (sm_sub < kv_sub4d.shape[0] * block_size)).nonzero(
-            as_tuple=False
-        ).squeeze(-1)
         for i in range(v_idx_l.numel()):
             vi = int(v_idx_l[i].item())
             s_i = int(sm_sub[vi].item())
@@ -13410,10 +13966,10 @@ def manifold_store(
             kv_sub4d[pb, sb, :, ksc0_l + ot * 2 : ksc0_l + (ot + 1) * 2] = k_sc_b[vi]
             kv_sub4d[pb, sb, :, vsc0_l + ot * 2 : vsc0_l + (ot + 1) * 2] = v_sc_b[vi]
 
-    if has_cp_fb and comp_subs is not None and comp_subs.numel() > 0:
-        assert cp_src is not None and cp_dst is not None
+    if has_def_fb and comp_subs is not None and comp_subs.numel() > 0:
+        assert cp_src is not None and cp_dst is not None and def_subs_fb is not None
         all_subs = torch.where(sm_run >= 0, sm_run // sub_blk, -1)
-        is_dst_tok = (sm_run >= 0) & torch.isin(all_subs, cp_dst.to(sm_run.device))
+        is_dst_tok = (sm_run >= 0) & torch.isin(all_subs, def_subs_fb.to(sm_run.device))
         p1_idx = (~is_dst_tok).nonzero(as_tuple=False).squeeze(-1)
         p3_idx = is_dst_tok.nonzero(as_tuple=False).squeeze(-1)
         if p1_idx.numel() > 0:
@@ -13440,12 +13996,16 @@ def manifold_store(
                     sm_run[p1_idx],
                     k_gate[p1_idx] if k_gate is not None else None,
                     v_gate[p1_idx] if v_gate is not None else None,
+                    sink_mask_sub=(
+                        sink_token_mask[p1_idx] if sink_token_mask is not None else None
+                    ),
                 )
         _finalize_completing_subs(comp_subs)
         if p3_idx.numel() > 0:
             k_p3 = k_work[p3_idx].contiguous()
             v_p3 = v_work[p3_idx].contiguous()
             sm_p3 = sm_run[p3_idx].contiguous()
+            keep_cp = torch.isin(cp_dst.to(def_subs_fb.device), def_subs_fb)
             kg_p3, vg_p3, _ = _compute_full_subblock_dc(
                 k_p3,
                 v_p3,
@@ -13454,8 +14014,8 @@ def manifold_store(
                 block_size,
                 sub_blk,
                 layout,
-                copy_sub_src=cp_src,
-                copy_sub_dst=cp_dst,
+                copy_sub_src=cp_src[keep_cp.to(cp_src.device)],
+                copy_sub_dst=cp_dst[keep_cp.to(cp_dst.device)],
                 defer_copy_subs=False,
             )
             if can_triton:
@@ -13475,18 +14035,28 @@ def manifold_store(
                     vg_p3,
                 )
             else:
-                _store_cpu_subset(k_p3, v_p3, sm_p3, kg_p3, vg_p3)
+                _store_cpu_subset(
+                    k_p3,
+                    v_p3,
+                    sm_p3,
+                    kg_p3,
+                    vg_p3,
+                    sink_mask_sub=(
+                        sink_token_mask[p3_idx] if sink_token_mask is not None else None
+                    ),
+                )
         return (k_rot, v_rot) if return_rotated else None
 
-    if has_cp_fb:
-        assert cp_src is not None and cp_dst is not None
+    if has_def_fb:
+        assert cp_src is not None and cp_dst is not None and def_subs_fb is not None
         all_subs = torch.where(sm_run >= 0, sm_run // sub_blk, -1)
-        is_dst_tok = (sm_run >= 0) & torch.isin(all_subs, cp_dst.to(sm_run.device))
+        is_dst_tok = (sm_run >= 0) & torch.isin(all_subs, def_subs_fb.to(sm_run.device))
         p3_idx = is_dst_tok.nonzero(as_tuple=False).squeeze(-1)
         if p3_idx.numel() > 0:
             k_p3 = k_work[p3_idx].contiguous()
             v_p3 = v_work[p3_idx].contiguous()
             sm_p3 = sm_run[p3_idx].contiguous()
+            keep_cp = torch.isin(cp_dst.to(def_subs_fb.device), def_subs_fb)
             kg_p3, vg_p3, _ = _compute_full_subblock_dc(
                 k_p3,
                 v_p3,
@@ -13495,8 +14065,8 @@ def manifold_store(
                 block_size,
                 sub_blk,
                 layout,
-                copy_sub_src=cp_src,
-                copy_sub_dst=cp_dst,
+                copy_sub_src=cp_src[keep_cp.to(cp_src.device)],
+                copy_sub_dst=cp_dst[keep_cp.to(cp_dst.device)],
                 defer_copy_subs=False,
             )
             k_work[p3_idx] = k_p3
@@ -13532,7 +14102,14 @@ def manifold_store(
         _finalize_completing_subs(comp_subs)
         return (k_rot, v_rot) if return_rotated else None
 
-    _store_cpu_subset(k_work, v_work, sm_run, k_gate, v_gate)
+    _store_cpu_subset(
+        k_work,
+        v_work,
+        sm_run,
+        k_gate,
+        v_gate,
+        sink_mask_sub=sink_token_mask,
+    )
     _finalize_completing_subs(comp_subs)
     return (k_rot, v_rot) if return_rotated else None
 
@@ -13892,7 +14469,7 @@ def manifold_unpack_paged_to_bf16(
             preset.v_bits, preset.is_s4d_v, kv_cache.device
         )
         adc_p = (
-            anchor_dc_slab.contiguous()
+            _prepare_anchor_dc_slab_readonly(anchor_dc_slab)
             if (has_anchor_dc and anchor_dc_slab is not None)
             else k_out
         )
@@ -15136,7 +15713,7 @@ def _launch_splitk(
         stride_tbt, max_tbt_idx = 8, 7
         n_tail_blks = 0
     adc_p = (
-        anchor_dc_slab.contiguous()
+        _prepare_anchor_dc_slab_readonly(anchor_dc_slab)
         if (has_anchor_dc and anchor_dc_slab is not None)
         else q_rot
     )
@@ -15169,8 +15746,13 @@ def _launch_splitk(
         kernel_extra["num_stages"] = 2
     elif (not is_xpu) and ((0 < sm_major < 8) or _is_rocm_hip()):
         kernel_extra["num_stages"] = 1
-    elif (not is_xpu) and D >= 512 and preset.k_bits == 2 and preset.v_bits == 2 and smem_optin < 163840:
-        # 4-way 2-bit split at D=512 exceeds 100 KiB SMEM at num_stages=2 on sm_86/89/120
+    elif (
+        (not is_xpu)
+        and D >= 512
+        and (preset.k_bits == 2 or preset.v_bits == 2)
+        and smem_optin < 163840
+    ):
+        # 4-way 2-bit split at D=512 exceeds 100 KiB SMEM at num_stages=2 on sm_86/89/120 (#397 #1)
         kernel_extra["num_stages"] = 1
     elif (not is_xpu) and D >= 512:
         kernel_extra["num_stages"] = 2
@@ -16331,7 +16913,7 @@ def manifold_paged_compressed_prefill_attention(
             max_tbt_idx = 0
             n_tail_blks = 0
         adc_p = (
-            anchor_dc_slab.contiguous()
+            _prepare_anchor_dc_slab_readonly(anchor_dc_slab)
             if (has_anchor_dc and anchor_dc_slab is not None)
             else q_rot
         )
@@ -16382,7 +16964,18 @@ def manifold_paged_compressed_prefill_attention(
         num_g_tiles = (num_kv_groups + g_pack - 1) // g_pack
         n_stages = (
             1
-            if ((not is_xpu) and ((0 < sm_maj < 8) or _is_rocm_hip()))
+            if (
+                (not is_xpu)
+                and (
+                    (0 < sm_maj < 8)
+                    or _is_rocm_hip()
+                    or (
+                        D >= 512
+                        and (preset.k_bits == 2 or preset.v_bits == 2)
+                        and smem_optin < 163840
+                    )
+                )
+            )
             else (2 if (is_xpu or smem_optin < 163840 or D >= 256) else 3)
         )
         grid = ((q_len + q_tile - 1) // q_tile, Hk, num_g_tiles)
@@ -16664,6 +17257,53 @@ def manifold_update_existing_sinks(
                 sink_v[s_slot, st_z].zero_()
 
 
+def _is_anchor_dc_slab_inner_contiguous(anchor_dc_slab: torch.Tensor) -> bool:
+    """Return True iff `anchor_dc_slab` is 4D `(num_blocks, Hk, 2, D)` with contiguous
+    inner 3 dims `(Hk, 2, D)` and non-negative `dim=0` stride (supports strided per-block
+    aliasing into vLLM V1 `L>=2` / `BLNHC` / `LBNHC` `page_size_padded` views, #398 #1)."""
+    if anchor_dc_slab.ndim != 4:
+        return False
+    _, hk, two, d = anchor_dc_slab.shape
+    if two != 2 or hk <= 0 or d <= 0:
+        return False
+    s0, s1, s2, s3 = anchor_dc_slab.stride()
+    return (
+        s0 >= 0
+        and (d == 1 or s3 == 1)
+        and s2 == d
+        and (hk == 1 or s1 == 2 * d)
+    )
+
+
+def _validate_anchor_dc_slab_inplace(anchor_dc_slab: torch.Tensor) -> None:
+    """Validate 4D `(num_blocks, Hk, 2, D)` `anchor_dc_slab` for in-place P=16 DC updates.
+
+    Accepts any `dim=0` stride `>= Hk * 2 * D` (non-overlapping rows, zero-copy aliased
+    into per-block `page_size_padded` padding) while requiring contiguous inner 3 dims.
+    """
+    if not _is_anchor_dc_slab_inner_contiguous(anchor_dc_slab):
+        raise ValueError(
+            "anchor_dc_slab must be 4D (num_blocks, Hk, 2, D) with contiguous inner 3 dims "
+            f"(Hk, 2, D) for in-place P=16 anchor DC updates, got shape={tuple(anchor_dc_slab.shape)} "
+            f"stride={tuple(anchor_dc_slab.stride())}"
+        )
+    nb, hk, _, d = anchor_dc_slab.shape
+    if nb > 1 and anchor_dc_slab.stride(0) < hk * 2 * d:
+        raise ValueError(
+            f"anchor_dc_slab dim=0 stride ({anchor_dc_slab.stride(0)}) must be >= Hk*2*D "
+            f"({hk * 2 * d}) for non-overlapping in-place P=16 anchor DC updates"
+        )
+
+
+def _prepare_anchor_dc_slab_readonly(anchor_dc_slab: torch.Tensor) -> torch.Tensor:
+    """Return `anchor_dc_slab` zero-copy when its inner 3 dims `(Hk, 2, D)` are contiguous
+    (preserving strided `dim=0` vLLM V1 views without allocating a contiguous copy); fall
+    back to `.contiguous()` only when inner dims are non-contiguous."""
+    if _is_anchor_dc_slab_inner_contiguous(anchor_dc_slab):
+        return anchor_dc_slab
+    return anchor_dc_slab.contiguous()
+
+
 def _anchor_finalize_dc_cpu(
     kv_sub4d: torch.Tensor,
     phys_blk: int,
@@ -16808,6 +17448,7 @@ def _anchor_page_encode_rotated(
     N, Hk, D = k_rot.shape
     if N <= 0:
         return
+    _validate_anchor_dc_slab_inplace(anchor_dc_slab)
     page_size = kv_cache.shape[1]
     layout = anchor_page_layout(D, preset, page_size=page_size)
     kp, vp = (D * preset.k_bits) // 8, (D * preset.v_bits) // 8
@@ -16982,8 +17623,7 @@ def manifold_anchor_page_store_batch(
         value = value[:N]
         if positions is not None:
             positions = positions[..., :N]
-    if not anchor_dc_slab.is_contiguous():
-        raise ValueError("anchor_dc_slab must be contiguous for in-place P=16 anchor DC updates")
+    _validate_anchor_dc_slab_inplace(anchor_dc_slab)
     num_blocks, page_size, _, _ = kv_cache.shape
     eff_macro = (
         max(1, int(macro_period))
@@ -17517,8 +18157,7 @@ def manifold_anchor_page_store_prefill_batch(
     N, Hk, D = key.shape
     if N <= 0:
         return key, value
-    if not anchor_dc_slab.is_contiguous():
-        raise ValueError("anchor_dc_slab must be contiguous for in-place P=16 anchor DC updates")
+    _validate_anchor_dc_slab_inplace(anchor_dc_slab)
     num_blocks, page_size, _, _ = kv_cache.shape
     num_adc_blks = int(anchor_dc_slab.shape[0])
     eff_macro = max(1, int(macro_period))

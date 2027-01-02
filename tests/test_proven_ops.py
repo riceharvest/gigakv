@@ -7,6 +7,7 @@ scale optimizations.
 
 from __future__ import annotations
 
+from dataclasses import replace
 import math
 import os
 from types import SimpleNamespace
@@ -1975,4 +1976,814 @@ def test_w6_3_unpack_side_to_bf16_anchor_dc_native_dtypes_gpu_vs_cpu(
         torch.cuda.synchronize()
         assert (k_g64.cpu().float() - k_r64.float()).abs().max().item() < 2e-2
         assert (v_g64.cpu().float() - v_r64.float()).abs().max().item() < 2e-2
+
+
+# =============================================================================
+# Wave 7 (#397, #398, #399, #400): DC erasure/double-sub, strided P=16 slab,
+# RLHF partial-reload + VLM/SDSA + CG in-place QK/sinks, D=512 2-bit SMEM,
+# CPU v_use_coherence isolation, and #280 P1-1 port to vllm_ops.py.
+# =============================================================================
+
+
+@pytest.mark.parametrize("dev_str", ["cpu", "cuda"] if HAS_TRITON_CUDA else ["cpu"])
+def test_w7_1_no_dc_mean_erasure_or_double_subtraction_on_full_subblocks(dev_str: str):
+    """#399 #1 P0: Full sub-blocks (counts == sub_blk) at s_idx >= 1 MUST NOT be
+    re-entered into Call 2 of _compute_full_subblock_dc (which previously overwrote
+    KMU/VMU with ~0 and double-subtracted residuals, corrupting both s1 and s2)."""
+    dev = torch.device(dev_str)
+    torch.manual_seed(701)
+    D, Hk, bs = 64, 2, 64
+    sub_blk = bs
+    preset = vo.get_manifold_preset("giga_4b4b")
+    ss = vo.slot_size(D, preset, block_size=bs)
+    R = torch.eye(D, device=dev, dtype=torch.float32)
+    lay = vo.subblock_layout(D, preset, sub_blk=sub_blk)
+    kmu0, kmu1 = lay["k_mu"]
+    vmu0, vmu1 = lay["v_mu"]
+
+    # Case A: Fallback path (contig_hint=False) with s0 already stored, s1 FULL (64 toks)
+    # with strong DC (+15 K, -12 V), and s2 partial (3 toks) carrying forward from s1.
+    kv_a = torch.zeros((4, bs, Hk, ss), device=dev, dtype=torch.uint8)
+    k_s0 = torch.randn((bs, Hk, D), device=dev, dtype=torch.bfloat16) * 0.5 + 3.0
+    v_s0 = torch.randn((bs, Hk, D), device=dev, dtype=torch.bfloat16) * 0.5 - 2.0
+    vo.manifold_store(
+        k_s0, v_s0, kv_a, torch.arange(bs, device=dev, dtype=torch.int64), R, preset
+    )
+
+    q_len_a = bs + 3  # s1 full (64) + s2 partial (3)
+    k_a = torch.randn((q_len_a, Hk, D), device=dev, dtype=torch.bfloat16) * 0.4 + 15.0
+    v_a = torch.randn((q_len_a, Hk, D), device=dev, dtype=torch.bfloat16) * 0.4 - 12.0
+    sm_a = torch.arange(bs, bs + q_len_a, device=dev, dtype=torch.int64)
+    bt_a = torch.tensor([[0, 1, 2]], device=dev, dtype=torch.int32)
+    sl_a = torch.tensor([bs + q_len_a], device=dev, dtype=torch.int32)
+    vo.manifold_store(
+        k_a,
+        v_a,
+        kv_a,
+        sm_a,
+        R,
+        preset,
+        contig_hint=False,
+        block_table=bt_a,
+        seq_lens=sl_a,
+        q_len=q_len_a,
+    )
+    kv_sub4d_a = vo.as_planar_subblocks(kv_a, sub_blk)
+    kmu_s1 = kv_sub4d_a[1, 0, :, kmu0:kmu1].contiguous().view(torch.float16).float()
+    vmu_s1 = kv_sub4d_a[1, 0, :, vmu0:vmu1].contiguous().view(torch.float16).float()
+    kmu_s2 = kv_sub4d_a[2, 0, :, kmu0:kmu1].contiguous().view(torch.float16).float()
+    vmu_s2 = kv_sub4d_a[2, 0, :, vmu0:vmu1].contiguous().view(torch.float16).float()
+    assert kmu_s1.mean().item() == pytest.approx(15.0, abs=0.5), f"s1 KMU clobbered: {kmu_s1.mean().item()}"
+    assert vmu_s1.mean().item() == pytest.approx(-12.0, abs=0.5), f"s1 VMU clobbered: {vmu_s1.mean().item()}"
+    assert torch.allclose(kmu_s2, kmu_s1, atol=1e-3), "s2 did not inherit true s1 KMU"
+    assert torch.allclose(vmu_s2, vmu_s1, atol=1e-3), "s2 did not inherit true s1 VMU"
+
+    kd_a, vd_a = vo.manifold_dequant_kv_slice(
+        kv_a, bt_a[0], bs, bs + q_len_a, D, R, preset, out_dtype=torch.float32
+    )
+    rel_k_a = (kd_a - k_a.float()).norm() / k_a.float().norm()
+    rel_v_a = (vd_a - v_a.float()).norm() / v_a.float().norm()
+    assert rel_k_a.item() < 0.05, f"Case A K corrupted (double-sub?): rel={rel_k_a.item()}"
+    assert rel_v_a.item() < 0.05, f"Case A V corrupted (double-sub?): rel={rel_v_a.item()}"
+
+    # Case B: Scattered full sub-block in rem_idx (interleaved order) + hostile explicit
+    # copy_sub_dst containing BOTH full sub-block s1 AND partial sub-block s2 + 3-phase
+    # completing sub-block s0 (off_t=62,63) in the SAME call!
+    kv_b = torch.zeros((5, bs, Hk, ss), device=dev, dtype=torch.uint8)
+    # Pre-populate s0 tokens 0..61 (partial, off_t=0..61, zero DC via <4 first then cont)
+    k_pre = torch.randn((bs - 2, Hk, D), device=dev, dtype=torch.bfloat16) * 0.4 + 8.0
+    v_pre = torch.randn((bs - 2, Hk, D), device=dev, dtype=torch.bfloat16) * 0.4 - 6.0
+    vo.manifold_store(
+        k_pre[:2], v_pre[:2], kv_b, torch.arange(2, device=dev, dtype=torch.int64), R, preset
+    )
+    vo.manifold_store(
+        k_pre[2:], v_pre[2:], kv_b, torch.arange(2, bs - 2, device=dev, dtype=torch.int64), R, preset
+    )
+    # Batch has:
+    # - 1 contiguous full sub-block in blk 4 (so on GPU tok_starts is non-empty -> rem_idx path runs!)
+    # - s0 completing tokens (slots 62, 63)
+    # - s1 scattered FULL sub-block (slots 64..127 in reversed order so NOT in tok_starts!)
+    # - s2 partial sub-block (slots 128, 129)
+    k_b4 = torch.randn((bs, Hk, D), device=dev, dtype=torch.bfloat16) * 0.4 + 5.0
+    v_b4 = torch.randn((bs, Hk, D), device=dev, dtype=torch.bfloat16) * 0.4 - 5.0
+    k_s0_end = torch.randn((2, Hk, D), device=dev, dtype=torch.bfloat16) * 0.4 + 8.0
+    v_s0_end = torch.randn((2, Hk, D), device=dev, dtype=torch.bfloat16) * 0.4 - 6.0
+    k_s1_scat = torch.randn((bs, Hk, D), device=dev, dtype=torch.bfloat16) * 0.4 + 20.0
+    v_s1_scat = torch.randn((bs, Hk, D), device=dev, dtype=torch.bfloat16) * 0.4 - 18.0
+    k_s2_part = torch.randn((2, Hk, D), device=dev, dtype=torch.bfloat16) * 0.4 + 20.0
+    v_s2_part = torch.randn((2, Hk, D), device=dev, dtype=torch.bfloat16) * 0.4 - 18.0
+
+    k_cat = torch.cat([k_b4, k_s0_end, k_s1_scat, k_s2_part], dim=0)
+    v_cat = torch.cat([v_b4, v_s0_end, v_s1_scat, v_s2_part], dim=0)
+    sm_cat = torch.cat(
+        [
+            torch.arange(4 * bs, 5 * bs, device=dev, dtype=torch.int64),
+            torch.tensor([bs - 2, bs - 1], device=dev, dtype=torch.int64),
+            torch.arange(2 * bs - 1, bs - 1, -1, device=dev, dtype=torch.int64),  # reversed!
+            torch.tensor([2 * bs, 2 * bs + 1], device=dev, dtype=torch.int64),
+        ]
+    )
+    # Hostile caller explicitly puts FULL sub-block 1 in copy_sub_dst alongside partial sub-block 2!
+    cp_src = torch.tensor([0, 1], device=dev, dtype=torch.int64)
+    cp_dst = torch.tensor([1, 2], device=dev, dtype=torch.int64)
+    vo.manifold_store(
+        k_cat,
+        v_cat,
+        kv_b,
+        sm_cat,
+        R,
+        preset,
+        copy_sub_src=cp_src,
+        copy_sub_dst=cp_dst,
+    )
+    kv_sub4d_b = vo.as_planar_subblocks(kv_b, sub_blk)
+    kmu_b1 = kv_sub4d_b[1, 0, :, kmu0:kmu1].contiguous().view(torch.float16).float()
+    vmu_b1 = kv_sub4d_b[1, 0, :, vmu0:vmu1].contiguous().view(torch.float16).float()
+    kmu_b2 = kv_sub4d_b[2, 0, :, kmu0:kmu1].contiguous().view(torch.float16).float()
+    vmu_b2 = kv_sub4d_b[2, 0, :, vmu0:vmu1].contiguous().view(torch.float16).float()
+    assert kmu_b1.mean().item() == pytest.approx(20.0, abs=0.5), f"Scattered s1 KMU erased: {kmu_b1.mean().item()}"
+    assert vmu_b1.mean().item() == pytest.approx(-18.0, abs=0.5), f"Scattered s1 VMU erased: {vmu_b1.mean().item()}"
+    assert torch.allclose(kmu_b2, kmu_b1, atol=1e-3)
+    assert torch.allclose(vmu_b2, vmu_b1, atol=1e-3)
+
+    bt_b = torch.tensor([0, 1, 2], device=dev, dtype=torch.int32)
+    kd_b, vd_b = vo.manifold_dequant_kv_slice(
+        kv_b, bt_b, bs, 2 * bs + 2, D, R, preset, out_dtype=torch.float32
+    )
+    # Remember s1 was stored in reversed slot order
+    k_ref_b = torch.cat([k_s1_scat.flip(0), k_s2_part], dim=0).float()
+    v_ref_b = torch.cat([v_s1_scat.flip(0), v_s2_part], dim=0).float()
+    assert (kd_b - k_ref_b).norm() / k_ref_b.norm() < 0.05
+    assert (vd_b - v_ref_b).norm() / v_ref_b.norm() < 0.05
+
+
+@pytest.mark.parametrize("dev_str", ["cpu", "cuda"] if HAS_TRITON_CUDA else ["cpu"])
+@pytest.mark.parametrize("adc_dtype", [torch.float16, torch.bfloat16])
+def test_w7_2_strided_anchor_dc_slab_all_p16_ops_gpu_and_cpu(
+    dev_str: str, adc_dtype: torch.dtype
+):
+    """#398 #1 P0: Strided dim=0 `anchor_dc_slab` (simulating real vLLM V1 L>=2 BLNHC
+    per-block `page_size_padded` views) works zero-copy across ALL P=16 ops (store prefill,
+    store decode/verify, finalize_dc, unpack, split-K decode, compressed prefill, dequant)
+    with exact parity vs contiguous slab and zero clobbering of adjacent layers/sentinel bytes."""
+    dev = torch.device(dev_str)
+    torch.manual_seed(702)
+    D, Hq, Hk, P = 64, 4, 2, 16
+    num_blocks = 12
+    L_layers = 4
+    target_layer = 2
+    preset = vo.get_manifold_preset("giga_4b4b")
+    ss = vo.anchor_page_slot_size(D, preset, page_size=P)
+    real_page_b = P * Hk * ss
+    dc_bytes = Hk * 2 * D * 2  # 2 bytes per fp16/bf16 element
+    page_pad_b = ((real_page_b + dc_bytes + 63) // 64) * 64
+    # Single shared BLNHC backing buffer: (num_blocks, L_layers, page_pad_b) uint8
+    backing = torch.full(
+        (num_blocks, L_layers, page_pad_b), 0xA5, device=dev, dtype=torch.uint8
+    )
+    # Target layer KV cache occupies [0 : real_page_b] of each block
+    kv_strided = backing[:, target_layer, :real_page_b].view(num_blocks, P, Hk, ss)
+    kv_strided.zero_()
+    # Strided 4D (num_blocks, Hk, 2, D) anchor_dc_slab aliased into trailing padding
+    stride0_elems = (L_layers * page_pad_b) // 2
+    offset_elems = (target_layer * page_pad_b + real_page_b) // 2
+    backing_16 = backing.view(adc_dtype).reshape(-1)
+    adc_strided = torch.as_strided(
+        backing_16,
+        size=(num_blocks, Hk, 2, D),
+        stride=(stride0_elems, 2 * D, D, 1),
+        storage_offset=offset_elems,
+    )
+    adc_strided.zero_()
+    assert not adc_strided.is_contiguous()
+    assert vo._prepare_anchor_dc_slab_readonly(adc_strided) is adc_strided  # ZERO-COPY!
+
+    # Contiguous reference buffers
+    kv_ref = torch.zeros((num_blocks, P, Hk, ss), device=dev, dtype=torch.uint8)
+    adc_ref = torch.zeros((num_blocks, Hk, 2, D), device=dev, dtype=adc_dtype)
+
+    R = vo.build_rht_matrix(D, dev, seed=1337)
+    T_pf = 4 * P + 6  # 70 tokens: 4 full pages (1 anchor + 3 followers) + partial anc page 4 (6 toks)
+    k_pf = torch.randn((T_pf, Hk, D), device=dev, dtype=torch.bfloat16) * 0.8 + 4.0
+    v_pf = torch.randn((T_pf, Hk, D), device=dev, dtype=torch.bfloat16) * 0.8 - 3.0
+    # Non-trivial physical block mapping
+    bt_row = torch.tensor([3, 7, 1, 9, 5, 11, 2, 8], device=dev, dtype=torch.int32)
+    sm_pf = torch.tensor(
+        [int(bt_row[t // P].item()) * P + (t % P) for t in range(T_pf)],
+        device=dev,
+        dtype=torch.int64,
+    )
+    pa_pf = torch.tensor(
+        [int(bt_row[((t // P) // 4) * 4].item()) for t in range(T_pf)],
+        device=dev,
+        dtype=torch.int64,
+    )
+    full_starts = torch.tensor([0], device=dev, dtype=torch.int64)
+    full_phys = torch.tensor([int(bt_row[0].item())], device=dev, dtype=torch.int64)
+    full_skip4 = torch.tensor([True], device=dev, dtype=torch.bool)
+    part_starts = torch.tensor([4 * P], device=dev, dtype=torch.int64)
+    part_lens = torch.tensor([6], device=dev, dtype=torch.int64)
+    part_phys = torch.tensor([int(bt_row[4].item())], device=dev, dtype=torch.int64)
+    part_skip4 = torch.tensor([False], device=dev, dtype=torch.bool)
+
+    # 1. Prefill batch store
+    for kv_t, adc_t in ((kv_strided, adc_strided), (kv_ref, adc_ref)):
+        vo.manifold_anchor_page_store_prefill_batch(
+            k_pf, v_pf, kv_t, sm_pf, pa_pf,
+            full_starts, full_phys, full_skip4,
+            R, preset, adc_t,
+            partial_anc_starts=part_starts,
+            partial_anc_lens=part_lens,
+            partial_anc_phys=part_phys,
+            partial_anc_skip4=part_skip4,
+        )
+
+    # 2. Decode q_len=1 + Verify q_len=4 crossing into page 5 (follower)
+    cur_len = T_pf
+    for step_q in (1, 1, 4, 4, 4):
+        k_d = torch.randn((step_q, Hk, D), device=dev, dtype=torch.bfloat16) * 0.8 + 4.0
+        v_d = torch.randn((step_q, Hk, D), device=dev, dtype=torch.bfloat16) * 0.8 - 3.0
+        sm_d = torch.tensor(
+            [int(bt_row[(cur_len + i) // P].item()) * P + ((cur_len + i) % P) for i in range(step_q)],
+            device=dev,
+            dtype=torch.int64,
+        )
+        cur_len += step_q
+        sl_d = torch.tensor([cur_len], device=dev, dtype=torch.int32)
+        for kv_t, adc_t in ((kv_strided, adc_strided), (kv_ref, adc_ref)):
+            vo.manifold_anchor_page_store_batch(
+                k_d, v_d, kv_t, sm_d, None, R, preset, adc_t,
+                block_table=bt_row.unsqueeze(0),
+                seq_lens=sl_d,
+                q_len=step_q,
+            )
+
+    # Verify ZERO clobbering of adjacent layers & padding guard bytes!
+    for l_other in range(L_layers):
+        if l_other != target_layer:
+            assert (backing[:, l_other, :] == 0xA5).all(), f"Clobbered layer {l_other} bytes!"
+    if real_page_b + dc_bytes < page_pad_b:
+        assert (backing[:, target_layer, real_page_b + dc_bytes :] == 0xA5).all(), "Clobbered post-DC padding!"
+    # Exact bit parity between strided and contiguous slabs & KV caches!
+    assert torch.equal(adc_strided, adc_ref)
+    assert torch.equal(kv_strided, kv_ref)
+
+    # 3. Unpack paged to bf16
+    k_u_s = torch.empty((cur_len, Hk, D), device=dev, dtype=torch.bfloat16)
+    v_u_s = torch.empty((cur_len, Hk, D), device=dev, dtype=torch.bfloat16)
+    k_u_r = torch.empty_like(k_u_s)
+    v_u_r = torch.empty_like(v_u_s)
+    vo.manifold_unpack_paged_to_bf16(kv_strided, bt_row, cur_len, D, preset, k_u_s, v_u_s, anchor_dc_slab=adc_strided)
+    vo.manifold_unpack_paged_to_bf16(kv_ref, bt_row, cur_len, D, preset, k_u_r, v_u_r, anchor_dc_slab=adc_ref)
+    assert torch.equal(k_u_s, k_u_r) and torch.equal(v_u_s, v_u_r)
+
+    # 4. Dequant slice
+    kd_s, vd_s = vo.manifold_anchor_page_dequant_slice(kv_strided, bt_row, 0, cur_len, D, R, preset, adc_strided)
+    kd_r, vd_r = vo.manifold_anchor_page_dequant_slice(kv_ref, bt_row, 0, cur_len, D, R, preset, adc_ref)
+    assert torch.equal(kd_s, kd_r) and torch.equal(vd_s, vd_r)
+
+    # 5. Split-K Decode & Compressed Prefill (GPU/CPU)
+    q_dec = torch.randn((1, Hq, D), device=dev, dtype=torch.bfloat16)
+    sl_fin = torch.tensor([cur_len], device=dev, dtype=torch.int32)
+    o_dec_s = vo.manifold_paged_decode_attention(
+        q_dec, kv_strided, bt_row.unsqueeze(0), sl_fin, R, preset,
+        scale=D**-0.5, max_seq_len=cur_len, anchor_dc_slab=adc_strided,
+    )
+    o_dec_r = vo.manifold_paged_decode_attention(
+        q_dec, kv_ref, bt_row.unsqueeze(0), sl_fin, R, preset,
+        scale=D**-0.5, max_seq_len=cur_len, anchor_dc_slab=adc_ref,
+    )
+    assert torch.allclose(o_dec_s, o_dec_r, atol=1e-4, rtol=1e-4)
+
+    q_cp = torch.randn((8, Hq, D), device=dev, dtype=torch.bfloat16)
+    k_cp = torch.randn((8, Hk, D), device=dev, dtype=torch.bfloat16)
+    v_cp = torch.randn((8, Hk, D), device=dev, dtype=torch.bfloat16)
+    o_cp_s = vo.manifold_paged_compressed_prefill_attention(
+        q_cp, k_cp, v_cp, kv_strided, bt_row, cur_len, R, preset,
+        scale=D**-0.5, anchor_dc_slab=adc_strided,
+    )
+    o_cp_r = vo.manifold_paged_compressed_prefill_attention(
+        q_cp, k_cp, v_cp, kv_ref, bt_row, cur_len, R, preset,
+        scale=D**-0.5, anchor_dc_slab=adc_ref,
+    )
+    assert torch.allclose(o_cp_s, o_cp_r, atol=1e-4, rtol=1e-4)
+
+    # 6. Hostile layout rejection: overlapping dim=0 stride or transposed inner dims
+    overlap_adc = torch.as_strided(
+        backing_16, size=(4, Hk, 2, D), stride=(D, 2 * D, D, 1), storage_offset=0
+    )
+    with pytest.raises(ValueError):
+        vo._validate_anchor_dc_slab_inplace(overlap_adc)
+    with pytest.raises(ValueError):
+        vo._validate_anchor_dc_slab_inplace(adc_ref.transpose(1, 2))
+
+
+@pytest.mark.parametrize("dev_str", ["cpu", "cuda"] if HAS_TRITON_CUDA else ["cpu"])
+def test_w7_3_rlhf_partial_reload_vlm_sdsa_and_cg_inplace_qk_sinks(dev_str: str):
+    """#400 #2 + #397 #2 + #398 #2 P0:
+    1) refresh_weight_derived_state scopes VLMs via get_language_model() + blocks vpm/
+       vision_encoder/vision + blocks SDSA and passes require_manifold_attn=True when .impl exists.
+    2) Partial load_weights / MLP-only / V-only / O-only / Q-only-qkv / .data.copy_() reload
+       NEVER double-rotates untouched matrices and keeps V & O 100% consistently paired.
+    3) Immediately refreshes GPU _mkv_R_k/_mkv_R_q/_mkv_R_k_bf16/_mkv_R_q_bf16 (honoring
+       _mkv_qk_norm_rope_layout) AND _mkv_sinks_f32 IN-PLACE + clears _R_CAST_CACHE/
+       _R_KV_PAIR_CACHE, so live FULL CUDA graphs use reloaded weights on the next replay."""
+    dev = torch.device(dev_str)
+    torch.manual_seed(703)
+    D, Hq, Hk = 64, 4, 2
+    hid = Hq * D
+
+    class ManifoldAttentionImpl:
+        kv_cache_dtype = "giga_4b4b"
+
+    class _ManifoldAttn(nn.Module):
+        def __init__(self, *, with_sinks: bool = False):
+            super().__init__()
+            self.head_size = D
+            self.num_heads = Hq
+            self.num_kv_heads = Hk
+            self.kv_cache_dtype = "giga_4b4b"
+            self.impl = ManifoldAttentionImpl()
+            if with_sinks:
+                self.sinks = nn.Parameter(torch.linspace(-1.0, 1.0, Hq, device=dev, dtype=torch.bfloat16))
+
+    class SdsaAttention(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.head_dim = D
+            self.num_heads = Hq
+            self.num_kv_heads = Hk
+            self.impl = None
+
+    class _Norm(nn.Module):
+        def __init__(self, val: float):
+            super().__init__()
+            self.weight = nn.Parameter(torch.full((D,), val, device=dev, dtype=torch.bfloat16))
+
+    class _Layer0(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.head_dim = D
+            self.num_heads = Hq
+            self.num_kv_heads = Hk
+            self.qk_nope_head_dim = 8
+            self.qk_rope_head_dim = 32
+            self.rotary_dim = 32
+            self.attn = _ManifoldAttn(with_sinks=True)
+            self.v_proj = nn.Linear(hid, Hk * D, bias=True, device=dev, dtype=torch.float32)
+            self.o_proj = nn.Linear(hid, hid, bias=False, device=dev, dtype=torch.float32)
+            self.q_norm = _Norm(1.0)
+            self.k_norm = _Norm(2.0)
+
+    class _Layer1QKV(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.head_dim = D
+            self.num_heads = Hq
+            self.num_kv_heads = Hk
+            self.attn = _ManifoldAttn(with_sinks=False)
+            self.qkv_proj = nn.Linear(hid, (Hq + 2 * Hk) * D, bias=False, device=dev, dtype=torch.float32)
+            self.qkv_proj.output_partition_sizes = [Hq * D, Hk * D, Hk * D]
+            self.o_proj = nn.Linear(hid, hid, bias=False, device=dev, dtype=torch.float32)
+
+    class _LayerSdsa(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.head_dim = D
+            self.num_heads = Hq
+            self.num_kv_heads = Hk
+            self.attn = SdsaAttention()
+            self.qkv_proj = nn.Linear(hid, (Hq + 2 * Hk) * D, bias=False, device=dev, dtype=torch.float32)
+            self.qkv_proj.output_partition_sizes = [Hq * D, Hk * D, Hk * D]
+            self.o_proj = nn.Linear(hid, hid, bias=False, device=dev, dtype=torch.float32)
+
+    class _VisionBlock(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.head_dim = D
+            self.qkv_proj = nn.Linear(hid, (Hq + 2 * Hk) * D, bias=False, device=dev, dtype=torch.float32)
+            self.out_proj = nn.Linear(hid, hid, bias=False, device=dev, dtype=torch.float32)
+
+    class _LM(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = SimpleNamespace(
+                head_dim=D, hidden_size=hid, num_attention_heads=Hq,
+                num_key_value_heads=Hk, rope_theta=10000.0,
+            )
+            self.l0 = _Layer0()
+            self.l1 = _Layer1QKV()
+            self.l_sdsa = _LayerSdsa()
+
+    class _VLM(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.vpm = _VisionBlock()
+            self.vision_encoder = _VisionBlock()
+            self.vision = _VisionBlock()
+            self.language_model = _LM()
+
+        def get_language_model(self):
+            return self.language_model
+
+    vlm = _VLM()
+    lm = vlm.language_model
+    # Save original raw weights
+    l0_v_orig = lm.l0.v_proj.weight.detach().clone()
+    l0_bv_orig = lm.l0.v_proj.bias.detach().clone()
+    l0_o_orig = lm.l0.o_proj.weight.detach().clone()
+    l1_qkv_orig = lm.l1.qkv_proj.weight.detach().clone()
+    l1_o_orig = lm.l1.o_proj.weight.detach().clone()
+    sdsa_qkv_orig = lm.l_sdsa.qkv_proj.weight.detach().clone()
+    sdsa_o_orig = lm.l_sdsa.o_proj.weight.detach().clone()
+    vpm_orig = vlm.vpm.qkv_proj.weight.detach().clone()
+    venc_orig = vlm.vision_encoder.qkv_proj.weight.detach().clone()
+    vis_orig = vlm.vision.qkv_proj.weight.detach().clone()
+
+    # Initial absorption & QK-norm attachment
+    n_abs = vo.absorb_value_rotation_into_model(
+        lm, seed=1337, use_rht2=False, require_manifold_attn=True
+    )
+    assert n_abs == 2
+    assert torch.equal(lm.l_sdsa.qkv_proj.weight, sdsa_qkv_orig)
+    assert torch.equal(lm.l_sdsa.o_proj.weight, sdsa_o_orig)
+
+    assert vo.attach_manifold_qk_norm_weights(lm, require_manifold_attn=True) == 1
+    assert lm.l0.attn._mkv_qk_norm_rope_layout == (16, 8)
+    R_base = vo.build_rht_matrix(D, dev, seed=1337)
+    lm.l0.attn._tq_PiT = R_base
+    kw0, qw0, rd0 = lm.l0.attn._mkv_qk_norm
+    assert rd0 == 32
+    dq0, dk0 = vo.compute_postrope_cs_precond(
+        kw0.to(dev), qw0.to(dev), rd0, is_neox_style=True, active_pairs=16, rope_dim_offset=8
+    )
+    lm.l0.attn._mkv_R_k = (dk0.unsqueeze(1) * R_base).contiguous()
+    lm.l0.attn._mkv_R_q = (dq0.unsqueeze(1) * R_base).contiguous()
+    lm.l0.attn._mkv_R_k_bf16 = vo._cast_r(lm.l0.attn._mkv_R_k, dev, torch.bfloat16)
+    lm.l0.attn._mkv_R_q_bf16 = vo._cast_r(lm.l0.attn._mkv_R_q, dev, torch.bfloat16)
+    lm.l0.attn._mkv_sinks_f32 = lm.l0.attn.sinks.detach().to(device=dev, dtype=torch.float32).contiguous()
+    # Populate _R_KV_PAIR_CACHE too
+    pair_buf = vo._cast_r_kv_pair(lm.l0.attn._mkv_R_k, R_base, dev, torch.bfloat16)
+
+    rk_ptr = lm.l0.attn._mkv_R_k.data_ptr()
+    rq_ptr = lm.l0.attn._mkv_R_q.data_ptr()
+    rk_bf_ptr = lm.l0.attn._mkv_R_k_bf16.data_ptr()
+    rq_bf_ptr = lm.l0.attn._mkv_R_q_bf16.data_ptr()
+    sinks_ptr = lm.l0.attn._mkv_sinks_f32.data_ptr()
+    pair_ptr = pair_buf.data_ptr()
+
+    l0_v_abs = lm.l0.v_proj.weight.detach().clone()
+    l0_o_abs = lm.l0.o_proj.weight.detach().clone()
+    l1_qkv_abs = lm.l1.qkv_proj.weight.detach().clone()
+    l1_o_abs = lm.l1.o_proj.weight.detach().clone()
+
+    # On CUDA, capture a live CUDA Graph reading _mkv_R_q_bf16, _R_KV_PAIR_CACHE, and _mkv_sinks_f32!
+    q_in = torch.randn((2, Hq, D), device=dev, dtype=torch.bfloat16)
+    k_in = torch.randn((2, Hk, D), device=dev, dtype=torch.bfloat16)
+    v_in = torch.randn((2, Hk, D), device=dev, dtype=torch.bfloat16)
+    cg = None
+    cg_q = cg_k = cg_s = None
+    if dev.type == "cuda":
+        _ = torch.matmul(q_in, lm.l0.attn._mkv_R_q_bf16)
+        _ = vo._rotate_kv_pair(k_in, v_in, lm.l0.attn._mkv_R_k, R_base, torch.bfloat16)
+        cg = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(cg):
+            cg_q = torch.matmul(q_in, lm.l0.attn._mkv_R_q_bf16)
+            cg_k, _ = vo._rotate_kv_pair(k_in, v_in, lm.l0.attn._mkv_R_k, R_base, torch.bfloat16)
+            cg_s = lm.l0.attn._mkv_sinks_f32 * 1.0
+        torch.cuda.synchronize()
+
+    # A. Untouched refresh (MLP/norm-only reload) -> ZERO double-rotation!
+    st_noop = vo.refresh_weight_derived_state(vlm)
+    assert st_noop["rv_reabsorbed"] == 0
+    assert torch.equal(lm.l0.v_proj.weight, l0_v_abs)
+    assert torch.equal(lm.l0.o_proj.weight, l0_o_abs)
+    assert torch.equal(lm.l1.qkv_proj.weight, l1_qkv_abs)
+    assert torch.equal(lm.l1.o_proj.weight, l1_o_abs)
+    assert torch.equal(vlm.vpm.qkv_proj.weight, vpm_orig)
+    assert torch.equal(vlm.vision_encoder.qkv_proj.weight, venc_orig)
+    assert torch.equal(vlm.vision.qkv_proj.weight, vis_orig)
+    assert torch.equal(lm.l_sdsa.qkv_proj.weight, sdsa_qkv_orig)
+
+    # B. V-only partial reload via .data.copy_() (does NOT bump _version!) while O & l1 untouched
+    v_new_raw = torch.randn_like(l0_v_orig)
+    with torch.no_grad():
+        lm.l0.v_proj.weight.data.copy_(v_new_raw)
+    st_vonly = vo.refresh_weight_derived_state(vlm)
+    assert st_vonly["rv_reabsorbed"] == 1
+    assert torch.equal(lm.l0.o_proj.weight, l0_o_abs), "Untouched o_proj was double-rotated!"
+    assert torch.equal(lm.l1.qkv_proj.weight, l1_qkv_abs), "Untouched l1 qkv_proj was double-rotated!"
+    assert torch.equal(lm.l1.o_proj.weight, l1_o_abs), "Untouched l1 o_proj was double-rotated!"
+    # Functional V->O identity check: (x @ W_V'^T + b_V') @ W_O'^T == (x @ W_V_new^T + b_V_orig) @ W_O_orig^T
+    x_tok = torch.randn((3, hid), device=dev, dtype=torch.float32)
+    v_abs_out = (x_tok @ lm.l0.v_proj.weight.T + lm.l0.v_proj.bias).view(3, Hk, D).repeat_interleave(Hq // Hk, dim=1).reshape(3, hid)
+    o_abs_out = v_abs_out @ lm.l0.o_proj.weight.T
+    v_raw_out = (x_tok @ v_new_raw.T + l0_bv_orig).view(3, Hk, D).repeat_interleave(Hq // Hk, dim=1).reshape(3, hid)
+    o_raw_out = v_raw_out @ l0_o_orig.T
+    assert torch.allclose(o_abs_out, o_raw_out, atol=1e-4, rtol=1e-4)
+
+    # C. O-only partial reload via .copy_() while V untouched + Q-only slice edit on l1.qkv_proj
+    o_new_raw = torch.randn_like(l0_o_orig)
+    with torch.no_grad():
+        lm.l0.o_proj.weight.copy_(o_new_raw)
+        lm.l1.qkv_proj.weight[: Hq * D].copy_(torch.randn((Hq * D, hid), device=dev))
+    l1_v_before = lm.l1.qkv_proj.weight[(Hq + Hk) * D :].detach().clone()
+    st_oonly = vo.refresh_weight_derived_state(vlm)
+    assert st_oonly["rv_reabsorbed"] == 1
+    assert torch.equal(lm.l1.qkv_proj.weight[(Hq + Hk) * D :], l1_v_before), "Q-only edit double-rotated V-slice!"
+    assert torch.equal(lm.l1.o_proj.weight, l1_o_abs)
+    v_abs_out2 = (x_tok @ lm.l0.v_proj.weight.T + lm.l0.v_proj.bias).view(3, Hk, D).repeat_interleave(Hq // Hk, dim=1).reshape(3, hid)
+    o_abs_out2 = v_abs_out2 @ lm.l0.o_proj.weight.T
+    o_raw_out2 = v_raw_out @ o_new_raw.T
+    assert torch.allclose(o_abs_out2, o_raw_out2, atol=1e-4, rtol=1e-4)
+
+    # D. In-place GPU QK-norm + learned sinks refresh under inference_mode & LIVE CUDA Graph!
+    with torch.no_grad():
+        lm.l0.k_norm.weight.copy_(torch.linspace(0.5, 4.5, D, device=dev, dtype=torch.bfloat16))
+        lm.l0.q_norm.weight.copy_(torch.linspace(3.0, 0.5, D, device=dev, dtype=torch.bfloat16))
+        lm.l0.attn.sinks.copy_(torch.tensor([2.5, -3.5, 4.25, -1.75], device=dev, dtype=torch.bfloat16))
+    with torch.inference_mode():
+        st_qk = vo.refresh_weight_derived_state(vlm)
+    assert st_qk["qk_norm_refreshed"] == 1
+    assert st_qk["qk_rot_gpu_refreshed"] == 1
+    assert st_qk["sinks_refreshed"] == 1
+    # Strict pointer stability + cache clearing
+    assert lm.l0.attn._mkv_R_k.data_ptr() == rk_ptr
+    assert lm.l0.attn._mkv_R_q.data_ptr() == rq_ptr
+    assert lm.l0.attn._mkv_R_k_bf16.data_ptr() == rk_bf_ptr
+    assert lm.l0.attn._mkv_R_q_bf16.data_ptr() == rq_bf_ptr
+    assert lm.l0.attn._mkv_sinks_f32.data_ptr() == sinks_ptr
+    assert pair_buf.data_ptr() == pair_ptr
+    assert len(vo._R_CAST_CACHE) == 0 and len(vo._R_KV_PAIR_CACHE) == 0
+
+    # Verify exact values honoring _mkv_qk_norm_rope_layout=(16, 8) and rotary_dim=32
+    dq1, dk1 = vo.compute_postrope_cs_precond(
+        lm.l0.k_norm.weight.detach().to(dev),
+        lm.l0.q_norm.weight.detach().to(dev),
+        32,
+        is_neox_style=True,
+        active_pairs=16,
+        rope_dim_offset=8,
+    )
+    exp_rk = (dk1.unsqueeze(1) * R_base).contiguous()
+    exp_rq = (dq1.unsqueeze(1) * R_base).contiguous()
+    assert torch.allclose(lm.l0.attn._mkv_R_k, exp_rk, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(lm.l0.attn._mkv_R_q, exp_rq, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(lm.l0.attn._mkv_sinks_f32, lm.l0.attn.sinks.float(), atol=1e-5)
+    # Replay pre-reload CUDA Graph WITHOUT recapturing -> matches new post-RLHF weights!
+    if cg is not None:
+        cg.replay()
+        torch.cuda.synchronize()
+        assert cg_q is not None and cg_k is not None and cg_s is not None
+        assert torch.allclose(cg_q, torch.matmul(q_in, exp_rq.to(torch.bfloat16)), atol=1e-3, rtol=1e-3)
+        assert torch.allclose(cg_k, torch.matmul(k_in, exp_rk.to(torch.bfloat16)), atol=1e-3, rtol=1e-3)
+        assert torch.allclose(cg_s, lm.l0.attn.sinks.float(), atol=1e-5)
+
+    # Vision encoders & SDSA remained 100% untouched throughout
+    assert torch.equal(vlm.vpm.qkv_proj.weight, vpm_orig)
+    assert torch.equal(vlm.vision_encoder.qkv_proj.weight, venc_orig)
+    assert torch.equal(vlm.vision.qkv_proj.weight, vis_orig)
+    assert torch.equal(lm.l_sdsa.qkv_proj.weight, sdsa_qkv_orig)
+    assert torch.equal(lm.l_sdsa.o_proj.weight, sdsa_o_orig)
+
+
+@pytest.mark.skipif(not HAS_TRITON_CUDA, reason="requires CUDA + Triton")
+@pytest.mark.parametrize("preset_name", ["giga_4b2b", "giga_3b2b", "giga_4b_s4d2b", "giga_2b2b"])
+def test_w7_4_d512_asymmetric_2bit_sm86_num_stages1_prefill_and_decode(preset_name: str):
+    """#397 #1 P1: D=512 with any 2-bit side (symmetric or asymmetric giga_4b2b/3b2b/2b4b)
+    must force num_stages=1 on <160 KiB SMEM GPUs (sm_86/89/120) in BOTH
+    manifold_paged_compressed_prefill_attention AND _launch_splitk without OutOfResources."""
+    dev = torch.device("cuda")
+    torch.manual_seed(704)
+    D, Hq, Hk, bs = 512, 4, 2, 64
+    preset = vo.get_manifold_preset(preset_name)
+    ss = vo.slot_size(D, preset, block_size=bs)
+    kv = torch.zeros((3, bs, Hk, ss), device=dev, dtype=torch.uint8)
+    R = vo.build_rht_matrix(D, dev, seed=1337)
+
+    L_cached = bs
+    k_c = torch.randn((L_cached, Hk, D), device=dev, dtype=torch.bfloat16)
+    v_c = torch.randn((L_cached, Hk, D), device=dev, dtype=torch.bfloat16)
+    vo.manifold_store(
+        k_c, v_c, kv, torch.arange(L_cached, device=dev, dtype=torch.int64), R, preset, contig_hint=True
+    )
+    bt_row = torch.tensor([0, 1], device=dev, dtype=torch.int32)
+
+    # 1. Compressed continuation prefill at D=512
+    q_pf = torch.randn((16, Hq, D), device=dev, dtype=torch.bfloat16)
+    k_cur = torch.randn((16, Hk, D), device=dev, dtype=torch.bfloat16)
+    v_cur = torch.randn((16, Hk, D), device=dev, dtype=torch.bfloat16)
+    vo._manifold_compressed_prefill_kernel.device_caches.clear()
+    out_pf = vo.manifold_paged_compressed_prefill_attention(
+        q_pf, k_cur, v_cur, kv, bt_row, L_cached, R, preset, scale=D**-0.5
+    )
+    torch.cuda.synchronize()
+    assert out_pf.shape == (16, Hq, D) and torch.isfinite(out_pf).all()
+    if vo._get_smem_optin_bytes(dev) < 163840:
+        compiled_pf = [
+            c
+            for ct in vo._manifold_compressed_prefill_kernel.device_caches.values()
+            for c in (ct[0] if isinstance(ct, tuple) else ct).values()
+        ]
+        assert compiled_pf and compiled_pf[-1].metadata.num_stages == 1
+
+    # 2. Split-K decode at D=512
+    q_dec = torch.randn((1, Hq, D), device=dev, dtype=torch.bfloat16)
+    vo._manifold_paged_decode_splitk_kernel.device_caches.clear()
+    out_dec = vo.manifold_paged_decode_attention(
+        q_dec,
+        kv,
+        bt_row.unsqueeze(0),
+        torch.tensor([L_cached], device=dev, dtype=torch.int32),
+        R,
+        preset,
+        scale=D**-0.5,
+        max_seq_len=L_cached,
+    )
+    torch.cuda.synchronize()
+    assert out_dec.shape == (1, Hq, D) and torch.isfinite(out_dec).all()
+    if vo._get_smem_optin_bytes(dev) < 163840:
+        compiled_dec = [
+            c
+            for ct in vo._manifold_paged_decode_splitk_kernel.device_caches.values()
+            for c in (ct[0] if isinstance(ct, tuple) else ct).values()
+        ]
+        assert compiled_dec and compiled_dec[-1].metadata.num_stages == 1
+
+
+def test_w7_5_cpu_v_coherence_per_subblock_isolation_and_p16_guard(monkeypatch):
+    """#399 #2 P1:
+    1) VLLM_MANIFOLD_VALUE_SCALE=coherence|online|cb_star MUST disable v_use_coherence
+       when P=16 Anchor-Page is enabled.
+    2) CPU manifold_store MUST isolate v_use_coherence strictly per full sub-block
+       (zero cross-request leakage in decode or prefill, excluding sink tokens, and
+       zero coherence on partial sub-blocks or P=16 CPU stores)."""
+    # 1. P=16 guard on VLLM_MANIFOLD_VALUE_SCALE
+    monkeypatch.setenv("VLLM_MANIFOLD_ANCHOR_PAGE_16", "1")
+    for mode in ("coherence", "online", "cb_star"):
+        monkeypatch.setenv("VLLM_MANIFOLD_VALUE_SCALE", mode)
+        p16 = vo.get_manifold_preset("giga_2b2b")
+        assert p16.v_use_coherence is False, f"P=16 leaked v_use_coherence=True for mode={mode}"
+    monkeypatch.delenv("VLLM_MANIFOLD_ANCHOR_PAGE_16", raising=False)
+    monkeypatch.setenv("VLLM_MANIFOLD_VALUE_SCALE", "coherence")
+    preset_coh = vo.get_manifold_preset("giga_2b2b")
+    assert preset_coh.v_use_coherence is True
+    preset_ols = replace(preset_coh, v_use_coherence=False)
+
+    torch.manual_seed(705)
+    D, Hk, bs = 64, 2, 64
+    ss = vo.slot_size(D, preset_coh, block_size=bs)
+    lay = vo.subblock_layout(D, preset_coh, sub_blk=bs)
+    vsc0, vsc1 = lay["v_sc"]
+    R = torch.eye(D, device="cpu", dtype=torch.float32)
+
+    # 2. CPU decode cross-request isolation (Request A alone vs batched with adversarial Request B)
+    k_a1 = torch.randn((1, Hk, D), dtype=torch.bfloat16)
+    v_a1 = torch.randn((1, Hk, D), dtype=torch.bfloat16)
+    k_b1 = torch.randn((1, Hk, D), dtype=torch.bfloat16)
+    v_b1 = torch.ones((1, Hk, D), dtype=torch.bfloat16) * 50.0
+    kv_alone = torch.zeros((3, bs, Hk, ss), dtype=torch.uint8)
+    kv_batch = torch.zeros((3, bs, Hk, ss), dtype=torch.uint8)
+    vo.manifold_store(
+        k_a1, v_a1, kv_alone, torch.tensor([0], dtype=torch.int64), R, preset_coh,
+        block_table=torch.tensor([[0]], dtype=torch.int32),
+        seq_lens=torch.tensor([1], dtype=torch.int32),
+        q_len=1,
+    )
+    vo.manifold_store(
+        torch.cat([k_a1, k_b1], dim=0),
+        torch.cat([v_a1, v_b1], dim=0),
+        kv_batch,
+        torch.tensor([0, bs], dtype=torch.int64),
+        R,
+        preset_coh,
+        block_table=torch.tensor([[0], [1]], dtype=torch.int32),
+        seq_lens=torch.tensor([1, 1], dtype=torch.int32),
+        q_len=1,
+    )
+    assert torch.equal(kv_alone[0], kv_batch[0]), "CPU decode v_use_coherence leaked Request B into Request A!"
+
+    # 3. CPU prefill: per full sub-block isolation + sink exclusion + partial sub-block = OLS
+    # Coherent residuals in Req A (so c_star > 1 is genuinely triggered!)
+    base_v = torch.randn((1, Hk, D)) * 2.0
+    v_req_a = (base_v + torch.randn((bs, Hk, D)) * 0.35).to(torch.bfloat16)
+    k_req_a = torch.randn((bs, Hk, D), dtype=torch.bfloat16)
+    v_req_b = (torch.randn((bs, Hk, D)) * 25.0).to(torch.bfloat16)
+    k_req_b = torch.randn((bs, Hk, D), dtype=torch.bfloat16)
+    v_part = (base_v + torch.randn((8, Hk, D)) * 0.35).to(torch.bfloat16)
+    k_part = torch.randn((8, Hk, D), dtype=torch.bfloat16)
+    sink_a = torch.zeros((bs,), dtype=torch.bool)
+    sink_a[:4] = True
+
+    kv_pa_alone = torch.zeros((4, bs, Hk, ss), dtype=torch.uint8)
+    vo.manifold_store(
+        k_req_a, v_req_a, kv_pa_alone, torch.arange(bs, dtype=torch.int64),
+        R, preset_coh, sink_token_mask=sink_a,
+    )
+    kv_pa_batch = torch.zeros((4, bs, Hk, ss), dtype=torch.uint8)
+    sink_batch = torch.cat([sink_a, torch.zeros((bs + 8,), dtype=torch.bool)])
+    sm_batch = torch.cat([
+        torch.arange(bs, dtype=torch.int64),
+        torch.arange(bs, 2 * bs, dtype=torch.int64),
+        torch.arange(2 * bs, 2 * bs + 8, dtype=torch.int64),
+    ])
+    vo.manifold_store(
+        torch.cat([k_req_a, k_req_b, k_part], dim=0),
+        torch.cat([v_req_a, v_req_b, v_part], dim=0),
+        kv_pa_batch,
+        sm_batch,
+        R,
+        preset_coh,
+        sink_token_mask=sink_batch,
+    )
+    assert torch.equal(kv_pa_alone[0], kv_pa_batch[0]), "CPU prefill v_use_coherence leaked across sub-blocks!"
+
+    # Partial sub-block (blk 2, 8 toks) must NOT get coherence scaling (bit-identical to OLS)
+    kv_part_ols = torch.zeros((4, bs, Hk, ss), dtype=torch.uint8)
+    vo.manifold_store(
+        k_part, v_part, kv_part_ols, torch.arange(2 * bs, 2 * bs + 8, dtype=torch.int64),
+        R, preset_ols,
+    )
+    assert torch.equal(kv_pa_batch[2], kv_part_ols[2]), "Partial sub-block got coherence scaling on CPU!"
+
+    # Poisoning Req A's 4 sinks must NOT change non-sink v_sc in Req A
+    v_req_a_poison = v_req_a.clone()
+    v_req_a_poison[:4] = (torch.randn((4, Hk, D)) * 200.0).to(torch.bfloat16)
+    kv_pa_poison = torch.zeros((4, bs, Hk, ss), dtype=torch.uint8)
+    vo.manifold_store(
+        k_req_a, v_req_a_poison, kv_pa_poison, torch.arange(bs, dtype=torch.int64),
+        R, preset_coh, sink_token_mask=sink_a,
+    )
+    s_clean = vo.as_planar_subblocks(kv_pa_alone, bs)[0, 0, :, vsc0:vsc1].contiguous().view(torch.uint16).reshape(Hk, bs)
+    s_pois = vo.as_planar_subblocks(kv_pa_poison, bs)[0, 0, :, vsc0:vsc1].contiguous().view(torch.uint16).reshape(Hk, bs)
+    vsc_clean, _ = vo.unpack_scale_gate_u16(s_clean)
+    vsc_pois, _ = vo.unpack_scale_gate_u16(s_pois)
+    assert torch.allclose(vsc_clean[:, 4:], vsc_pois[:, 4:], atol=1e-4, rtol=1e-4)
+
+    # 4. P=16 CPU store never applies coherence even if manually passed v_use_coherence=True
+    P = 16
+    ss16 = vo.anchor_page_slot_size(D, preset_coh, page_size=P)
+    kv16_coh = torch.zeros((2, P, Hk, ss16), dtype=torch.uint8)
+    kv16_ols = torch.zeros((2, P, Hk, ss16), dtype=torch.uint8)
+    adc1 = torch.zeros((2, Hk, 2, D), dtype=torch.float16)
+    adc2 = torch.zeros((2, Hk, 2, D), dtype=torch.float16)
+    vo.manifold_anchor_page_store_batch(
+        k_req_a[:P], v_req_a[:P], kv16_coh, torch.arange(P, dtype=torch.int64),
+        torch.full((P,), -1, dtype=torch.int64), R, preset_coh, adc1,
+    )
+    vo.manifold_anchor_page_store_batch(
+        k_req_a[:P], v_req_a[:P], kv16_ols, torch.arange(P, dtype=torch.int64),
+        torch.full((P,), -1, dtype=torch.int64), R, preset_ols, adc2,
+    )
+    assert torch.equal(kv16_coh, kv16_ols)
+
+
+def test_w7_6_weight_cs_precond_gqa_qnorm_and_coherence_overflow():
+    """#399 #3 P1: Port #280 P1-1 fixes to vllm_ops.compute_weight_cs_precond (defer
+    (H_kv, D) q_norm_w post-GQA-pooling + vector_norm/sqrt(G)) and
+    vllm_ops.compute_online_v_coherence_scale (per-head amax pre-rescaling + isfinite guard)."""
+    from gigakv import codec
+
+    torch.manual_seed(706)
+    Hk, Hq, D, d_in = 2, 8, 64, 128
+    w_k = torch.randn((Hk, D, d_in), dtype=torch.float32)
+    w_q = torch.randn((Hq, D, d_in), dtype=torch.float32)
+    k_norm_w = torch.rand((Hk, D), dtype=torch.float32) + 0.5
+    q_norm_w_kv = torch.rand((Hk, D), dtype=torch.float32) + 0.5
+
+    # 1. Per-KV-head (H_kv, D) q_norm_w with GQA H_q != H_kv (previously raised RuntimeError!)
+    dq_v, dk_v = vo.compute_weight_cs_precond(
+        w_k, w_q, D, k_norm_w=k_norm_w, q_norm_w=q_norm_w_kv
+    )
+    dq_c, dk_c = codec.compute_weight_cs_precond(
+        w_k, w_q, rotary_dim=D, k_norm_w=k_norm_w, q_norm_w=q_norm_w_kv
+    )
+    assert dq_v.shape == (Hk, D) and dk_v.shape == (Hk, D)
+    assert torch.allclose(dq_v, dq_c, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(dk_v, dk_c, atol=1e-5, rtol=1e-5)
+
+    # 2. Huge weights >= 1e19 must NOT overflow GQA pooling to Inf/NaN
+    dq_big, dk_big = vo.compute_weight_cs_precond(
+        w_k * 1e25, w_q * 1e25, D, k_norm_w=k_norm_w, q_norm_w=q_norm_w_kv
+    )
+    assert torch.isfinite(dq_big).all() and torch.isfinite(dk_big).all()
+    assert torch.allclose(dq_big, dq_v, atol=1e-5, rtol=1e-5)
+
+    # 3. compute_online_v_coherence_scale: huge residuals >= 1e19 must NOT overflow to NaN
+    y_base = torch.ones((16, Hk, D), dtype=torch.float32) * 2.0 + torch.randn((16, Hk, D)) * 0.2
+    yh_base = y_base * 0.75 + torch.randn((16, Hk, D)) * 0.05
+    c_1 = vo.compute_online_v_coherence_scale(y_base, yh_base)
+    c_big = vo.compute_online_v_coherence_scale(y_base * 1e25, yh_base * 1e25)
+    c_huge = vo.compute_online_v_coherence_scale(y_base * 1e35, yh_base * 1e35)
+    assert (c_1 > 1.0).all()
+    assert torch.isfinite(c_big).all() and torch.isfinite(c_huge).all()
+    assert torch.allclose(c_big, c_1, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(c_huge, c_1, atol=1e-5, rtol=1e-5)
+
+    # Zero / NaN / Inf inputs safely return 1.0
+    z = torch.zeros((8, Hk, D), dtype=torch.float32)
+    assert torch.equal(vo.compute_online_v_coherence_scale(z, z), torch.ones((Hk,)))
+    bad = torch.full((8, Hk, D), float("nan"), dtype=torch.float32)
+    assert torch.equal(vo.compute_online_v_coherence_scale(bad, bad), torch.ones((Hk,)))
+
 
