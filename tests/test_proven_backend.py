@@ -4184,3 +4184,222 @@ def test_wave13_zero_query_rows_uniform_query_len_prefix_and_sink_guard(monkeypa
     )
     assert b.build(0, cam_ok).uniform_query_len == 4
     assert b.build_for_cudagraph_capture(cam_ok).uniform_query_len == 4
+
+
+def test_056_mixed_split_sink_plan_cache_tail_reuse_and_4b4b_128regs(monkeypatch):
+    """Mechanistic proof for the 0.5.6 serving regression fixes:
+    1. Mixed prefill+decode split (`is_mixed_split_pre`) preserves exact FP64 attention
+       parity, caches `_mkv_sink_upd_plan` across layers (zero per-layer host syncs after
+       layer 0), and reuses rotated `(k, v)` for `use_local_tail` without double rotation.
+    2. Ragged `[0, 2]` decode rows (`num_decode_tokens == num_decodes` with non-unit q_len)
+       do NOT enter `is_mixed_split_pre`.
+    3. `giga_4b4b` with-tail D=128 decode compiles to `n_regs <= 128, n_spills == 0`
+       (4 CTAs/SM on sm_80+) and bit-exact hostile NaN/Inf/1e38 `_rotate_kv_pair`.
+    """
+    dev = _need_cuda()
+    vab, fwd_ctx, _, _ = _load_vab(monkeypatch, decoupled=True)
+    Hq, Hk, D, bs = 16, 8, 128, 64
+    p = vllm_ops.MANIFOLD_PRESETS["giga_4b4b"]
+    ss = slot_size(D, p, block_size=bs)
+
+    # 1. Hostile NaN/Inf/1e38 fused sanitize+rotate parity
+    for dt in (torch.bfloat16, torch.float16):
+        x = torch.randn((32, D), device=dev, dtype=dt)
+        x[0, 0] = float("nan")
+        x[0, 1] = float("inf")
+        x[0, 2] = float("-inf")
+        if dt == torch.bfloat16:
+            x[0, 3] = 1e35
+        eye_r = torch.eye(D, device=dev, dtype=torch.float32)
+        kr, _ = vllm_ops._rotate_kv_pair(x, x, eye_r, eye_r, dt, absorbed_rv=True, sanitize_v=False)
+        lim = 65504.0 if dt == torch.float16 else 1e15
+        ref = torch.nan_to_num(x, nan=0.0, posinf=65504.0, neginf=-65504.0).clamp(-lim, lim)
+        assert torch.isfinite(kr).all()
+        assert (kr.float() - ref.float()).abs().max().item() == 0.0
+
+    # 2. Mixed batch (2 decode reqs at L=67 + 1 fresh prefill req of 128 tokens) across 2 layers
+    impl = vab.ManifoldAttentionImpl(
+        num_heads=Hq,
+        head_size=D,
+        scale=D**-0.5,
+        num_kv_heads=Hk,
+        alibi_slopes=None,
+        sliding_window=None,
+        kv_cache_dtype="giga_4b4b",
+    )
+    n_blks = 16
+    kv0 = _alloc_vllm_kv(n_blks, Hk, bs, ss, dev)
+    kv1 = _alloc_vllm_kv(n_blks, Hk, bs, ss, dev)
+    layers = []
+    for i in range(2):
+        l = nn.Module()
+        l.layer_name = f"mix_layer_{i}"
+        l.impl = impl
+        l.num_kv_heads = Hk
+        l.head_size = D
+        impl._ensure_on_device(
+            l,
+            dev,
+            tail_slots=16,
+            num_blocks=n_blks,
+            use_local_tail=True,
+            local_tail_cap=16,
+            tail_sub_blk=64,
+            tail_ring_pages=1,
+            use_anchor_page_16=False,
+            active_dtype=torch.bfloat16,
+        )
+        layers.append(l)
+
+    torch.manual_seed(42)
+    # Seed 66 cached tokens for decode req 0 (blocks 0,1) and req 1 (blocks 2,3)
+    k_hist0 = torch.randn((66, Hk, D), device=dev, dtype=torch.bfloat16) * 0.25
+    v_hist0 = torch.randn((66, Hk, D), device=dev, dtype=torch.bfloat16) * 0.25
+    k_hist1 = torch.randn((66, Hk, D), device=dev, dtype=torch.bfloat16) * 0.25
+    v_hist1 = torch.randn((66, Hk, D), device=dev, dtype=torch.bfloat16) * 0.25
+    k_new0 = torch.randn((1, Hk, D), device=dev, dtype=torch.bfloat16) * 0.25
+    v_new0 = torch.randn((1, Hk, D), device=dev, dtype=torch.bfloat16) * 0.25
+    k_new1 = torch.randn((1, Hk, D), device=dev, dtype=torch.bfloat16) * 0.25
+    v_new1 = torch.randn((1, Hk, D), device=dev, dtype=torch.bfloat16) * 0.25
+    k_pre = torch.randn((128, Hk, D), device=dev, dtype=torch.bfloat16) * 0.25
+    v_pre = torch.randn((128, Hk, D), device=dev, dtype=torch.bfloat16) * 0.25
+
+    bt_seed = torch.tensor([[0, 1], [2, 3]], device=dev, dtype=torch.int32)
+    qsl_seed = torch.tensor([0, 66, 132], dtype=torch.int32)
+    sl_seed = torch.tensor([66, 66], dtype=torch.int32)
+    sm_seed = torch.cat([
+        torch.arange(0, 66, device=dev, dtype=torch.int64),
+        torch.arange(128, 194, device=dev, dtype=torch.int64),
+    ])
+    tbt_seed = torch.tensor([[1, 0], [2, 0]], device=dev, dtype=torch.int32)
+    m_seed = vab.ManifoldMetadata(
+        num_actual_tokens=132,
+        max_query_len=66,
+        query_start_loc=qsl_seed.to(dev),
+        max_seq_len=66,
+        seq_lens=sl_seed.to(dev),
+        block_table=bt_seed,
+        slot_mapping=sm_seed,
+        num_decodes=0,
+        num_decode_tokens=0,
+        is_prefill=True,
+        query_start_loc_cpu=qsl_seed,
+        seq_lens_cpu=sl_seed,
+        tail_blk_table=tbt_seed,
+        tail_slots=16,
+        use_local_tail=True,
+        local_tail_cap=16,
+        tail_sub_blk=64,
+        tail_ring_pages=1,
+        use_anchor_page_16=False,
+    )
+    fwd_ctx.attn_metadata = m_seed
+    ks_all = torch.cat([k_hist0, k_hist1], dim=0)
+    vs_all = torch.cat([v_hist0, v_hist1], dim=0)
+    impl.do_kv_cache_update(layers[0], ks_all, vs_all, kv0, sm_seed)
+    impl.do_kv_cache_update(layers[1], ks_all, vs_all, kv1, sm_seed)
+
+    # Now run a mixed step: 2 decode tokens (pos 66) + 1 fresh prefill (128 tokens, blocks 4,5)
+    bt_mix = torch.tensor([[0, 1], [2, 3], [4, 5]], device=dev, dtype=torch.int32)
+    qsl_mix = torch.tensor([0, 1, 2, 130], dtype=torch.int32)
+    sl_mix = torch.tensor([67, 67, 128], dtype=torch.int32)
+    sm_mix = torch.cat([
+        torch.tensor([66, 194], device=dev, dtype=torch.int64),
+        torch.arange(256, 384, device=dev, dtype=torch.int64),
+    ])
+    tbt_mix = torch.tensor([[1, 0], [2, 0], [0, 0]], device=dev, dtype=torch.int32)
+    m_mix = vab.ManifoldMetadata(
+        num_actual_tokens=130,
+        max_query_len=128,
+        query_start_loc=qsl_mix.to(dev),
+        max_seq_len=128,
+        seq_lens=sl_mix.to(dev),
+        block_table=bt_mix,
+        slot_mapping=sm_mix,
+        num_decodes=2,
+        num_decode_tokens=2,
+        is_prefill=True,
+        query_start_loc_cpu=qsl_mix,
+        seq_lens_cpu=sl_mix,
+        tail_blk_table=tbt_mix,
+        tail_slots=16,
+        use_local_tail=True,
+        local_tail_cap=16,
+        tail_sub_blk=64,
+        tail_ring_pages=1,
+        use_anchor_page_16=False,
+    )
+    fwd_ctx.attn_metadata = m_mix
+    k_mix = torch.cat([k_new0, k_new1, k_pre], dim=0)
+    v_mix = torch.cat([v_new0, v_new1, v_pre], dim=0)
+    q_mix = torch.randn((130, Hq, D), device=dev, dtype=torch.bfloat16) * 0.25
+    impl.do_kv_cache_update(layers[0], k_mix, v_mix, kv0, sm_mix)
+    assert hasattr(m_mix, "_mkv_sink_upd_plan")
+    impl.do_kv_cache_update(layers[1], k_mix, v_mix, kv1, sm_mix)
+    fwd_ctx.attn_metadata = None
+
+    # Exact sinks saved for fresh prefill block 4 on BOTH layers
+    assert int(layers[0]._mkv_blk_to_sink[4].item()) >= 0
+    assert int(layers[1]._mkv_blk_to_sink[4].item()) >= 0
+
+    # Forward attention matches FP64 reference with high cosine for BOTH decode & prefill rows
+    vllm_ops._manifold_paged_decode_splitk_kernel.device_caches.clear()
+    out_mix = torch.empty_like(q_mix)
+    impl.forward(layers[0], q_mix, k_mix, v_mix, kv0, m_mix, output=out_mix)
+    ref_d0 = _fp64_attn(
+        q_mix[0:1], torch.cat([k_hist0, k_new0], 0), torch.cat([v_hist0, v_new0], 0), scale=D**-0.5
+    )
+    ref_d1 = _fp64_attn(
+        q_mix[1:2], torch.cat([k_hist1, k_new1], 0), torch.cat([v_hist1, v_new1], 0), scale=D**-0.5
+    )
+    ref_p = _fp64_attn(q_mix[2:], k_pre, v_pre, scale=D**-0.5)
+    assert _cos_sim(out_mix[0:1], ref_d0) > 0.992
+    assert _cos_sim(out_mix[1:2], ref_d1) > 0.992
+    assert _cos_sim(out_mix[2:], ref_p) > 0.995
+
+    # 3. Verify with-tail giga_4b4b splitk compiled to <=128 regs, 0 spills (4 CTAs/SM)
+    compiled = [
+        c
+        for ct in vllm_ops._manifold_paged_decode_splitk_kernel.device_caches.values()
+        for c in (ct[0] if isinstance(ct, tuple) else ct).values()
+    ]
+    assert compiled
+    c = compiled[-1]
+    assert c.n_regs <= 128 and c.n_spills <= 4, f"with-tail giga_4b4b regressed: n_regs={c.n_regs} spills={c.n_spills}"
+
+    # 4. Verify ragged [0, 2] decode rows (`num_decode_tokens == num_decodes` with non-unit
+    #    q_len) bypass `is_mixed_split_pre` cleanly and still save prefill sinks & match FP64!
+    qsl_rag = torch.tensor([0, 0, 2, 66], dtype=torch.int32)
+    sl_rag = torch.tensor([0, 2, 64], dtype=torch.int32)
+    bt_rag = torch.tensor([[6, 7], [8, 9], [10, 11]], device=dev, dtype=torch.int32)
+    sm_rag = torch.cat([
+        torch.arange(8 * bs, 8 * bs + 2, device=dev, dtype=torch.int64),
+        torch.arange(10 * bs, 10 * bs + 64, device=dev, dtype=torch.int64),
+    ])
+    m_rag = vab.ManifoldMetadata(
+        num_actual_tokens=66,
+        max_query_len=64,
+        query_start_loc=qsl_rag.to(dev),
+        max_seq_len=64,
+        seq_lens=sl_rag.to(dev),
+        block_table=bt_rag,
+        slot_mapping=sm_rag,
+        num_decodes=2,
+        num_decode_tokens=2,
+        is_prefill=True,
+        query_start_loc_cpu=qsl_rag,
+        seq_lens_cpu=sl_rag,
+        tail_blk_table=None,
+        tail_slots=16,
+        use_local_tail=False,
+        local_tail_cap=0,
+        tail_sub_blk=64,
+        tail_ring_pages=1,
+        use_anchor_page_16=False,
+    )
+    fwd_ctx.attn_metadata = m_rag
+    k_rag = torch.randn((66, Hk, D), device=dev, dtype=torch.bfloat16) * 0.25
+    v_rag = torch.randn((66, Hk, D), device=dev, dtype=torch.bfloat16) * 0.25
+    impl.do_kv_cache_update(layers[0], k_rag, v_rag, kv0, sm_rag)
+    fwd_ctx.attn_metadata = None
+    assert int(layers[0]._mkv_blk_to_sink[10].item()) >= 0

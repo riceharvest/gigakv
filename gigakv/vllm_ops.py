@@ -842,31 +842,74 @@ def _rotate_kv_pair(
     dev = key.device
     k_raw = key if key.dtype == work_dtype else key.to(work_dtype)
     v_raw = value if value.dtype == work_dtype else value.to(work_dtype)
-    if work_dtype == torch.float16:
-        k_in = torch.nan_to_num(k_raw, nan=0.0, posinf=65504.0, neginf=-65504.0).clamp(-65504.0, 65504.0)
-        v_in = (
-            v_raw
-            if (absorbed_rv and not sanitize_v)
-            else torch.nan_to_num(v_raw, nan=0.0, posinf=65504.0, neginf=-65504.0).clamp(-65504.0, 65504.0)
-        )
-    else:
-        # Clamp BF16/FP32 inputs to safe FP32-square & matmul bound [-1e15, 1e15]
-        # so finite BF16 1e38 never overflows `k_in @ R_mat` or `kt * kt` to NaN.
-        k_in = torch.nan_to_num(k_raw, nan=0.0, posinf=65504.0, neginf=-65504.0).clamp(-1e15, 1e15)
-        v_in = (
-            v_raw
-            if (absorbed_rv and not sanitize_v)
-            else torch.nan_to_num(v_raw, nan=0.0, posinf=65504.0, neginf=-65504.0).clamp(-1e15, 1e15)
-        )
-    orig_shape = k_in.shape
-    M = k_in.numel() // orig_shape[-1]
+    orig_shape = k_raw.shape
+    M = k_raw.numel() // orig_shape[-1]
     D = orig_shape[-1]
     if M == 0:
-        return k_in.contiguous(), v_in.contiguous()
+        return k_raw.contiguous(), v_raw.contiguous()
+    # Fast fused Triton sanitize+rotate for GPU (eliminates 2 eager PyTorch kernels
+    # `nan_to_num` + `clamp` + 2 intermediate HBM copies per layer while preserving
+    # bit-exact NaN/Inf/1e38 clamping).
+    on_gpu = dev.type in ("cuda", "xpu")
+    can_fused_rot = (
+        HAVE_TRITON
+        and on_gpu
+        and work_dtype in (torch.bfloat16, torch.float16)
+        and D in (64, 128)
+        and M <= 4096
+        and not _is_rocm_hip()
+    )
+    clamp_lim = 65504.0 if work_dtype == torch.float16 else 1e15
+
+    def _sanitize_tensor(x: torch.Tensor) -> torch.Tensor:
+        if HAVE_TRITON and on_gpu and x.is_contiguous() and x.numel() > 0:
+            out_s = torch.empty_like(x)
+            n_el = x.numel()
+            blk = 1024
+            with _device_ctx(dev):
+                _fused_sanitize_clamp_kernel[(triton.cdiv(n_el, blk),)](
+                    x,
+                    out_s,
+                    n_el,
+                    CLAMP_LIM=clamp_lim,
+                    BLOCK_N=blk,
+                )
+            return out_s
+        return torch.nan_to_num(
+            x, nan=0.0, posinf=65504.0, neginf=-65504.0
+        ).clamp(-clamp_lim, clamp_lim)
+
+    def _fused_rot_2d(x_2d: torch.Tensor, r_mat: torch.Tensor) -> torch.Tensor:
+        x_c = x_2d if x_2d.is_contiguous() else x_2d.contiguous()
+        r_c = r_mat if r_mat.is_contiguous() else r_mat.contiguous()
+        out_r = torch.empty((M, D), device=dev, dtype=work_dtype)
+        bm = 32 if M >= 64 else 16
+        with _device_ctx(dev):
+            _fused_sanitize_rotate_kernel[(triton.cdiv(M, bm),)](
+                x_c,
+                r_c,
+                out_r,
+                M,
+                x_c.stride(0),
+                out_r.stride(0),
+                HEAD_DIM=D,
+                BLOCK_M=bm,
+                CLAMP_LIM=clamp_lim,
+                num_warps=4,
+            )
+        return out_r
+
     if absorbed_rv:
         R_k_mat = _cast_r(R_k, dev, work_dtype)
-        k_rot = torch.matmul(k_in.reshape(M, D), R_k_mat).reshape(orig_shape).contiguous()
-        return k_rot, (v_in if (not sanitize_v and v_in.stride(-1) == 1) else v_in.contiguous())
+        if can_fused_rot:
+            k_rot = _fused_rot_2d(k_raw.reshape(M, D), R_k_mat).reshape(orig_shape)
+        else:
+            k_in = _sanitize_tensor(k_raw)
+            k_rot = torch.matmul(k_in.reshape(M, D), R_k_mat).reshape(orig_shape).contiguous()
+        if not sanitize_v:
+            return k_rot, (v_raw if v_raw.stride(-1) == 1 else v_raw.contiguous())
+        v_in = _sanitize_tensor(v_raw)
+        return k_rot, v_in.contiguous()
     if R_k is R_v or (
         R_k.data_ptr() == R_v.data_ptr()
         and R_k.shape == R_v.shape
@@ -874,6 +917,12 @@ def _rotate_kv_pair(
         and R_k.dtype == R_v.dtype
     ):
         R_mat = _cast_r(R_v, dev, work_dtype)
+        if can_fused_rot:
+            k_rot = _fused_rot_2d(k_raw.reshape(M, D), R_mat).reshape(orig_shape)
+            v_rot = _fused_rot_2d(v_raw.reshape(M, D), R_mat).reshape(orig_shape)
+            return k_rot, v_rot
+        k_in = _sanitize_tensor(k_raw)
+        v_in = _sanitize_tensor(v_raw)
         # For large prefill chunks (M >= 4096), avoid the 3x peak memory pileup of
         # `cat(2M) + matmul(2M) + split.contiguous(2M)`; two direct matmuls keep peak at 2M.
         if M >= 4096:
@@ -887,6 +936,14 @@ def _rotate_kv_pair(
             kv_rot[:M].reshape(orig_shape).contiguous(),
             kv_rot[M:].reshape(orig_shape).contiguous(),
         )
+    if can_fused_rot:
+        R_k_mat = _cast_r(R_k, dev, work_dtype)
+        R_v_mat = _cast_r(R_v, dev, work_dtype)
+        k_rot = _fused_rot_2d(k_raw.reshape(M, D), R_k_mat).reshape(orig_shape)
+        v_rot = _fused_rot_2d(v_raw.reshape(M, D), R_v_mat).reshape(orig_shape)
+        return k_rot, v_rot
+    k_in = _sanitize_tensor(k_raw)
+    v_in = _sanitize_tensor(v_raw)
     if M >= 4096:
         R_k_mat = _cast_r(R_k, dev, work_dtype)
         R_v_mat = _cast_r(R_v, dev, work_dtype)
@@ -4736,6 +4793,71 @@ def _choose_num_splits(
 
 
 if HAVE_TRITON:
+
+    @triton.jit
+    def _fused_sanitize_clamp_kernel(
+        x_ptr,
+        out_ptr,
+        n_elements,
+        CLAMP_LIM: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        pid = tl.program_id(0).to(tl.int64)
+        offs = pid * BLOCK_N + tl.arange(0, BLOCK_N).to(tl.int64)
+        mask = offs < n_elements
+        xr = tl.load(x_ptr + offs, mask=mask, other=0.0)
+        xf = xr.to(tl.float32)
+        is_inf = tl.abs(xf) == float("inf")
+        xc = tl.where(
+            xf == xf,
+            tl.where(
+                is_inf,
+                tl.where(xf > 0.0, 65504.0, -65504.0),
+                tl.minimum(tl.maximum(xf, -CLAMP_LIM), CLAMP_LIM),
+            ),
+            0.0,
+        )
+        tl.store(out_ptr + offs, xc.to(out_ptr.dtype.element_ty), mask=mask)
+
+    @triton.jit
+    def _fused_sanitize_rotate_kernel(
+        x_ptr,
+        r_ptr,
+        out_ptr,
+        M,
+        stride_xm,
+        stride_om,
+        HEAD_DIM: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        CLAMP_LIM: tl.constexpr,
+    ):
+        pid_m = tl.program_id(0).to(tl.int64)
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
+        offs_d = tl.arange(0, HEAD_DIM).to(tl.int64)
+        m_mask = offs_m < M
+        xr = tl.load(
+            x_ptr + offs_m[:, None] * stride_xm + offs_d[None, :],
+            mask=m_mask[:, None],
+            other=0.0,
+        )
+        xf = xr.to(tl.float32)
+        is_inf = tl.abs(xf) == float("inf")
+        xc = tl.where(
+            xf == xf,
+            tl.where(
+                is_inf,
+                tl.where(xf > 0.0, 65504.0, -65504.0),
+                tl.minimum(tl.maximum(xf, -CLAMP_LIM), CLAMP_LIM),
+            ),
+            0.0,
+        ).to(r_ptr.dtype.element_ty)
+        r_mat = tl.load(r_ptr + offs_d[:, None] * HEAD_DIM + offs_d[None, :])
+        out = tl.dot(xc, r_mat, out_dtype=tl.float32).to(out_ptr.dtype.element_ty)
+        tl.store(
+            out_ptr + offs_m[:, None] * stride_om + offs_d[None, :],
+            out,
+            mask=m_mask[:, None],
+        )
 
     @triton.jit
     def _sanitize_f32(x):
@@ -8852,6 +8974,7 @@ if HAVE_TRITON:
         toks_per_blk,
         stride_tbt,
         max_tbt_idx,
+        IS_SINGLE_TAIL_BLK: tl.constexpr = False,
     ):
         t_idx = tail_off + offs_t
         pos_t = tail_start + t_idx
@@ -8859,6 +8982,18 @@ if HAVE_TRITON:
         if HAS_EXACT_SINKS:  # noqa: SIM102
             if has_seq_sink:
                 valid_t = valid_t & (pos_t >= 4)
+        if IS_SINGLE_TAIL_BLK:
+            t_phys = tl.load(tail_blk_table_ptr + pid_b * stride_tbt).to(tl.int64)
+            t_phys_ok = (t_phys > 0) & (t_phys < n_tail_blks)
+            valid_t = valid_t & t_phys_ok & (t_idx < toks_per_blk)
+            t_phys_safe = tl.where(t_phys_ok, t_phys, 0)
+            tk_b = (
+                kv_bf16_ptr
+                + t_phys_safe * stride_ts
+                + t_idx[:, None] * stride_tt
+                + pid_kv * stride_th
+            )
+            return pos_t, valid_t, tk_b
         tb_i_raw = t_idx // toks_per_blk
         valid_t = valid_t & (tb_i_raw <= max_tbt_idx)
         tb_i = tl.minimum(tb_i_raw, max_tbt_idx)
@@ -9553,6 +9688,7 @@ if HAVE_TRITON:
         ANCHOR_MACRO_MASK: tl.constexpr = 3,
         HAS_DUAL_BAND: tl.constexpr = False,
         CAUSAL: tl.constexpr = True,
+        IS_SINGLE_TAIL_BLK: tl.constexpr = False,
     ):
         K_PACK: tl.constexpr = (HEAD_DIM * K_BITS) // 8
         V_PACK: tl.constexpr = (HEAD_DIM * V_BITS) // 8
@@ -9797,6 +9933,7 @@ if HAVE_TRITON:
                                 toks_per_blk_rt,
                                 stride_tbt_rt,
                                 max_tbt_idx_rt,
+                                IS_SINGLE_TAIL_BLK,
                             )
                             vt2 = valid_t[:, None]
                             dt = tl.dot(q0, tl.trans(_ld16(tk_b, op, 4, 0, vt2)))
@@ -10173,6 +10310,7 @@ if HAVE_TRITON:
                                 toks_per_blk_rt,
                                 stride_tbt_rt,
                                 max_tbt_idx_rt,
+                                IS_SINGLE_TAIL_BLK,
                             )
                             vt2 = valid_t[:, None]
                             if USE_BF16_MM:
@@ -10489,6 +10627,7 @@ if HAVE_TRITON:
                                 toks_per_blk_rt,
                                 stride_tbt_rt,
                                 max_tbt_idx_rt,
+                                IS_SINGLE_TAIL_BLK,
                             )
                             vt2 = valid_t[:, None]
                             tk_raw = tl.load(
@@ -10894,6 +11033,7 @@ if HAVE_TRITON:
         ANCHOR_MACRO_MASK: tl.constexpr = 3,
         HAS_DUAL_BAND: tl.constexpr = False,
         CAUSAL: tl.constexpr = True,
+        IS_SINGLE_TAIL_BLK: tl.constexpr = False,
     ):
         """Native sm_89+ (Ada/Hopper/Blackwell) asymmetric FP8-MMA Tensor Core paged decode.
 
@@ -11076,6 +11216,7 @@ if HAVE_TRITON:
                             toks_per_blk_rt,
                             stride_tbt_rt,
                             max_tbt_idx_rt,
+                            IS_SINGLE_TAIL_BLK,
                         )
                         vt2 = valid_t[:, None]
                         tk_raw = tl.load(
@@ -13075,6 +13216,7 @@ def manifold_store(
     sink_v: torch.Tensor | None = None,
     is_swa: bool = False,
     zero_sync: bool = False,
+    sanitize_v_return: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     N_raw, Hk, D = key.shape
     N = min(int(N_raw), int(slot_mapping.shape[0]))
@@ -13115,7 +13257,7 @@ def manifold_store(
         R_mat,
         work_dtype,
         absorbed_rv=absorbed_rv,
-        sanitize_v=(not absorbed_rv) or return_rotated,
+        sanitize_v=(not absorbed_rv) or (return_rotated and sanitize_v_return),
     )
     sm_slice = slot_mapping[:N]
     sm = (
@@ -15142,6 +15284,8 @@ def manifold_tail_update_and_flush(
     absorbed_rv: bool = False,
     slot_mapping: torch.Tensor | None = None,
     skip_sinks_blk0: bool = True,
+    k_rot_pre: torch.Tensor | None = None,
+    v_rot_pre: torch.Tensor | None = None,
 ) -> None:
     B, Hk, D = key.shape
     block_size, ss = kv_cache.shape[1], kv_cache.shape[3]
@@ -15163,21 +15307,25 @@ def manifold_tail_update_and_flush(
     work_dtype = (
         key.dtype if key.dtype in (torch.bfloat16, torch.float16) else torch.float32
     )
-    key_eff = key
-    if _is_dual_band_active(dual_band_carrier):
-        pos_dec = (
-            seq_lens[:B].to(device=key.device, dtype=torch.int64) - 1 + int(pos_offset)
-        ).clamp_min(0)
-        key_eff = _strip_dual_band_keys(key, pos_dec, dual_band_carrier)
-    k_rot, v_rot = _rotate_kv_pair(
-        key_eff,
-        value,
-        R_k,
-        R_v,
-        work_dtype,
-        absorbed_rv=absorbed_rv,
-        sanitize_v=(not absorbed_rv),
-    )
+    if k_rot_pre is not None and v_rot_pre is not None:
+        k_rot = k_rot_pre if k_rot_pre.dtype == work_dtype else k_rot_pre.to(work_dtype)
+        v_rot = v_rot_pre if v_rot_pre.dtype == work_dtype else v_rot_pre.to(work_dtype)
+    else:
+        key_eff = key
+        if _is_dual_band_active(dual_band_carrier):
+            pos_dec = (
+                seq_lens[:B].to(device=key.device, dtype=torch.int64) - 1 + int(pos_offset)
+            ).clamp_min(0)
+            key_eff = _strip_dual_band_keys(key, pos_dec, dual_band_carrier)
+        k_rot, v_rot = _rotate_kv_pair(
+            key_eff,
+            value,
+            R_k,
+            R_v,
+            work_dtype,
+            absorbed_rv=absorbed_rv,
+            sanitize_v=(not absorbed_rv),
+        )
     on_gpu = key.is_cuda or getattr(key, "is_xpu", False)
     if HAVE_TRITON and on_gpu and (D & (D - 1)) == 0:
         bt = (
@@ -15866,6 +16014,21 @@ def _launch_splitk(
         D >= 256 or (not is_sym_fast) or block_m >= 32
     ):
         kernel_extra["num_stages"] = 2
+    # Restore 4 CTA/SM (<=128 regs, 0 spills) on CUDA sm_80+ for giga_4b4b D<=128 tail decode
+    # (without tail, giga_4b4b naturally compiles to <=128 regs with 0 spills; forcing maxnreg
+    # on WRITE_LSE=True no-tail split-K causes a 4B spill).
+    if (
+        has_tail
+        and (not is_xpu)
+        and (not _is_rocm_hip())
+        and (not use_fp8_mma)
+        and is_sym_fast
+        and preset.k_bits == 4
+        and D <= 128
+        and block_m == 16
+        and sm_major >= 8
+    ):
+        kernel_extra["maxnreg"] = 128
     kernel_extra.update(
         _rocm_triton_extra(
             q_rot.device, block_m=block_m, head_dim=D, uses_dot=True
@@ -15968,6 +16131,7 @@ def _launch_splitk(
         ANCHOR_MACRO_MASK=max(0, int(anchor_macro_period) - 1),
         HAS_DUAL_BAND=has_dual_band,
         CAUSAL=bool(causal),
+        IS_SINGLE_TAIL_BLK=bool(has_tail and k_tail == 1 and max_tbt_idx == 0),
         **kernel_extra,
     )
 

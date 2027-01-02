@@ -658,7 +658,7 @@ def build_fill_keys(summary: Mapping[str, Any]) -> dict[str, str]:
     _set("vllm_version_latest", meta.get("vllm_version_latest") or ("v0.36+" if has_latest_track else ("N/A" if meta.get("vllm_version_redhat") else None)))
     _set("fp8_attn_backend", meta.get("fp8_attn_backend") or stage0.get("fp8_attn_backend"))
     _set("cuda_graphs_status", meta.get("cuda_graphs_status") or stage0.get("cuda_graphs_status"))
-    _set("gigakv_version", meta.get("gigakv_version", "0.5.5"))
+    _set("gigakv_version", meta.get("gigakv_version", "0.5.6"))
 
     rv_diff = _safe_float(rv.get("max_abs_diff") if rv else stage0.get("rv_absorption_max_diff"))
     if rv_diff is not None:
@@ -1420,7 +1420,7 @@ def generate_synthetic_mock_summary() -> dict[str, Any]:
             "vllm_version_latest": "0.35.0",
             "fp8_attn_backend": "FLASH_ATTN (FA3)",
             "cuda_graphs_status": "ON (UNIFORM_SINGLE_TOKEN_DECODE)",
-            "gigakv_version": "0.5.5",
+            "gigakv_version": "0.5.6",
         },
         "stage0": {
             "rv_absorption": {"max_abs_diff": 2.1e-4, "pass": True},

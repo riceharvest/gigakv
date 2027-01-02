@@ -34,7 +34,7 @@ os.environ.setdefault("IGC_VectorizerAllowSelect", "0")
 from .layout import PRESETS, GigaKVConfig, ManifoldKVConfig, get_preset as _get_preset
 
 #: Package version; keep in sync with `pyproject.toml`.
-__version__ = "0.5.5"
+__version__ = "0.5.6"
 
 #: Convenience: the headline preset (`giga_5b5b` when registered, else legacy headline).
 DEFAULT_PRESET = "giga_5b5b" if "giga_5b5b" in PRESETS else "manifold_4b2b"

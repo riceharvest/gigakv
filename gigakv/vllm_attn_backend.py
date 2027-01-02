@@ -6347,15 +6347,40 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
         )
 
         subblock_plan = None
+        is_mixed_split_pre = (
+            not is_anchor_cache_pre
+            and meta is not None
+            and meta.is_prefill
+            and not b64_uniform_verify
+            and not in_cg_cap
+            and d == 0
+            and int(meta.num_decodes) > 0
+            and int(meta.num_decode_tokens) == int(meta.num_decodes)
+            and int(meta.num_decode_tokens) < (N - d)
+            and int(meta.seq_lens.shape[0]) >= int(meta.num_decodes)
+            and int(meta.block_table.shape[0]) >= int(meta.num_decodes)
+        )
+        if is_mixed_split_pre and meta is not None and meta.query_start_loc_cpu is not None:
+            nd_chk = int(meta.num_decodes)
+            if meta.query_start_loc_cpu.shape[0] < nd_chk + 1 or not bool(
+                (
+                    meta.query_start_loc_cpu[1 : nd_chk + 1]
+                    - meta.query_start_loc_cpu[:nd_chk]
+                    == 1
+                ).all()
+            ):
+                is_mixed_split_pre = False
         if meta is not None and not is_anchor_cache_pre and meta.is_prefill and not b64_uniform_verify and not in_cg_cap:
             sub_blk = dc_subblock_size(block_size)
-            n_eff = N - d
+            sb_off = int(meta.num_decode_tokens) if is_mixed_split_pre else 0
+            sm_plan_src = sm_slice[sb_off:] if sb_off > 0 else sm_slice
+            n_eff = int(sm_plan_src.shape[0])
             sb_plan_key = (
-                d,
+                d + sb_off,
                 n_eff,
                 int(block_size),
                 int(sub_blk),
-                int(sm_slice.data_ptr()),
+                int(sm_plan_src.data_ptr()),
                 int(kv_cache.shape[0]),
             )
             cached_sb = getattr(meta, "_mkv_subblock_plan", None)
@@ -6367,7 +6392,7 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                 subblock_plan = cached_sb[1]
             else:
                 if sub_blk <= n_eff and (sub_blk & (sub_blk - 1)) == 0:
-                    subblock_plan = find_contiguous_full_subblocks(sm_slice, sub_blk)
+                    subblock_plan = find_contiguous_full_subblocks(sm_plan_src, sub_blk)
                 else:
                     subblock_plan = (None, None, None, True)
                 with contextlib.suppress(Exception):
@@ -6490,37 +6515,60 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             and meta.block_table.shape[1] > 0
             and not (2 <= u_qlen_upd <= (_ANCHOR_PAGE_SIZE if is_anchor_cache_pre else max_u_qlen_b64) and bool(getattr(meta, "_mkv_all_past_sinks", False)))
         ):
-            qsl_sk = (
-                meta.query_start_loc_cpu.tolist()
-                if meta.query_start_loc_cpu is not None
-                else meta.query_start_loc.tolist()
+            sk_plan_key = (
+                d,
+                int(k.shape[0]),
+                is_swa_upd,
+                int(sm_slice.data_ptr()),
+                int(meta.block_table.data_ptr()),
             )
-            sl_sk = self._exact_seq_lens_list(meta)
-            nr_sk = min(len(qsl_sk) - 1, len(sl_sk), int(meta.block_table.shape[0]))
-            start_r_sk = int(meta.num_decodes) if d > 0 else 0
-            cand_sk: list[tuple[int, int, int, int]] = []
-            for r_sk in range(start_r_sk, nr_sk):
-                rs_sk = int(qsl_sk[r_sk]) - d
-                re_sk = int(qsl_sk[r_sk + 1]) - d
-                ql_sk = re_sk - rs_sk
-                if ql_sk <= 0 or rs_sk < 0 or re_sk > k.shape[0]:
-                    continue
-                kvl_sk = int(sl_sk[r_sk])
-                cch_sk = kvl_sk - ql_sk
-                if 0 <= cch_sk < NUM_EXACT_SINKS:
-                    ns_sk = min(NUM_EXACT_SINKS, kvl_sk) - cch_sk
-                    if ns_sk > 0:
-                        cand_sk.append((r_sk, rs_sk, cch_sk, ns_sk))
+            sk_plan = getattr(meta, "_mkv_sink_upd_plan", None)
+            if not (isinstance(sk_plan, tuple) and len(sk_plan) == 5 and sk_plan[0] == sk_plan_key):
+                qsl_sk = (
+                    meta.query_start_loc_cpu.tolist()
+                    if meta.query_start_loc_cpu is not None
+                    else meta.query_start_loc.tolist()
+                )
+                sl_sk = self._exact_seq_lens_list(meta)
+                nr_sk = min(len(qsl_sk) - 1, len(sl_sk), int(meta.block_table.shape[0]))
+                start_r_sk = int(meta.num_decodes) if d > 0 else 0
+                cand_sk: list[tuple[int, int, int, int]] = []
+                for r_sk in range(start_r_sk, nr_sk):
+                    rs_sk = int(qsl_sk[r_sk]) - d
+                    re_sk = int(qsl_sk[r_sk + 1]) - d
+                    ql_sk = re_sk - rs_sk
+                    if ql_sk <= 0 or rs_sk < 0 or re_sk > k.shape[0]:
+                        continue
+                    kvl_sk = int(sl_sk[r_sk])
+                    cch_sk = kvl_sk - ql_sk
+                    if 0 <= cch_sk < NUM_EXACT_SINKS:
+                        ns_sk = min(NUM_EXACT_SINKS, kvl_sk) - cch_sk
+                        if ns_sk > 0:
+                            cand_sk.append((r_sk, rs_sk, cch_sk, ns_sk))
+                if cand_sk:
+                    bt0_sk = meta.block_table[:nr_sk, 0].tolist()
+                    prot_sk = {
+                        int(b) for b in bt0_sk if (int(b) > 0 if is_swa_upd else int(b) >= 0)
+                    }
+                    idx_sk_t = torch.tensor(
+                        [c[1] for c in cand_sk], device=sm_slice.device, dtype=torch.int64
+                    )
+                    sm_ok_sk = (sm_slice[idx_sk_t] >= 0).tolist()
+                    if nr_sk == min(int(meta.seq_lens.shape[0]), int(meta.block_table.shape[0])):
+                        with contextlib.suppress(Exception):
+                            meta._mkv_all_blk0_set = prot_sk  # type: ignore[attr-defined]
+                else:
+                    bt0_sk = []
+                    prot_sk = set()
+                    sm_ok_sk = []
+                sk_plan = (sk_plan_key, cand_sk, bt0_sk, prot_sk, sm_ok_sk)
+                with contextlib.suppress(Exception):
+                    meta._mkv_sink_upd_plan = sk_plan  # type: ignore[attr-defined]
+            _, cand_sk, bt0_sk, prot_sk, sm_ok_sk = sk_plan
             if cand_sk:
                 self._reconcile_sink_map(layer)
-                bt0_sk = meta.block_table[:nr_sk, 0].tolist()
-                prot_sk = {
-                    int(b) for b in bt0_sk if (int(b) > 0 if is_swa_upd else int(b) >= 0)
-                }
                 self._touch_active_sinks(layer, prot_sk)
                 smap_sk = getattr(layer, "_mkv_blk_to_sink_map", None)
-                idx_sk_t = torch.tensor([c[1] for c in cand_sk], device=sm_slice.device, dtype=torch.int64)
-                sm_ok_sk = (sm_slice[idx_sk_t] >= 0).tolist()
                 items_sk: list[tuple[int, int, int, int]] = []
                 for ci_sk, (r_sk, rs_sk, cch_sk, ns_sk) in enumerate(cand_sk):
                     if not sm_ok_sk[ci_sk]:
@@ -7222,10 +7270,26 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             )
         else:
             want_nested = want_nested_stage and ctrl is not None
+            # Pre-check whether local_tail decode update will consume rotated (k, v) right below
+            use_loc_pre = bool(
+                meta is not None
+                and not is_anchor_cache_pre
+                and device.type in ("cuda", "xpu")
+                and _HAVE_MANIFOLD_TRITON
+                and meta.tail_blk_table is not None
+                and not getattr(meta, "has_spec_decode", False)
+                and _is_tail_block_size_compatible(int(block_size), tail_sub_blk)
+                and bool(getattr(meta, "use_local_tail", False))
+                and getattr(layer, "_mkv_local_tail_kv", None) is not None
+            )
+            dec_rot_for_tail: tuple[torch.Tensor, torch.Tensor] | None = None
+            rot_tok_offset = d
             # OPT-7: Fuse inline exact-sink updates directly inside `manifold_store` for
-            # single-token decode (`not meta.is_prefill`) and `b64_uniform_verify` so
-            # `return_rotated` stays False (preserving `absorbed_rv` V-sanitize elision and
-            # eliminating a second `_manifold_update_existing_sinks_kernel` per layer!).
+            # single-token decode (`not meta.is_prefill`), mixed-batch decode prefix
+            # (`is_mixed_split_pre`), and `b64_uniform_verify` so `return_rotated` stays
+            # clean (preserving `absorbed_rv` V-sanitize elision and eliminating a second
+            # `_manifold_update_existing_sinks_kernel` and mixed-batch `torch.unique` +
+            # `finalize_dc` over 64-256 decode sub-blocks!).
             inline_sink_store = (
                 have_sinks_upd
                 and meta is not None
@@ -7241,6 +7305,7 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             need_sink_sync = (
                 have_sinks_upd
                 and not inline_sink_store
+                and not is_mixed_split_pre
                 and meta is not None
                 and meta.is_prefill
                 and d == 0
@@ -7259,6 +7324,65 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             store_copy_dst: torch.Tensor | None = None
             store_subblock_plan = subblock_plan
             do_store = True
+            if is_mixed_split_pre:
+                assert meta is not None
+                nd_mix = int(meta.num_decodes)
+                want_dec_rot_mix = want_nested or (
+                    use_loc_pre
+                    and ((not _is_dual_band_active(carrier)) or (positions is not None))
+                )
+                dec_rot_mix = self._store_kv(
+                    k[:nd_mix],
+                    v[:nd_mix],
+                    kv_cache,
+                    sm_slice[:nd_mix],
+                    layer,
+                    subblock_plan=None,
+                    return_rotated=want_dec_rot_mix,
+                    sanitize_v_return=(want_nested or not absorbed_rv),
+                    dual_band_carrier=carrier,
+                    positions=(positions[:nd_mix] if positions is not None else None),
+                    absorbed_rv=absorbed_rv,
+                    block_table=meta.block_table[:nd_mix],
+                    seq_lens=meta.seq_lens[:nd_mix],
+                    q_len=1,
+                    skip_sinks_blk0=skip_sinks_b64,
+                    blk_to_sink=(b2s_upd if have_sinks_upd else None),
+                    sink_k=(sink_k_upd if have_sinks_upd else None),
+                    sink_v=(sink_v_upd if have_sinks_upd else None),
+                    zero_sync=True,
+                )
+                if use_loc_pre and dec_rot_mix is not None and (
+                    (not _is_dual_band_active(carrier)) or (positions is not None)
+                ):
+                    dec_rot_for_tail = dec_rot_mix
+                if want_nested:
+                    assert ctrl is not None
+                    self._update_nested_pages_from_slots(
+                        layer,
+                        ctrl,
+                        k[:nd_mix],
+                        v[:nd_mix],
+                        sm_slice[:nd_mix],
+                        block_size=block_size,
+                        num_blocks=kv_cache.shape[0],
+                        subblock_plan=None,
+                        positions=(positions[:nd_mix] if positions is not None else None),
+                        pos_offset=pos_off,
+                        carrier=carrier,
+                        absorbed_rv=absorbed_rv,
+                        rot_pair=dec_rot_mix,
+                        meta=meta,
+                        tok_offset=0,
+                        is_uniform_verify=False,
+                        u_qlen=0,
+                    )
+                # Shift remaining store inputs to the prefill suffix `[nd_mix : N]`
+                k_in = k[nd_mix:]
+                v_in = v[nd_mix:]
+                sm_in = sm_slice[nd_mix:]
+                pos_in = positions[nd_mix:] if positions is not None else None
+                rot_tok_offset = nd_mix
             if meta is not None and not meta.is_prefill:
                 # Single-token decode: zero host syncs, 100% CUDA/XPU-graph safe!
                 n_dec = min(
@@ -7302,10 +7426,20 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                 # (for any s_idx > 0 sub-block starting at off_t == 0 with < 4 usable tokens)
                 # ONCE per step on `meta` across all layers!
                 sub_blk_b = dc_subblock_size(block_size)
-                n_tok_b = int(k.shape[0])
+                n_tok_b = int(k_in.shape[0])
+                b64_tok_off = rot_tok_offset
                 has_spec_b64 = bool(getattr(meta, "has_spec_decode", False))
                 sw_b64 = int(self.sliding_window) if (self.sliding_window is not None and self.sliding_window > 0) else 0
-                b64_key = (d, n_tok_b, block_size, sub_blk_b, skip_sinks_b64, has_spec_b64, sw_b64)
+                b64_key = (
+                    b64_tok_off,
+                    n_tok_b,
+                    block_size,
+                    sub_blk_b,
+                    skip_sinks_b64,
+                    has_spec_b64,
+                    sw_b64,
+                    int(sm_in.data_ptr()),
+                )
                 b64_plan = getattr(meta, "_mkv_b64_prefill_plan", None)
                 if b64_plan is None or b64_plan[0] != b64_key:
                     qsl = (
@@ -7314,7 +7448,7 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                         else meta.query_start_loc.tolist()
                     )
                     sl = self._exact_seq_lens_list(meta)
-                    start_req = int(meta.num_decodes) if d > 0 else 0
+                    start_req = int(meta.num_decodes) if b64_tok_off > 0 else 0
                     bt_rows = (
                         int(meta.block_table.shape[0])
                         if meta.block_table is not None
@@ -7332,8 +7466,8 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                     copy_cands: list[tuple[int, int, int, int, int, int, int, int]] = []
                     max_blk_col = 0
                     for r in range(start_req, end_req):
-                        rs = int(qsl[r]) - d
-                        re_ = int(qsl[r + 1]) - d
+                        rs = int(qsl[r]) - b64_tok_off
+                        re_ = int(qsl[r + 1]) - b64_tok_off
                         if re_ <= rs or rs < 0 or re_ > n_tok_b:
                             continue
                         q_len_r = re_ - rs
@@ -7402,15 +7536,15 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                             prev_phys_l = meta.block_table[cand_r_t, cand_prev_t].tolist()
                             b0_phys_l = meta.block_table[cand_r_t, 0].tolist()
                             # O(1) kernel prefix-sum range check instead of 2*B torch.stack comprehension!
-                            sm_ps = (sm_slice >= 0).to(torch.int32).cumsum(0)
+                            sm_ps = (sm_in >= 0).to(torch.int32).cumsum(0)
                             e_idx_t = torch.tensor(
                                 [c[1] + c[2] - 1 for c in valid_cands],
-                                device=sm_slice.device,
+                                device=sm_in.device,
                                 dtype=torch.int64,
                             )
                             s_prev_t = torch.tensor(
                                 [c[1] - 1 for c in valid_cands],
-                                device=sm_slice.device,
+                                device=sm_in.device,
                                 dtype=torch.int64,
                             )
                             base_cnt = torch.where(
@@ -7481,6 +7615,12 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                         meta._mkv_b64_prefill_plan = b64_plan  # type: ignore[attr-defined]
                 _, store_sink_mask, store_copy_src, store_copy_dst = b64_plan
 
+            want_pure_dec_rot_for_tail = (
+                use_loc_pre
+                and meta is not None
+                and not meta.is_prefill
+                and ((not _is_dual_band_active(carrier)) or (pos_in is not None))
+            )
             rot_pair = (
                 self._store_kv(
                     k_in,
@@ -7489,7 +7629,15 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                     sm_in,
                     layer,
                     subblock_plan=store_subblock_plan,
-                    return_rotated=(need_rot or want_nested or need_sink_sync),
+                    return_rotated=(
+                        need_rot
+                        or want_nested
+                        or need_sink_sync
+                        or want_pure_dec_rot_for_tail
+                    ),
+                    sanitize_v_return=(
+                        need_rot or want_nested or need_sink_sync or not absorbed_rv
+                    ),
                     sink_token_mask=store_sink_mask,
                     dual_band_carrier=carrier,
                     positions=pos_in,
@@ -7508,6 +7656,8 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                 if do_store
                 else None
             )
+            if want_pure_dec_rot_for_tail and rot_pair is not None:
+                dec_rot_for_tail = rot_pair
             if need_sink_sync and rot_pair is not None and meta is not None:
                 assert b2s_upd is not None and sink_k_upd is not None and sink_v_upd is not None
                 kr_s, vr_s = rot_pair
@@ -7588,7 +7738,7 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                     absorbed_rv=absorbed_rv,
                     rot_pair=rot_pair,
                     meta=meta,
-                    tok_offset=d,
+                    tok_offset=rot_tok_offset,
                     is_uniform_verify=b64_uniform_verify,
                     u_qlen=u_qlen_upd,
                 )
@@ -7632,6 +7782,22 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                 if n_dec_loc > 0:
                     R_loc_u = layer._tq_PiT
                     R_k_loc_u = getattr(layer, "_mkv_R_k", R_loc_u)
+                    kr_pre_loc = (
+                        dec_rot_for_tail[0][:n_dec_loc]
+                        if (
+                            dec_rot_for_tail is not None
+                            and dec_rot_for_tail[0].shape[0] >= n_dec_loc
+                        )
+                        else None
+                    )
+                    vr_pre_loc = (
+                        dec_rot_for_tail[1][:n_dec_loc]
+                        if (
+                            dec_rot_for_tail is not None
+                            and dec_rot_for_tail[1].shape[0] >= n_dec_loc
+                        )
+                        else None
+                    )
                     manifold_tail_update_and_flush(
                         key=k[:n_dec_loc],
                         value=v[:n_dec_loc],
@@ -7652,6 +7818,8 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                         absorbed_rv=absorbed_rv,
                         slot_mapping=sm_slice[:n_dec_loc],
                         skip_sinks_blk0=(self.sinks is None),
+                        k_rot_pre=kr_pre_loc,
+                        v_rot_pre=vr_pre_loc,
                     )
                     done_bp_l = getattr(meta, "_mkv_bp_tail_done_layers", None)
                     if not isinstance(done_bp_l, set):
@@ -7704,13 +7872,14 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                 rot_map = {}
                 with contextlib.suppress(Exception):
                     meta._mkv_prefill_rot_by_layer = rot_map  # type: ignore[attr-defined]
-            key_slice = key[d:N]
+            eff_rot_off = d if is_anchor_cache else rot_tok_offset
+            key_slice = key[eff_rot_off:N]
             rot_map[id(layer)] = (
                 rot_pair[0],
                 rot_pair[1],
                 weakref.ref(key),
                 int(key_slice.data_ptr()),
-                int(d),
+                int(eff_rot_off),
                 int(N),
             )
             layer._mkv_prefill_rot = None
@@ -7745,6 +7914,7 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
         sink_k: torch.Tensor | None = None,
         sink_v: torch.Tensor | None = None,
         zero_sync: bool = False,
+        sanitize_v_return: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         eff_absorbed = (
             is_absorbed_rv_enabled(layer) if absorbed_rv is None else bool(absorbed_rv)
@@ -7775,6 +7945,7 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             sink_v=sink_v,
             is_swa=(self.sliding_window is not None and self.sliding_window > 0),
             zero_sync=zero_sync,
+            sanitize_v_return=sanitize_v_return,
         )
 
     def _get_tail_blk0_list(

@@ -24,7 +24,7 @@ PORT="${BOX4_PORT:-8199}"
 TRIALS_INF="${BOX4_TRIALS_INF:-3}"
 NP_8K_UNSAT="${BOX4_NP_8K_UNSAT:-64}"
 NP_8K_INF="${BOX4_NP_8K_INF:-100}"
-GIGAKV_VER="${GIGAKV_VER:-0.5.5}"
+GIGAKV_VER="${GIGAKV_VER:-0.5.6}"
 VLLM_VER="${VLLM_VER:-0.36.0}"
 OVERWRITE="${OVERWRITE:-0}"
 
@@ -278,7 +278,7 @@ out_p, q14_hf, gemma_hf, q35_hf, dflash_hf, port, vllm_bin, lm_eval_bin = (
 )
 report = {"vllm_version": "0.36.0", "checks": {}}
 
-def _probe_serve(tag: str, model_id: str, dtype: str, extra_args=None, extra_env=None, prompt="Explain TCP congestion control in 2 sentences."):
+def _probe_serve(tag: str, model_id: str, dtype: str, extra_args=None, extra_env=None, prompt="Explain TCP congestion control in 2 sentences.", use_chat=False):
     env = dict(os.environ)
     env.update({"GIGAKV_PROFILE": "enterprise", "VLLM_MANIFOLD_AUTO_DEMOTE": "0", "GIGAKV_AUTO_ABSORB_RV": "1", "GIGAKV_5B_FP8_MMA": "0"})
     if extra_env:
@@ -301,11 +301,16 @@ def _probe_serve(tag: str, model_id: str, dtype: str, extra_args=None, extra_env
         except Exception:
             time.sleep(2)
     if ready:
-        body = json.dumps({"model": model_id, "prompt": prompt, "max_tokens": 64, "temperature": 0.0}).encode()
-        req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/completions", data=body, headers={"Content-Type": "application/json"})
+        if use_chat:
+            body = json.dumps({"model": model_id, "messages": [{"role": "user", "content": prompt}], "max_tokens": 64, "temperature": 0.0}).encode()
+            url = f"http://127.0.0.1:{port}/v1/chat/completions"
+        else:
+            body = json.dumps({"model": model_id, "prompt": prompt, "max_tokens": 64, "temperature": 0.0}).encode()
+            url = f"http://127.0.0.1:{port}/v1/completions"
+        req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
         try:
             resp = json.loads(urllib.request.urlopen(req, timeout=60).read().decode())
-            text = resp["choices"][0]["text"]
+            text = resp["choices"][0]["message"]["content"] if use_chat else resp["choices"][0]["text"]
         except Exception as exc:
             text = f"ERR: {exc}"
         try:
@@ -332,7 +337,12 @@ def _probe_serve(tag: str, model_id: str, dtype: str, extra_args=None, extra_env
 report["checks"]["compat_manifold_5b5b_fp16"] = _probe_serve("shim_5b5b", q35_hf, "manifold_5b5b_fp16")
 report["checks"]["compat_manifold_4b4b"] = _probe_serve("shim_4b4b", q35_hf, "manifold_4b4b")
 report["checks"]["gemma4_mp_giga_4b4b"] = _probe_serve(
-    "gemma4_mp", gemma_hf, "giga_4b4b", extra_env={"VLLM_ENABLE_V1_MULTIPROCESSING": "1"}
+    "gemma4_mp",
+    gemma_hf,
+    "giga_4b4b",
+    extra_args=["--limit-mm-per-prompt", '{"image":0,"audio":0,"video":0}'],
+    extra_env={"VLLM_ENABLE_V1_MULTIPROCESSING": "1"},
+    use_chat=True,
 )
 
 long_prompt = ("The quick brown fox jumps over the lazy dog. " * 900) + "\nSummarize the sentence above in 5 words:"
