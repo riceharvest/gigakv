@@ -1713,15 +1713,29 @@ def _install_attention_layer_fallback_hook() -> None:
         has_soft_cap = logits_soft_cap is not None and float(logits_soft_cap) > 0.0
         alibi_slopes = arg_map.get("alibi_slopes", None)
         use_mla = bool(arg_map.get("use_mla", False))
-        use_mm_prefix = bool(arg_map.get("use_mm_prefix", False))
+        raw_use_mm_prefix = arg_map.get("use_mm_prefix", None)
         if cur_vc is None:
             cur_vc = _current_vllm_cfg()
         cur_mc = getattr(cur_vc, "model_config", None) if cur_vc is not None else None
         cur_pc = getattr(cur_vc, "parallel_config", None) if cur_vc is not None else None
         cur_sc = getattr(cur_vc, "speculative_config", None) if cur_vc is not None else None
         cur_ac = getattr(cur_vc, "attention_config", None) if cur_vc is not None else None
-        if not use_mm_prefix and cur_mc is not None and bool(getattr(cur_mc, "is_mm_prefix_lm", False)):
-            use_mm_prefix = True
+        mc_mm_prefix = (
+            getattr(cur_mc, "is_mm_prefix_lm", None) if cur_mc is not None else None
+        )
+        # In vLLM v0.36+, Gemma4Attention passes `use_mm_prefix=self.is_sliding or
+        # full_attention_mm_prefix` unconditionally even when multimodal inputs are
+        # disabled (`model_config.is_mm_prefix_lm is False`, e.g. `--language-model-only`
+        # or `--limit-mm-per-prompt '{"image":0,"audio":0,"video":0}'`). Inside vLLM's
+        # Attention.__init__, `is_mm_prefix_lm=False` disables mm_prefix for all layers;
+        # when `is_mm_prefix_lm=True`, layers with explicit `use_mm_prefix=False`
+        # (Gemma-4 full-attention layers) still opt out cleanly.
+        if mc_mm_prefix is False:
+            use_mm_prefix = False
+        elif raw_use_mm_prefix is not None:
+            use_mm_prefix = bool(raw_use_mm_prefix)
+        else:
+            use_mm_prefix = bool(mc_mm_prefix)
         use_diffusion = (
             bool(arg_map.get("is_diffusion", False))
             or bool(arg_map.get("use_diffusion", False))

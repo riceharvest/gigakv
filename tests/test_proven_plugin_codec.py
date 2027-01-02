@@ -4070,3 +4070,68 @@ def test_b70_xpu_validate_configuration_kwargs_and_igc_env(monkeypatch):
     res_sbad = _FakeXPUPlatform.get_attn_backend_cls(None, cfg_single_bad)
     assert res_sbad.endswith("FlashAttentionBackend")
 
+
+def test_gemma4_use_mm_prefix_respects_model_config_is_mm_prefix_lm(monkeypatch):
+    """vLLM v0.36+ Gemma4Attention passes `use_mm_prefix=self.is_sliding` even when
+    multimodal inputs are disabled (`model_config.is_mm_prefix_lm is False`).
+    Verify all 5 combinations of `(use_mm_prefix kwarg, model_config.is_mm_prefix_lm)`:
+      1. Gemma-4 SWA (`use_mm_prefix=True`) + `is_mm_prefix_lm=False` -> stays `giga_4b4b`
+      2. Gemma-4 SWA (`use_mm_prefix=True`) + `is_mm_prefix_lm=True`  -> downgrades to `auto`
+      3. Gemma-4 Full (`use_mm_prefix=False`) + `is_mm_prefix_lm=True` -> stays `giga_4b4b`
+      4. Legacy model (omits `use_mm_prefix`) + `is_mm_prefix_lm=True` -> downgrades to `auto`
+      5. Unit test (`use_mm_prefix=True`) + no `model_config` (`None`) -> downgrades to `auto`
+    """
+    from gigakv import plugin
+
+    attn_mod = types.ModuleType("vllm.model_executor.layers.attention.attention")
+
+    class _FakeGemma4Attn:
+        def __init__(self, num_heads, head_size, cache_config=None, use_mm_prefix=False):
+            self.seen_dt = getattr(cache_config, "cache_dtype", None)
+
+    attn_mod.Attention = _FakeGemma4Attn
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.layers.attention.attention", attn_mod)
+
+    cur_mc_box = [types.SimpleNamespace(is_mm_prefix_lm=False)]
+    cfg_mod = types.ModuleType("vllm.config")
+    cfg_mod.get_current_vllm_config = lambda: types.SimpleNamespace(
+        cache_config=types.SimpleNamespace(cache_dtype="giga_4b4b"),
+        model_config=cur_mc_box[0],
+        parallel_config=None,
+        speculative_config=None,
+        attention_config=None,
+    )
+    monkeypatch.setitem(sys.modules, "vllm.config", cfg_mod)
+    plugin._install_attention_layer_fallback_hook()
+
+    # 1. Gemma-4 SWA with --limit-mm-per-prompt / --language-model-only (is_mm_prefix_lm=False)
+    cur_mc_box[0] = types.SimpleNamespace(is_mm_prefix_lm=False)
+    assert _FakeGemma4Attn(
+        16, 256, cache_config=types.SimpleNamespace(cache_dtype="giga_4b4b"), use_mm_prefix=True
+    ).seen_dt == "giga_4b4b"
+
+    # 2. Gemma-4 SWA with multimodal enabled (is_mm_prefix_lm=True) -> downgrades to auto
+    cur_mc_box[0] = types.SimpleNamespace(is_mm_prefix_lm=True)
+    assert _FakeGemma4Attn(
+        16, 256, cache_config=types.SimpleNamespace(cache_dtype="giga_4b4b"), use_mm_prefix=True
+    ).seen_dt == "auto"
+
+    # 3. Gemma-4 Full-attention layer (explicit use_mm_prefix=False) with multimodal enabled -> stays giga_4b4b
+    cur_mc_box[0] = types.SimpleNamespace(is_mm_prefix_lm=True)
+    assert _FakeGemma4Attn(
+        16, 512, cache_config=types.SimpleNamespace(cache_dtype="giga_4b4b"), use_mm_prefix=False
+    ).seen_dt == "giga_4b4b"
+
+    # 4. Legacy model omitting use_mm_prefix when is_mm_prefix_lm=True -> downgrades to auto
+    cur_mc_box[0] = types.SimpleNamespace(is_mm_prefix_lm=True)
+    assert _FakeGemma4Attn(
+        16, 256, cache_config=types.SimpleNamespace(cache_dtype="giga_4b4b")
+    ).seen_dt == "auto"
+
+    # 5. No model_config (None) + explicit use_mm_prefix=True -> downgrades to auto
+    cur_mc_box[0] = None
+    assert _FakeGemma4Attn(
+        16, 256, cache_config=types.SimpleNamespace(cache_dtype="giga_4b4b"), use_mm_prefix=True
+    ).seen_dt == "auto"
+
+
