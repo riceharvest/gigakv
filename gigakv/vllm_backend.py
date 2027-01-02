@@ -557,20 +557,20 @@ class ManifoldNestedDemotionController:
                 row_skeys[r_m] = ek
                 claimed_keys.add(ek)
 
-            blk0_counts: Dict[int, int] = {}
-            for _, pids in rows:
-                b0 = pids[0]
-                blk0_counts[b0] = blk0_counts.get(b0, 0) + 1
+            all_blk0s = {pids[0] for _, pids in rows}
             for r, pids in unmatched_rows:
                 if r in row_skeys:
                     continue
                 blk0 = pids[0]
-                if (
-                    blk0_counts.get(blk0, 0) == 1
-                    and blk0 not in claimed_keys
-                    and blk0 not in self._active_seq_pages
-                ):
+                if blk0 not in claimed_keys:
                     skey_new: Any = blk0
+                elif (
+                    r in self._seq_turn_starts
+                    and r not in claimed_keys
+                    and r not in all_blk0s
+                    and r not in self._active_seq_pages
+                ):
+                    skey_new = r
                 else:
                     while (
                         self._next_anon_skey in claimed_keys
