@@ -683,9 +683,16 @@ def clear_device_caches(device: Optional[torch.device] = None) -> None:
                 _DB_CARRIER_POW_CACHE.pop(ck, None)
 
 
+def _reset_caches_after_fork() -> None:
+    """Re-initialize RLock in child process before clearing caches to avoid fork deadlock (#337 P1-5)."""
+    global _S4D_SHAPES_LOCK
+    _S4D_SHAPES_LOCK = threading.RLock()
+    clear_device_caches()
+
+
 if hasattr(os, "register_at_fork"):
     try:
-        os.register_at_fork(after_in_child=clear_device_caches)
+        os.register_at_fork(after_in_child=_reset_caches_after_fork)
     except Exception:
         pass
 

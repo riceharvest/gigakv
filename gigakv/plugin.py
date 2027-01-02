@@ -193,10 +193,22 @@ def _warn_unknown_env_vars(environ: Optional[Mapping[str, str]] = None) -> List[
     return unknown
 
 
+def _parse_bool_env(*names: str, default: bool = False) -> bool:
+    for nm in names:
+        raw = os.environ.get(nm)
+        if raw is not None and raw.strip() != "":
+            val = raw.strip().lower()
+            if val in ("1", "true", "yes", "on"):
+                return True
+            if val in ("0", "false", "no", "off"):
+                return False
+    return bool(default)
+
+
 def gigakv_wire_fingerprint(vllm_config: Any = None) -> str:
-    """Deterministic wire-format fingerprint covering preset, rotation basis, codebook,
-    and encoding options so NIXL/Mooncake PD-disaggregation never pairs incompatible
-    Prefill and Decode workers (#210 P0-5).
+    """Deterministic wire-format fingerprint covering preset, canonical runtime
+    rotation basis, codebook, and encoding options so NIXL/Mooncake PD-disaggregation
+    never pairs incompatible Prefill and Decode workers (#210 P0-5, #340 P1-3).
     """
     cache_cfg = getattr(vllm_config, "cache_config", None) if vllm_config is not None else None
     raw_dt = getattr(cache_cfg, "cache_dtype", "") if cache_cfg is not None else ""
@@ -205,16 +217,44 @@ def gigakv_wire_fingerprint(vllm_config: Any = None) -> str:
         _g_equiv = "giga_" + canon_dt[len("manifold_") :]
         if _g_equiv in PRESETS:
             canon_dt = _g_equiv
+
+    # Hash canonical runtime booleans rather than raw alias env strings (#340 P1-3)
+    try:
+        from gigakv import vllm_ops as _vops
+
+        rht2_on = bool(_vops.is_rht2_enabled())
+        dual_band_on = bool(_vops.is_dual_band_dc_enabled())
+        skip_l0_on = bool(_vops.compute_safe_l0_skip_config(is_hybrid=False)[0])
+        fp8_5b_on = bool(getattr(_vops, "_is_5b_fp8_mma_enabled", lambda: False)())
+        v_proj_exact_on = (
+            bool(_vops.get_manifold_preset(canon_dt).v_use_proj_exact)
+            if canon_dt in PRESETS
+            else _parse_bool_env("GIGAKV_V_PROJ_EXACT", default=False)
+        )
+    except Exception:  # noqa: BLE001
+        rot_raw = os.environ.get("VLLM_MANIFOLD_ROTATION", "").strip().lower()
+        if rot_raw in ("rht2", "fwht", "hadamard"):
+            rht2_on = True
+        elif rot_raw in ("haar", "qr", "ortho"):
+            rht2_on = False
+        else:
+            rht2_on = _parse_bool_env("GIGAKV_RHT2", "VLLM_MANIFOLD_RHT2", default=False)
+        dual_band_on = _parse_bool_env("VLLM_MANIFOLD_DUAL_BAND_DC", default=False)
+        skip_l0_on = _parse_bool_env("MANIFOLD_KV_SKIP_L0_KEYS", "VLLM_MANIFOLD_SKIP_L0_KEYS", default=False)
+        fp8_5b_on = _parse_bool_env("GIGAKV_5B_FP8_MMA", default=False)
+        v_proj_exact_on = _parse_bool_env("GIGAKV_V_PROJ_EXACT", default=False)
+
+    cb2_raw = os.environ.get("GIGAKV_2B_CODEBOOK", "dp2").strip().lower()
+    cb4_raw = os.environ.get("GIGAKV_4B_CODEBOOK", "dp4").strip().lower()
     factors = {
         "preset": canon_dt,
-        "rht2": os.environ.get("VLLM_MANIFOLD_RHT2", os.environ.get("GIGAKV_RHT2", "0")).strip().lower(),
-        "rotation": os.environ.get("VLLM_MANIFOLD_ROTATION", "").strip().lower(),
-        "cb2": os.environ.get("GIGAKV_2B_CODEBOOK", "dp2").strip().lower(),
-        "cb4": os.environ.get("GIGAKV_4B_CODEBOOK", "dp4").strip().lower(),
-        "fp8_5b": os.environ.get("GIGAKV_5B_FP8_MMA", "0").strip().lower(),
-        "v_proj_exact": os.environ.get("GIGAKV_V_PROJ_EXACT", "0").strip().lower(),
-        "dual_band": os.environ.get("VLLM_MANIFOLD_DUAL_BAND_DC", "0").strip().lower(),
-        "skip_l0": os.environ.get("MANIFOLD_KV_SKIP_L0_KEYS", os.environ.get("VLLM_MANIFOLD_SKIP_L0_KEYS", "0")).strip().lower(),
+        "rht2": "1" if rht2_on else "0",
+        "cb2": "lm2" if cb2_raw in ("lm", "lm2", "lloyd_max") else "dp2",
+        "cb4": "lm4" if cb4_raw in ("lm", "lm4", "lloyd_max") else "dp4",
+        "fp8_5b": "1" if fp8_5b_on else "0",
+        "v_proj_exact": "1" if v_proj_exact_on else "0",
+        "dual_band": "1" if dual_band_on else "0",
+        "skip_l0": "1" if skip_l0_on else "0",
         "block_size": int(getattr(cache_cfg, "block_size", 0) or 0) if cache_cfg is not None else 0,
     }
     payload = "|".join(f"{k}={v}" for k, v in sorted(factors.items()))
@@ -243,7 +283,7 @@ PROFILES: Mapping[str, Mapping[str, Any]] = {
     "agent-parallel-longctx": {
         "description": (
             "Parallel long-context (64K-900K, 100+ turns) agentic stack: "
-            "manifold_4b_s4d2b + P=16 APC Anchor-Pages + Value-Coherence + "
+            "manifold_4b_s4d2b + P=16 APC Anchor-Pages + "
             "hybrid-safe L0 key skip + FP64-reanchored Dual-Band DC + "
             "automatic KV-pressure Nested Demotion (K4V4->K4V2->K2V2)."
         ),
@@ -252,7 +292,6 @@ PROFILES: Mapping[str, Mapping[str, Any]] = {
             "GIGAKV_DTYPE": "manifold_4b_s4d2b",
             "MANIFOLD_KV": "manifold_4b_s4d2b",
             "VLLM_MANIFOLD_ANCHOR_PAGE_16": "1",
-            "VLLM_MANIFOLD_VALUE_COHERENCE": "1",
             "MANIFOLD_KV_SKIP_L0_KEYS": "1",
             "VLLM_MANIFOLD_DUAL_BAND_DC": "1",
             "VLLM_MANIFOLD_AUTO_DEMOTE": "1",
@@ -792,8 +831,12 @@ def _call_hook(
 
 def _fallback_str_dtype_map(custom_dtypes: Sequence[str]) -> Tuple[str, List[str]]:
     """Teach vLLM's `STR_DTYPE_TO_TORCH_DTYPE`, `KV_CACHE_DTYPES`, and
-    `QUANTIZED_KV_CACHE_DTYPES` (#268 P0-3) the GigaKV / ManifoldKV names.
+    `QUANTIZED_KV_CACHE_DTYPES` (#268 P0-3) the GigaKV / ManifoldKV names
+    (including the `manifold_5b5b` compatibility alias, #338 P1-6).
     """
+    eff_dtypes = list(custom_dtypes)
+    if "manifold_5b5b_fp16" in eff_dtypes and "manifold_5b5b" not in eff_dtypes:
+        eff_dtypes.append("manifold_5b5b")
     patched: List[str] = []
     probe_paths = tuple(_STR_DTYPE_MAP_PATHS) + ("vllm.v1.kv_cache_interface",)
     for mod_path in probe_paths:
@@ -804,26 +847,26 @@ def _fallback_str_dtype_map(custom_dtypes: Sequence[str]) -> Tuple[str, List[str
         touched = False
         table = getattr(mod, "STR_DTYPE_TO_TORCH_DTYPE", None)
         if isinstance(table, dict):
-            for name in custom_dtypes:
+            for name in eff_dtypes:
                 table.setdefault(name, torch.uint8)
             touched = True
         kv_list = getattr(mod, "KV_CACHE_DTYPES", None)
         if isinstance(kv_list, list):
-            for name in custom_dtypes:
+            for name in eff_dtypes:
                 if name not in kv_list:
                     kv_list.append(name)
             touched = True
         q_dtypes = getattr(mod, "QUANTIZED_KV_CACHE_DTYPES", None)
         if isinstance(q_dtypes, set):
-            q_dtypes.update(custom_dtypes)
+            q_dtypes.update(eff_dtypes)
             touched = True
         elif isinstance(q_dtypes, list):
-            for name in custom_dtypes:
+            for name in eff_dtypes:
                 if name not in q_dtypes:
                     q_dtypes.append(name)
             touched = True
         elif isinstance(q_dtypes, tuple):
-            missing = tuple(n for n in custom_dtypes if n not in q_dtypes)
+            missing = tuple(n for n in eff_dtypes if n not in q_dtypes)
             if missing:
                 try:
                     setattr(mod, "QUANTIZED_KV_CACHE_DTYPES", q_dtypes + missing)
@@ -2228,14 +2271,37 @@ def _compute_hybrid_effective_page_size(
     return eff
 
 
-def _make_fixed_page_backend_proxy(mkv_cls: Any, fixed_1tok_bytes: int) -> Any:
+def _make_fixed_page_backend_proxy(
+    mkv_cls: Any,
+    fixed_1tok_bytes: Optional[int] = None,
+    *,
+    kernel_block_multiple: Optional[int] = None,
+) -> Any:
     """Thin subclass of `mkv_cls` whose `customize_spec` reports `fixed_1tok_bytes`
-    (scaled by `spec.block_size`) for quantized `uint8` specs, while returning
-    unquantized `"auto"` skip-layer specs unchanged (#213 P0-3).
+    (scaled by `spec.block_size`) for quantized `uint8` specs (when provided), while
+    returning unquantized `"auto"` skip-layer specs unchanged (#213 P0-3). When
+    `kernel_block_multiple` is set (e.g. `64` for hybrid Mamba/GDN alignment,
+    #338 P1-3), also overrides `get_supported_kernel_block_sizes` to return
+    `[MultipleOf(kernel_block_multiple)]`.
     """
     class _HybridAlignBackendProxy(mkv_cls):  # type: ignore[misc, valid-type]
         @classmethod
+        def get_supported_kernel_block_sizes(cls) -> List[Any]:
+            if kernel_block_multiple is not None and int(kernel_block_multiple) > 0:
+                base = int(kernel_block_multiple)
+                try:
+                    from vllm.v1.attention.backend import MultipleOf
+
+                    return [MultipleOf(base)]
+                except Exception:  # noqa: BLE001
+                    return [types.SimpleNamespace(base=base)]
+            parent_fn = getattr(mkv_cls, "get_supported_kernel_block_sizes", None)
+            return parent_fn() if callable(parent_fn) else []
+
+        @classmethod
         def customize_spec(cls, spec: Any) -> Any:
+            if fixed_1tok_bytes is None:
+                return mkv_cls.customize_spec(spec)
             # Never overwrite unquantized skip-layer ("auto") specs (#213 P0-3)
             spec_dt = getattr(spec, "dtype", None)
             if spec_dt is not None and spec_dt != torch.uint8:
@@ -2361,7 +2427,7 @@ def cleanup_gigakv_runtime_state(
             _LOG.warning("GigaKV: clear_scratch_kv() failed during cleanup: %s", exc)
 
     if clear_device_caches_flag:
-        for _mod_name in ("gigakv.codec", "gigakv.kernels", "gigakv.kernels_hopper"):
+        for _mod_name in ("gigakv.codec", "gigakv.kernels", "gigakv.kernels_hopper", "gigakv.vllm_ops"):
             try:
                 _m = sys.modules.get(_mod_name)
                 _fn = getattr(_m, "clear_device_caches", None) if _m is not None else None
@@ -2421,6 +2487,10 @@ def cleanup_gigakv_runtime_state(
                         kw["zero_gpu_tensors"] = bool(zero_gpu_tensors)
                     if "drop_p16_alias" in sig.parameters:
                         kw["drop_p16_alias"] = bool(drop_p16_alias)
+                    if "clear_device_caches_flag" in sig.parameters:
+                        kw["clear_device_caches_flag"] = bool(clear_device_caches_flag)
+                    if "reset_builders" in sig.parameters:
+                        kw["reset_builders"] = True
                     res = reset_fn(**kw)
                 except TypeError:
                     res = reset_fn(layers_to_clean if layers_to_clean else None)
@@ -2438,7 +2508,7 @@ def cleanup_gigakv_runtime_state(
                 except Exception as exc:  # noqa: BLE001
                     _LOG.warning("GigaKV: unlock_cudagraph_workspaces failed: %s", exc)
 
-            # Always ensure _ACTIVE_BUILDERS local-tail caches are invalidated
+            # Always ensure _ACTIVE_BUILDERS local-tail caches & free lists are restored (#337 P1-4)
             active_blds = getattr(_vab, "_ACTIVE_BUILDERS", None)
             if active_blds is not None:
                 for bld in list(active_blds):
@@ -2446,6 +2516,13 @@ def cleanup_gigakv_runtime_state(
                         cont = getattr(bld, attr, None)
                         if hasattr(cont, "clear"):
                             cont.clear()
+                    cap = int(getattr(bld, "_local_tail_cap", 0) or 0)
+                    if cap > 0 and hasattr(bld, "_local_tail_free"):
+                        bld._local_tail_free = list(range(cap, 0, -1))
+                    if hasattr(bld, "_local_tail_dec_cache_r"):
+                        bld._local_tail_dec_cache_r = 0
+                    if hasattr(bld, "_bp_tail_high_water"):
+                        bld._bp_tail_high_water = 0
                     if hasattr(bld, "_local_tail_dec_cache_key"):
                         bld._local_tail_dec_cache_key = None
                     if hasattr(bld, "_local_tail_dec_prev_sl"):
@@ -2456,7 +2533,7 @@ def cleanup_gigakv_runtime_state(
             _LOG.warning("GigaKV: reset_sidecars_for_cache_reset failed: %s", exc)
 
     if delegated and layers_to_clean:
-        # Also ensure any caller-passed non-registered test/custom layer attrs are clean (#312)
+        # Also ensure any caller-passed non-registered test/custom layer attrs are clean (#312, #334 P0-3)
         for lyr in layers_to_clean:
             if clear_sidecars:
                 if getattr(lyr, "_mkv_dual_band_source", None) in ("block0", "case_b"):
@@ -2464,6 +2541,12 @@ def cleanup_gigakv_runtime_state(
                 sown = getattr(lyr, "_mkv_sink_owner", None)
                 if isinstance(sown, dict):
                     sown.clear()
+            if clear_device_caches_flag:
+                if hasattr(lyr, "_tq_cached"):
+                    lyr._tq_cached = False
+                for _rot_a in ("_tq_PiT", "_mkv_R_k", "_mkv_R_q", "_mkv_ready_sig"):
+                    if hasattr(lyr, _rot_a):
+                        setattr(lyr, _rot_a, None)
             if clear_demote:
                 ctrl_alias = getattr(lyr, "_mkv_nested_ctrl", None)
                 if ctrl_alias is not None:
@@ -2513,6 +2596,14 @@ def cleanup_gigakv_runtime_state(
             if hasattr(lyr, "_mkv_prefill_rot"):
                 lyr._mkv_prefill_rot = None
                 touched = True
+            if clear_device_caches_flag:
+                if hasattr(lyr, "_tq_cached"):
+                    lyr._tq_cached = False
+                    touched = True
+                for _rot_a in ("_tq_PiT", "_mkv_R_k", "_mkv_R_q"):
+                    if hasattr(lyr, _rot_a):
+                        setattr(lyr, _rot_a, None)
+                        touched = True
             if zero_gpu_tensors:
                 b2s = getattr(lyr, "_mkv_blk_to_sink", None)
                 if isinstance(b2s, torch.Tensor):
@@ -2569,20 +2660,46 @@ def _install_block_cow_and_zero_hooks() -> None:
     if wu_mod is not None:
         orig_copy = getattr(wu_mod, "copy_kv_cache_blocks_inplace", None)
         if callable(orig_copy) and not getattr(orig_copy, "_mkv_cow_patched", False):
-            def _mkv_copy_kv_cache_blocks_inplace(src_to_dsts, *args, **kwargs):
-                res = orig_copy(src_to_dsts, *args, **kwargs)
-                try:
-                    _vab = _get_vllm_attn_backend()
+            def _mkv_copy_kv_cache_blocks_inplace(*args, **kwargs):
+                res = orig_copy(*args, **kwargs)
+                # Real vLLM V1 signature: (kv_caches, num_blocks, kv_cache_block_copies)
+                # Keep 1-arg (src_to_dsts,) compatibility for unit tests (#335 P0-4).
+                if "kv_cache_block_copies" in kwargs:
+                    copies_arg = kwargs["kv_cache_block_copies"]
+                elif len(args) >= 3:
+                    copies_arg = args[2]
+                elif "src_to_dsts" in kwargs:
+                    copies_arg = kwargs["src_to_dsts"]
+                elif len(args) == 1:
+                    copies_arg = args[0]
+                else:
+                    copies_arg = None
+                if copies_arg is not None:
+                    try:
+                        _vab = _get_vllm_attn_backend()
 
-                    sync_fn = getattr(_vab, "sync_sidecars_on_block_copy", None)
-                    if callable(sync_fn):
-                        sync_fn(src_to_dsts)
-                except Exception as exc:  # noqa: BLE001
-                    _LOG.warning("GigaKV: sync_sidecars_on_block_copy failed: %s", exc)
+                        sync_fn = getattr(_vab, "sync_sidecars_on_block_copy", None)
+                        if callable(sync_fn):
+                            sync_fn(copies_arg)
+                    except Exception as exc:  # noqa: BLE001
+                        _LOG.warning("GigaKV: sync_sidecars_on_block_copy failed: %s", exc)
                 return res
 
             _mkv_copy_kv_cache_blocks_inplace._mkv_cow_patched = True  # type: ignore[attr-defined]
             wu_mod.copy_kv_cache_blocks_inplace = _mkv_copy_kv_cache_blocks_inplace
+            # Rebind by-value imports on model runners (#335 P0-4)
+            for _rebind_path in (
+                "vllm.v1.worker.gpu.model_runner",
+                "vllm.v1.worker.gpu_model_runner",
+                "vllm.v1.worker.cpu.standalone_model_runner",
+                "vllm.v1.worker.hisparse.worker",
+            ):
+                _rmod = sys.modules.get(_rebind_path)
+                if _rmod is not None and getattr(_rmod, "copy_kv_cache_blocks_inplace", None) is orig_copy:
+                    try:
+                        setattr(_rmod, "copy_kv_cache_blocks_inplace", _mkv_copy_kv_cache_blocks_inplace)
+                    except Exception:  # noqa: BLE001
+                        pass
 
     for zmod_path in (
         "vllm.v1.worker.utils",
@@ -2671,24 +2788,39 @@ def _install_worker_lifecycle_hooks() -> None:
                 m = getattr(runner, "model", None) if runner is not None else None
             return m
 
-        for method_name in ("sleep", "wake_up", "discard", "reset_prefix_cache", "clear_cudagraph_cache", "release_graphs"):
+        for method_name in (
+            "sleep",
+            "wake_up",
+            "discard",
+            "reset_prefix_cache",
+            "clear_cudagraph_cache",
+            "release_graphs",
+            "profile_cudagraph_memory",
+            "_teardown_profiling_state",
+        ):
             orig_m = getattr(cls_obj, method_name, None)
             if not callable(orig_m):
                 continue
 
             def _make_wrap(_orig, _mname):
                 def _wrapped(self, *args, **kwargs):
-                    if _mname in ("clear_cudagraph_cache", "release_graphs"):
-                        res = _orig(self, *args, **kwargs)
+                    if _mname in (
+                        "clear_cudagraph_cache",
+                        "release_graphs",
+                        "profile_cudagraph_memory",
+                        "_teardown_profiling_state",
+                    ):
                         try:
-                            _vab = _get_vllm_attn_backend()
+                            return _orig(self, *args, **kwargs)
+                        finally:
+                            try:
+                                _vab = _get_vllm_attn_backend()
 
-                            unlock_fn = getattr(_vab, "unlock_cudagraph_workspaces", None)
-                            if callable(unlock_fn):
-                                unlock_fn()
-                        except Exception:  # noqa: BLE001
-                            pass
-                        return res
+                                unlock_fn = getattr(_vab, "unlock_cudagraph_workspaces", None)
+                                if callable(unlock_fn):
+                                    unlock_fn()
+                            except Exception:  # noqa: BLE001
+                                pass
                     if _mname == "discard":
                         tags = kwargs.get("tags", args[0] if args else None)
                         kv_discarded = (tags is None) or ("kv_cache" in tags)
@@ -2764,9 +2896,20 @@ def _install_worker_lifecycle_hooks() -> None:
                             if callable(refresher):
                                 refresher(mdl)
                             else:
-                                # Re-absorb R_v in-place if previously absorbed so FULL CG stays valid
+                                # Re-absorb R_v in-place if previously absorbed (even partially, or
+                                # cleared by load_weights right before on_target_weights_replaced,
+                                # #337 P0-3 & #340 P0-1) so FULL CG stays valid.
                                 absorb_fn = getattr(_vops, "absorb_value_rotation_into_model", None)
-                                if callable(absorb_fn) and getattr(mdl, "absorbed_manifold_rv", False):
+                                had_absorbed = bool(
+                                    getattr(mdl, "absorbed_manifold_rv", False)
+                                    or getattr(mdl, "_mkv_rv_absorbed_ever", False)
+                                    or any(
+                                        getattr(m_sub, "_mkv_absorbed_rv", None) is True
+                                        or getattr(m_sub, "_mkv_rv_absorbed_ever", False)
+                                        for _, m_sub in mdl.named_modules()
+                                    )
+                                )
+                                if callable(absorb_fn) and had_absorbed:
                                     try:
                                         absorb_fn(mdl, force_reabsorb=True)
                                     except TypeError:
@@ -2789,6 +2932,47 @@ def _install_worker_lifecycle_hooks() -> None:
 
         try:
             cls_obj._mkv_lifecycle_patched = True
+        except Exception:  # noqa: BLE001
+            pass
+
+    # Hook CudaGraphManager.release_graphs & (Breakable)CUDAGraphWrapper.clear_all_graphs
+    # so profile_cudagraph_memory() & Elastic EP unlock _mkv_cg_locked (#335 P0-2).
+    for cg_mod_path, cg_cls_name, cg_meth in (
+        ("vllm.v1.worker.gpu.cudagraph_utils", "CudaGraphManager", "release_graphs"),
+        ("vllm.v1.worker.gpu.cudagraph_utils", "CUDAGraphWrapper", "clear_all_graphs"),
+        ("vllm.v1.worker.gpu.cudagraph_utils", "BreakableCUDAGraphWrapper", "clear_all_graphs"),
+        ("vllm.compilation.cuda_graph", "CUDAGraphWrapper", "clear_all_graphs"),
+        ("vllm.compilation.cuda_graph", "BreakableCUDAGraphWrapper", "clear_all_graphs"),
+    ):
+        try:
+            cg_mod = importlib.import_module(cg_mod_path)
+            cg_cls = getattr(cg_mod, cg_cls_name, None)
+        except Exception:  # noqa: BLE001
+            continue
+        if cg_cls is None or cg_cls.__dict__.get("_mkv_cg_unlock_patched", False):
+            continue
+        orig_cg_m = getattr(cg_cls, cg_meth, None)
+        if not callable(orig_cg_m):
+            continue
+
+        def _make_cg_unlock(_orig):
+            def _wrapped_cg(*args, **kwargs):
+                try:
+                    return _orig(*args, **kwargs)
+                finally:
+                    try:
+                        _vab = _get_vllm_attn_backend()
+                        unlock_fn = getattr(_vab, "unlock_cudagraph_workspaces", None)
+                        if callable(unlock_fn):
+                            unlock_fn()
+                    except Exception:  # noqa: BLE001
+                        pass
+
+            return _wrapped_cg
+
+        try:
+            setattr(cg_cls, cg_meth, _make_cg_unlock(orig_cg_m))
+            cg_cls._mkv_cg_unlock_patched = True
         except Exception:  # noqa: BLE001
             pass
 
@@ -2823,6 +3007,9 @@ def _install_vllm_backend_and_hooks() -> List[str]:
                 registered_enums[dtype] = enum_cls.register(enum_name, cls_path)
             except Exception as exc:  # noqa: BLE001
                 _LOG.debug("ManifoldKV: skipped backend enum %s (%s)", enum_name, exc)
+    # Alias manifold_5b5b -> MANIFOLD_5B5B_FP16 for routing parity (#338 P1-6)
+    if "manifold_5b5b_fp16" in registered_enums:
+        registered_enums.setdefault("manifold_5b5b", registered_enums["manifold_5b5b_fp16"])
 
     if not registered_enums:
         return notes
@@ -3258,10 +3445,14 @@ def _install_vllm_backend_and_hooks() -> List[str]:
                         eff_a1 = _compute_hybrid_effective_page_size(
                             vllm_config, cache_dtype, mkv_cls, is_mamba_hybrid=True
                         )
-                        if eff_a1 is not None and eff_a1 > 0:
-                            backend_cls = _make_fixed_page_backend_proxy(mkv_cls, eff_a1)
-                        else:
-                            backend_cls = mkv_cls
+                        # Always enforce MultipleOf(64) on hybrid models via proxy
+                        # get_supported_kernel_block_sizes so vLLM never rounds back to
+                        # MultipleOf(16) (80/96/112, #279 P0-5 & #338 P1-3).
+                        backend_cls = _make_fixed_page_backend_proxy(
+                            mkv_cls,
+                            eff_a1 if (eff_a1 is not None and eff_a1 > 0) else None,
+                            kernel_block_multiple=64,
+                        )
                     # Align hybrid block_size up to MultipleOf(64) (>= 64) to avoid
                     # dc_subblock_size dropping to 16/32 (+5..33% bloat, #279 P0-5)
                     cache_cfg = getattr(vllm_config, "cache_config", None)
@@ -3372,6 +3563,9 @@ def _install_vllm_backend_and_hooks() -> List[str]:
         "c_attn",
         "c_proj",
         "out_proj",
+        "query_key_value",
+        ".dense.",
+        "_dense.",
         ".wo.",
         ".wv.",
         "_wo.",
@@ -3605,6 +3799,19 @@ def _install_vllm_backend_and_hooks() -> List[str]:
                 except Exception:  # noqa: BLE001
                     pass
             if n_rv_absorbed > 0:
+                # Persistent marker never cleared by _mkv_invalidating_load_weights so
+                # reload_weights() -> on_target_weights_replaced() always re-absorbs
+                # even after load_weights() clears absorbed_manifold_rv (#340 P0-1).
+                try:
+                    model._mkv_rv_absorbed_ever = True
+                except Exception:  # noqa: BLE001
+                    pass
+                for _, m_sub in target_model.named_modules():
+                    if getattr(m_sub, "_mkv_absorbed_rv", None) is True:
+                        try:
+                            m_sub._mkv_rv_absorbed_ever = True
+                        except Exception:  # noqa: BLE001
+                            pass
                 _LOG.info(
                     "GigaKV plugin absorbed R_v into %d unquantized attention layer(s).",
                     n_rv_absorbed,
@@ -3758,6 +3965,9 @@ def _install_vllm_backend_and_hooks() -> List[str]:
         "minimax_m3",
         "qwen4_exp",
         "step5",
+        "inkling",
+        "inkling2",
+        "flint",
     )
 
     def _is_direct_attn_base_unsup_model(mc: Any) -> bool:

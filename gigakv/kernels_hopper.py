@@ -912,9 +912,16 @@ def clear_device_caches(device: torch.device | None = None) -> None:
                 _CB4_BF16_CACHE.pop(k, None)
 
 
+def _reset_caches_after_fork() -> None:
+    """Re-initialize RLock in child process before clearing caches to avoid fork deadlock (#337 P1-5)."""
+    global _CACHE_LOCK
+    _CACHE_LOCK = threading.RLock()
+    clear_device_caches()
+
+
 if hasattr(os, "register_at_fork"):
     try:
-        os.register_at_fork(after_in_child=clear_device_caches)
+        os.register_at_fork(after_in_child=_reset_caches_after_fork)
     except Exception:
         pass
 
@@ -1176,7 +1183,7 @@ def _decode_manifold_hopper_impl(
     scale: float | None = None,
     num_splits: int | None = None,
     max_seq_len: int | None = None,
-    codebook: str = "dp_e4m3",
+    codebook: str = "lm",
 ) -> torch.Tensor:
     if not HAVE_TRITON:
         raise RuntimeError("Triton is required for Hopper FP8-MMA decode")
@@ -1337,7 +1344,7 @@ def decode_manifold_hopper_fp8mma(
     num_splits: int | None = None,
     *,
     max_seq_len: int | None = None,
-    codebook: str = "dp_e4m3",
+    codebook: str = "lm",
 ) -> torch.Tensor:
     """Hopper sm90 / Ada sm89 / Blackwell sm120 FP8-MMA fused ManifoldKV decode (`2b2b`, `4b2b`, `4b_s4d2b`, `4b4b`)."""
     return _decode_manifold_hopper_impl(
@@ -1359,13 +1366,14 @@ def decode_manifold_e8_hopper_fp8mma(
     num_splits: int | None = None,
     *,
     max_seq_len: int | None = None,
+    codebook: str = "lm",
 ) -> torch.Tensor:
     """FP8-MMA fused ManifoldKV v3 Algebraic E8 Voronoi 2-bit decode (`e8_2b2b`)."""
     return _decode_manifold_hopper_impl(
         q_rot, kv_cache, block_tables, seq_lens, config,
         is_e8_k=(config.k_bits == 2), is_e8_v=(config.v_bits == 2),
         is_s4d_k=False, is_s4d_v=False,
-        scale=scale, num_splits=num_splits, max_seq_len=max_seq_len,
+        scale=scale, num_splits=num_splits, max_seq_len=max_seq_len, codebook=codebook,
     )
 
 
@@ -1379,7 +1387,7 @@ def decode_manifold_s4d_hopper_fp8mma(
     num_splits: int | None = None,
     *,
     max_seq_len: int | None = None,
-    codebook: str = "dp_e4m3",
+    codebook: str = "lm",
 ) -> torch.Tensor:
     """FP8-MMA fused ManifoldKV v4 16-shape SWAR S4D-2b decode (`s4d_2b2b`, `manifold_4b_s4d2b`)."""
     return _decode_manifold_hopper_impl(

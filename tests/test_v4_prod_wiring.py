@@ -1619,7 +1619,7 @@ def test_profile_agent_parallel_longctx_and_serve_cli(monkeypatch, capsys):
     assert info["kv_cache_dtype"] == "manifold_4b_s4d2b"
     assert env_map["MANIFOLD_KV"] == "manifold_4b_s4d2b"
     assert env_map["VLLM_MANIFOLD_ANCHOR_PAGE_16"] == "1"
-    assert env_map["VLLM_MANIFOLD_VALUE_COHERENCE"] == "1"
+    assert "VLLM_MANIFOLD_VALUE_COHERENCE" not in env_map
     assert env_map["MANIFOLD_KV_SKIP_L0_KEYS"] == "1"
     assert env_map["VLLM_MANIFOLD_DUAL_BAND_DC"] == "1"
     assert env_map["VLLM_MANIFOLD_AUTO_DEMOTE"] == "1"

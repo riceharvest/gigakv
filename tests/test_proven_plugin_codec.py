@@ -1095,8 +1095,8 @@ def test_plugin_cleanup_real_backend_registries_and_vmm_sleep_wake(monkeypatch):
     scratch_calls: list[int] = []
 
     fake_vab = types.ModuleType("gigakv.vllm_attn_backend")
-    fake_vab._ACTIVE_LAYERS = {lyr}
-    fake_vab._ACTIVE_BUILDERS = {bld}
+    fake_vab._ACTIVE_LAYERS = [lyr]
+    fake_vab._ACTIVE_BUILDERS = [bld]
     fake_vab.clear_scratch_kv = lambda: scratch_calls.append(1)
 
     def _fake_reset(layers=None, *, zero_gpu_tensors=True, drop_p16_alias=False):
@@ -2250,3 +2250,251 @@ def test_wave4_plugin_proofs(monkeypatch):
     for pname, pspec in plugin.PROFILES.items():
         missing = set(pspec["env"]) - set(plugin.KNOWN_ENV_VARS)
         assert not missing, f"profile {pname} has env vars missing from KNOWN_ENV_VARS: {missing}"
+
+
+def test_wave5_all_plugin_codec_hopper_proofs(monkeypatch):
+    """Wave-5 mechanistic proofs (#334-#341) for kernels_hopper, codec, kernels, and plugin."""
+    import inspect
+    import gigakv as _gigakv_pkg
+    from gigakv import codec, kernels, kernels_hopper, plugin, vllm_ops
+
+    # 1. #338 P0-1: Hopper FP8-MMA decode functions all default to codebook="lm"
+    for fn in (
+        kernels_hopper._decode_manifold_hopper_impl,
+        kernels_hopper.decode_manifold_hopper_fp8mma,
+        kernels_hopper.decode_manifold_e8_hopper_fp8mma,
+        kernels_hopper.decode_manifold_s4d_hopper_fp8mma,
+    ):
+        sig = inspect.signature(fn)
+        assert "codebook" in sig.parameters
+        assert sig.parameters["codebook"].default == "lm", f"{fn.__name__} default codebook != 'lm'"
+
+    # 2. #337 P1-5: _reset_caches_after_fork replaces RLock before clearing caches
+    old_c_lock = codec._CACHE_LOCK
+    codec._reset_caches_after_fork()
+    assert codec._CACHE_LOCK is not old_c_lock
+
+    old_k_lock = kernels._S4D_SHAPES_LOCK
+    kernels._reset_caches_after_fork()
+    assert kernels._S4D_SHAPES_LOCK is not old_k_lock
+
+    old_kh_lock = kernels_hopper._CACHE_LOCK
+    kernels_hopper._reset_caches_after_fork()
+    assert kernels_hopper._CACHE_LOCK is not old_kh_lock
+
+    # 3. #338 P1-5: agent-parallel-longctx no longer sets contradictory VLLM_MANIFOLD_VALUE_COHERENCE
+    env_ap: dict[str, str] = {}
+    info_ap = plugin.apply_profile("agent-parallel-longctx", environ=env_ap)
+    assert "VLLM_MANIFOLD_VALUE_COHERENCE" not in env_ap
+    assert info_ap["kv_cache_dtype"] == "manifold_4b_s4d2b"
+
+    # 4. #334 P0-3 & #337 P1-4: cleanup clears gigakv.vllm_ops caches, invalidates _tq_cached,
+    #    and restores _local_tail_free / _local_tail_dec_cache_r / _bp_tail_high_water
+    ops_cleared: list[int] = []
+    monkeypatch.setattr(vllm_ops, "clear_device_caches", lambda *a, **kw: ops_cleared.append(1))
+    lyr = types.SimpleNamespace(
+        _tq_cached=True,
+        _tq_PiT=torch.ones(2),
+        _mkv_R_k=torch.ones(2),
+        _mkv_R_q=torch.ones(2),
+        _mkv_ready_sig=("sig",),
+        _mkv_dual_band_source="block0",
+        _mkv_dual_band_carrier="c",
+    )
+    bld = types.SimpleNamespace(
+        _local_tail_cap=4,
+        _local_tail_free=[],
+        _local_tail_lru={1: 1, 2: 2},
+        _local_tail_owner={1: 10},
+        _local_tail_pending_free=[3],
+        _local_tail_dec_cache_r=7,
+        _bp_tail_high_water=12,
+        _local_tail_dec_cache_key=("k",),
+        _local_tail_dec_prev_sl=[1],
+    )
+    fake_vab = types.ModuleType("gigakv.vllm_attn_backend")
+    fake_vab._ACTIVE_LAYERS = [lyr]
+    fake_vab._ACTIVE_BUILDERS = [bld]
+    fake_vab.reset_sidecars_for_cache_reset = lambda layers=None, **kw: len(layers) if layers else 0
+    unlock_hits: list[int] = []
+    fake_vab.unlock_cudagraph_workspaces = lambda: unlock_hits.append(1)
+    cow_hits: list = []
+    fake_vab.sync_sidecars_on_block_copy = lambda x: cow_hits.append(x)
+    monkeypatch.setitem(sys.modules, "gigakv.vllm_attn_backend", fake_vab)
+    monkeypatch.setattr(_gigakv_pkg, "vllm_attn_backend", fake_vab, raising=False)
+
+    plugin.cleanup_gigakv_runtime_state(
+        model=None, clear_scratch=False, clear_sidecars=True, clear_demote=True,
+        zero_gpu_tensors=False, drop_p16_alias=True, clear_device_caches_flag=True,
+    )
+    assert len(ops_cleared) == 1
+    assert lyr._tq_cached is False and lyr._tq_PiT is None and lyr._mkv_R_k is None and lyr._mkv_R_q is None
+    assert bld._local_tail_free == [4, 3, 2, 1]
+    assert bld._local_tail_dec_cache_r == 0 and bld._bp_tail_high_water == 0
+
+    # 5. #335 P0-2: CudaGraphManager.release_graphs, (Breakable)CUDAGraphWrapper.clear_all_graphs,
+    #    and GPUModelRunner.profile_cudagraph_memory unlock CG workspaces
+    cg_mod = types.ModuleType("vllm.v1.worker.gpu.cudagraph_utils")
+    class _FakeCGMgr:
+        def release_graphs(self):
+            return "released"
+    class _FakeCGWrap:
+        @classmethod
+        def clear_all_graphs(cls):
+            return "cleared"
+    class _FakeBCGWrap:
+        @classmethod
+        def clear_all_graphs(cls):
+            return "bcleared"
+    cg_mod.CudaGraphManager = _FakeCGMgr
+    cg_mod.CUDAGraphWrapper = _FakeCGWrap
+    cg_mod.BreakableCUDAGraphWrapper = _FakeBCGWrap
+    monkeypatch.setitem(sys.modules, "vllm.v1.worker.gpu.cudagraph_utils", cg_mod)
+
+    mr_mod = types.ModuleType("vllm.v1.worker.gpu.model_runner")
+    reabsorb_calls: list[int] = []
+    class _FakeMR:
+        def __init__(self, model=None):
+            self.model = model
+        def profile_cudagraph_memory(self):
+            return 1024
+        def _teardown_profiling_state(self):
+            return None
+        def on_target_weights_replaced(self):
+            return "replaced"
+    mr_mod.GPUModelRunner = _FakeMR
+
+    # Also test #335 P0-4 by-value rebind of copy_kv_cache_blocks_inplace on gpu.model_runner
+    wu_mod = types.ModuleType("vllm.v1.worker.utils")
+    def _orig_copy(kv_caches, num_blocks, kv_cache_block_copies):
+        return len(kv_cache_block_copies)
+    wu_mod.copy_kv_cache_blocks_inplace = _orig_copy
+    mr_mod.copy_kv_cache_blocks_inplace = _orig_copy  # imported by value BEFORE hook!
+    monkeypatch.setitem(sys.modules, "vllm.v1.worker.utils", wu_mod)
+    monkeypatch.setitem(sys.modules, "vllm.v1.worker.gpu.model_runner", mr_mod)
+
+    plugin._install_worker_lifecycle_hooks()
+    plugin._install_block_cow_and_zero_hooks()
+
+    unlock_hits.clear()
+    _FakeCGMgr().release_graphs()
+    _FakeCGWrap.clear_all_graphs()
+    _FakeBCGWrap.clear_all_graphs()
+    _FakeMR().profile_cudagraph_memory()
+    _FakeMR()._teardown_profiling_state()
+    assert len(unlock_hits) == 5
+
+    # 3-arg real vLLM V1 call via mr_mod by-value binding forwards arg 2 (copies), NOT kv_caches
+    fake_copies = [(0, 5), (1, 6)]
+    assert mr_mod.copy_kv_cache_blocks_inplace([torch.zeros(1)], 2, fake_copies) == 2
+    assert cow_hits == [fake_copies]
+
+    # 6. #337 P0-3 & #340 P0-1: reload_weights clears _mkv_absorbed_rv but keeps _mkv_rv_absorbed_ever,
+    #    so on_target_weights_replaced() re-absorbs even when absorbed_manifold_rv is False!
+    class _ToyAbsModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.absorbed_manifold_rv = False
+            self._mkv_rv_absorbed_ever = True
+            self.self_attn = torch.nn.Module()
+            self.self_attn._mkv_absorbed_rv = False
+            self.self_attn._mkv_rv_absorbed_ever = True
+    monkeypatch.setattr(vllm_ops, "refresh_weight_derived_state", None, raising=False)
+    monkeypatch.setattr(
+        vllm_ops, "absorb_value_rotation_into_model",
+        lambda m, force_reabsorb=False: (reabsorb_calls.append(1 if force_reabsorb else 0) or 1),
+    )
+    _FakeMR(model=_ToyAbsModel()).on_target_weights_replaced()
+    assert reabsorb_calls == [1]
+
+    # 7. #338 P1-3: _make_fixed_page_backend_proxy(..., kernel_block_multiple=64) keeps block_size % 64 == 0
+    class _FakeBaseBackend:
+        @classmethod
+        def get_supported_kernel_block_sizes(cls):
+            return [types.SimpleNamespace(base=16)]
+        @classmethod
+        def customize_spec(cls, spec):
+            return spec
+    proxy64 = plugin._make_fixed_page_backend_proxy(_FakeBaseBackend, None, kernel_block_multiple=64)
+    kbs = proxy64.get_supported_kernel_block_sizes()
+    assert len(kbs) == 1 and int(getattr(kbs[0], "base", 0)) == 64
+
+    # 8. #340 P1-3: gigakv_wire_fingerprint hashes canonical rotation boolean (rht2 == fwht)
+    vcfg_fp = types.SimpleNamespace(cache_config=types.SimpleNamespace(cache_dtype="giga_5b5b", block_size=64))
+    monkeypatch.setenv("VLLM_MANIFOLD_ROTATION", "rht2")
+    fp_rht2 = plugin.gigakv_wire_fingerprint(vcfg_fp)
+    monkeypatch.setenv("VLLM_MANIFOLD_ROTATION", "fwht")
+    fp_fwht = plugin.gigakv_wire_fingerprint(vcfg_fp)
+    monkeypatch.setenv("VLLM_MANIFOLD_ROTATION", "haar")
+    fp_haar = plugin.gigakv_wire_fingerprint(vcfg_fp)
+    assert fp_rht2 == fp_fwht and fp_rht2 != fp_haar
+
+    # 9. #338 P1-4, #338 P1-6, #340 P1-4: query_key_value/.dense. invalidation, inkling/flint pre-downgrade, manifold_5b5b alias
+    tbl_mod = types.ModuleType("vllm.utils.torch_utils")
+    tbl_mod.STR_DTYPE_TO_TORCH_DTYPE = {}
+    monkeypatch.setitem(sys.modules, "vllm.utils.torch_utils", tbl_mod)
+    plugin._fallback_str_dtype_map(["manifold_5b5b_fp16"])
+    assert "manifold_5b5b" in tbl_mod.STR_DTYPE_TO_TORCH_DTYPE
+
+    # Verify inkling / flint pre-downgrade and query_key_value / dense load_weights invalidation via get_model_loader
+    reg_mod = types.ModuleType("vllm.v1.attention.backends.registry")
+    class _FakeEnumW5:
+        @classmethod
+        def register(cls, name, path):
+            obj = types.SimpleNamespace(name=name, get_path=lambda p=path: p)
+            setattr(cls, name, obj)
+            return obj
+    reg_mod.AttentionBackendEnum = _FakeEnumW5
+    monkeypatch.setitem(sys.modules, "vllm.v1.attention.backends.registry", reg_mod)
+    ml_pkg = types.ModuleType("vllm.model_executor.model_loader")
+    class _NeoXAttn(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.attn = torch.nn.Module()
+            self.attn.kv_cache_dtype = "giga_5b5b"
+            self._mkv_absorbed_rv = True
+            self.attn._mkv_absorbed_rv = True
+    class _NeoXModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layer0 = _NeoXAttn()
+            self.layer1 = _NeoXAttn()
+            self.absorbed_manifold_rv = False
+        def load_weights(self, names):
+            return set(names)
+    class _W5Loader:
+        def load_model(self, vllm_config, model_config):
+            self.seen_dt = vllm_config.cache_config.cache_dtype
+            return _NeoXModel()
+    ml_pkg.get_model_loader = lambda *_a, **_kw: _W5Loader()
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.model_loader", ml_pkg)
+    monkeypatch.setenv("GIGAKV_AUTO_ABSORB_RV", "1")
+    monkeypatch.setattr(vllm_ops, "attach_manifold_qk_norm_weights", lambda m: 0)
+    monkeypatch.setattr(vllm_ops, "attach_manifold_dual_band_carriers", lambda m, **kw: 0)
+    def _fake_absorb(m):
+        m.absorbed_manifold_rv = True
+        return 2
+    monkeypatch.setattr(vllm_ops, "absorb_value_rotation_into_model", _fake_absorb)
+    plugin._install_vllm_backend_and_hooks()
+    ldr = ml_pkg.get_model_loader()
+    for arch_tok in ("inkling", "inkling2", "flint"):
+        acfg = types.SimpleNamespace(
+            cache_config=types.SimpleNamespace(cache_dtype="giga_5b5b", block_size=64),
+            model_config=types.SimpleNamespace(use_mla=False, hf_config=types.SimpleNamespace(model_type=arch_tok)),
+            speculative_config=None, lora_config=None, kv_transfer_config=None,
+        )
+        ldr.load_model(acfg, acfg.model_config)
+        assert ldr.seen_dt == "auto", f"{arch_tok} not pre-downgraded to auto"
+    ok_cfg = types.SimpleNamespace(
+        cache_config=types.SimpleNamespace(cache_dtype="giga_5b5b", block_size=64),
+        model_config=types.SimpleNamespace(use_mla=False, hf_config=types.SimpleNamespace(model_type="gpt_neox")),
+        speculative_config=None, lora_config=None, kv_transfer_config=None,
+    )
+    m_nx = ldr.load_model(ok_cfg, ok_cfg.model_config)
+    assert getattr(m_nx, "_mkv_rv_absorbed_ever", False) is True
+    m_nx.load_weights(["layer0.query_key_value.weight"])
+    assert m_nx.layer0._mkv_absorbed_rv is False and m_nx.layer0.attn._mkv_absorbed_rv is False
+    assert m_nx.layer1._mkv_absorbed_rv is True  # untouched layer stays absorbed!
+    m_nx.load_weights(["layer1.dense.weight"])
+    assert m_nx.layer1._mkv_absorbed_rv is False and m_nx.layer1.attn._mkv_absorbed_rv is False
+    assert getattr(m_nx, "_mkv_rv_absorbed_ever", False) is True  # persistent marker survives!
