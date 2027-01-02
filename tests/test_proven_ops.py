@@ -1415,7 +1415,7 @@ def test_w5_3_refresh_weight_derived_state_and_no_weights_pool_rht_cache():
     assert res["dual_band_refreshed"] >= 1
     assert res["layers_invalidated"] >= 2
     assert model.layer0.attn._mkv_ready_sig is None
-    assert model.layer0.attn._tq_cached is False
+    assert not hasattr(model.layer0.attn, "_tq_cached")
     # Weights must match the exact seed=4242 RHT rotation
     rel_v = (model.layer0.v_proj.weight.float() - v0_rot_ref.float()).norm() / v0_rot_ref.float().norm().clamp_min(1e-6)
     rel_o = (model.layer0.o_proj.weight.float() - o0_rot_ref.float()).norm() / o0_rot_ref.float().norm().clamp_min(1e-6)
@@ -1578,3 +1578,401 @@ def test_w5_8_env_vars_and_manifold_5b5b_alias(monkeypatch):
     monkeypatch.setenv("GIGAKV_V_PROJ_EXACT", "0")
     p_no = vo.get_manifold_preset("giga_4b4b")
     assert p_no.v_use_proj_exact is False
+
+
+# ---------------------------------------------------------------------------
+# Wave 6 (#367, #368, #369, #370, #372): refresh_weight_derived_state,
+# _get_cb_bf16 prewarm, and _unpack_side_to_bf16 native-dtype anchor_dc_slab
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("dev_str", ["cpu"] + (["cuda"] if HAS_TRITON_CUDA else []))
+def test_w6_1_refresh_weight_derived_state_tq_delattr_p16_inplace_dual_band_and_case_b(
+    dev_str: str,
+):
+    """#367/#368/#369/#370/#372 P0/P1:
+    1) refresh_weight_derived_state deletes `_tq_cached` (`not hasattr`) instead of setting False.
+    2) attach_manifold_dual_band_carriers persists `_mkv_dual_band_block_size` &
+       `_mkv_dual_band_max_fast_pairs`, and refresh_weight_derived_state forwards them
+       (preserving P=16 M_fast=11 on Qwen2.5 rope_theta=1e6 instead of shifting to M_fast=16).
+    3) Matching-shape Case-A carrier refresh updates `c_fast`, `active_mask`, `_dev_cache`,
+       and live `_DUAL_BAND_QAB_CACHE` `(c_re_q, c_im_q)` GPU buffers in-place via `.copy_()`
+       so captured FULL CUDA Graphs stay pointer-valid and reflect new post-RLHF biases.
+    4) Stale Case-B (`_mkv_dual_band_source == 'block0'`) carriers are cleared on reload.
+    """
+    dev = torch.device(dev_str)
+    D, Hq, Hk = 128, 8, 2
+    rope_theta = 1_000_000.0
+    scale = D**-0.5
+
+    class _FakeRotary(nn.Module):
+        def __init__(self, base: float, rot_dim: int):
+            super().__init__()
+            self.base = float(base)
+            self.rotary_dim = int(rot_dim)
+            self.is_neox_style = True
+
+    class _CaseALayer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.head_dim = D
+            self.num_heads = Hq
+            self.num_kv_heads = Hk
+            self.k_proj = nn.Linear(D, Hk * D, bias=True, device=dev, dtype=torch.float32)
+            self.rotary_emb = _FakeRotary(rope_theta, D)
+            self._tq_cached = True
+            self._mkv_ready_sig = ("pre_reload",)
+
+    class _CaseBLayer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.head_dim = D
+            self.num_heads = Hq
+            self.num_kv_heads = Hk
+            self.k_proj = nn.Linear(D, Hk * D, bias=False, device=dev, dtype=torch.float32)
+            self.k_norm = nn.LayerNorm(D, device=dev)
+            self.rotary_emb = _FakeRotary(rope_theta, D)
+            self._tq_cached = True
+            self._mkv_ready_sig = ("pre_reload",)
+
+    class _MiniModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = SimpleNamespace(
+                head_dim=D,
+                num_attention_heads=Hq,
+                num_key_value_heads=Hk,
+                rope_theta=rope_theta,
+            )
+            self.l0 = _CaseALayer()
+            self.l1 = _CaseBLayer()
+
+    torch.manual_seed(123)
+    model = _MiniModel()
+    with torch.no_grad():
+        model.l0.k_proj.bias.copy_(torch.randn(Hk * D, device=dev) * 2.0 + 1.0)
+
+    n_att = vo.attach_manifold_dual_band_carriers(
+        model, block_size=16, max_fast_pairs=12, attach_carrier=True
+    )
+    assert n_att == 1
+    assert getattr(model, "_mkv_dual_band_block_size", None) == 16
+    assert getattr(model, "_mkv_dual_band_max_fast_pairs", None) == 12
+
+    c0 = model.l0._mkv_dual_band_carrier
+    assert c0 is not None
+    assert model.l0._mkv_dual_band_source == "bias"
+    # P=16 with rope_theta=1e6, D=128 selects M_fast=11 (< 12 cap; P=64 would shift to 12/16)
+    m_fast_p16 = c0.num_fast_pairs
+    assert m_fast_p16 == 11, f"expected M_fast=11 for P=16 rope_theta=1e6, got {m_fast_p16}"
+
+    # Attach a stale Case-B ("block0") carrier on l1
+    from gigakv.codec import DualBandCarrier
+
+    stale_b = DualBandCarrier(
+        c_fast=torch.ones((Hk, m_fast_p16, 2), device=dev, dtype=torch.float16),
+        fast_pair_indices=c0.fast_pair_indices.clone(),
+        omega_fast=c0.omega_fast.clone(),
+        active_mask=torch.ones((Hk,), device=dev, dtype=torch.bool),
+        rotary_dim=D,
+        is_neox_style=True,
+    )
+    model.l1._mkv_dual_band_carrier = stale_b
+    model.l1._mkv_dual_band_source = "block0"
+
+    # Prewarm both _DUAL_BAND_QAB_CACHE and DualBandCarrier._dev_cache + _mkv_any_active
+    assert vo._is_dual_band_active(c0) is True
+    vo.prewarm_dual_band_carrier(c0, dev, Hq)
+    dev_cf_before, _, _, _ = c0.get_device_tensors(dev)
+
+    orig_carrier_id = id(c0)
+    orig_cf_ptr = c0.c_fast.data_ptr()
+    orig_am_ptr = c0.active_mask.data_ptr()
+    orig_dev_cf_ptr = dev_cf_before.data_ptr()
+
+    key_before = (
+        id(c0),
+        str(vo._canon_device(dev)),
+        Hq,
+        int(c0.c_fast._version),
+        int(c0.active_mask._version),
+    )
+    assert key_before in vo._DUAL_BAND_QAB_CACHE
+    _, cre_before, cim_before, _, _ = vo._DUAL_BAND_QAB_CACHE[key_before]
+    orig_cre_ptr = cre_before.data_ptr()
+    orig_cim_ptr = cim_before.data_ptr()
+
+    # On CUDA, capture a live CUDA graph using `_prepare_dual_band_q_ab` before RLHF reload
+    q_static = torch.randn((2, Hq, D), device=dev, dtype=torch.bfloat16)
+    cg = None
+    cg_a = cg_b = None
+    ab_before_a = None
+    if dev.type == "cuda":
+        # Warmup once before capture
+        _wa, _wb, _ = vo._prepare_dual_band_q_ab(q_static, c0, scale)
+        ab_before_a = _wa.clone()
+        cg = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(cg):
+            cg_a, cg_b, _ = vo._prepare_dual_band_q_ab(q_static, c0, scale)
+        torch.cuda.synchronize()
+
+    # Simulate RLHF in-place weight reload under inference_mode:
+    # head 0 gets a brand-new bias; head 1 bias becomes exact 0 (active_mask True -> False)
+    with torch.no_grad():
+        new_bias = torch.randn(Hk, D, device=dev) * 3.0 - 2.5
+        new_bias[1].zero_()
+        model.l0.k_proj.bias.copy_(new_bias.reshape(-1))
+
+    with torch.inference_mode():
+        stats = vo.refresh_weight_derived_state(model)
+
+    assert stats["dual_band_refreshed"] == 1
+    assert stats["layers_invalidated"] >= 2
+    # 1. `_tq_cached` MUST be deleted (not set to False)
+    assert not hasattr(model.l0, "_tq_cached")
+    assert not hasattr(model.l1, "_tq_cached")
+    assert model.l0._mkv_ready_sig is None
+    assert model.l1._mkv_ready_sig is None
+    # 4. Stale Case-B carrier cleared
+    assert model.l1._mkv_dual_band_carrier is None
+    assert model.l1._mkv_dual_band_source is None
+    # 2. P=16 block_size preserved (M_fast stayed 11, did NOT shift to 16)
+    c0_after = model.l0._mkv_dual_band_carrier
+    assert c0_after is c0 and id(c0_after) == orig_carrier_id
+    assert c0_after.num_fast_pairs == m_fast_p16
+    # 3. Strict in-place pointer stability across carrier, _dev_cache, and _DUAL_BAND_QAB_CACHE
+    assert c0_after.c_fast.data_ptr() == orig_cf_ptr
+    assert c0_after.active_mask.data_ptr() == orig_am_ptr
+    assert bool(c0_after.active_mask[0].item()) is True
+    assert bool(c0_after.active_mask[1].item()) is False
+
+    dev_cf_after, _, _, _ = c0_after.get_device_tensors(dev)
+    assert dev_cf_after.data_ptr() == orig_dev_cf_ptr
+    assert dev_cf_after[1].abs().max().item() == 0.0
+
+    key_after = (
+        id(c0_after),
+        str(vo._canon_device(dev)),
+        Hq,
+        int(c0_after.c_fast._version),
+        int(c0_after.active_mask._version),
+    )
+    assert key_after in vo._DUAL_BAND_QAB_CACHE
+    assert key_before not in vo._DUAL_BAND_QAB_CACHE
+    _, cre_after, cim_after, _, _ = vo._DUAL_BAND_QAB_CACHE[key_after]
+    assert cre_after.data_ptr() == orig_cre_ptr
+    assert cim_after.data_ptr() == orig_cim_ptr
+    # Head 1 (KV head 1 -> Q heads 4..7) must be zeroed in-place in GPU QAB buffers
+    assert cre_after[Hq // 2 :].abs().max().item() == 0.0
+    assert cim_after[Hq // 2 :].abs().max().item() == 0.0
+
+    # Replay the pre-RLHF CUDA Graph without recapturing: must match fresh eager output!
+    if cg is not None:
+        cg.replay()
+        torch.cuda.synchronize()
+        eager_a, eager_b, _ = vo._prepare_dual_band_q_ab(q_static, c0_after, scale)
+        assert cg_a is not None and cg_b is not None and ab_before_a is not None
+        assert torch.allclose(cg_a, eager_a, atol=1e-5, rtol=1e-5)
+        assert torch.allclose(cg_b, eager_b, atol=1e-5, rtol=1e-5)
+        assert not torch.allclose(cg_a, ab_before_a, atol=1e-3)
+        assert cg_a[:, Hq // 2 :].abs().max().item() == 0.0
+        assert cg_b[:, Hq // 2 :].abs().max().item() == 0.0
+
+    # Adversarial flip: zero ALL heads -> _is_dual_band_active flips False, then back True
+    with torch.no_grad():
+        model.l0.k_proj.bias.zero_()
+    vo.refresh_weight_derived_state(model)
+    assert vo._is_dual_band_active(c0_after) is False
+    assert cre_after.abs().max().item() == 0.0
+    assert cim_after.abs().max().item() == 0.0
+    with torch.no_grad():
+        model.l0.k_proj.bias.fill_(1.5)
+    vo.refresh_weight_derived_state(model)
+    assert vo._is_dual_band_active(c0_after) is True
+    assert cre_after.abs().max().item() > 0.5
+
+
+@pytest.mark.parametrize("preset_name", ["giga_4b4b", "giga_5b5b"])
+def test_w6_2_prewarm_cb_bf16_and_cg_capture_zero_miss(monkeypatch, preset_name: str):
+    """#368/#369/#372 P1: prewarm_manifold_device_caches must populate `_CB_BF16_CACHE`
+    for 4b/5b presets on non-XPU BF16-capable devices so FULL CUDA Graph capture hits
+    the cache with zero per-layer f32->bf16 cast baked into captured decode graphs."""
+    preset = vo.get_manifold_preset(preset_name)
+    bits = preset.k_bits
+
+    # CPU/mock check: BF16-capable CUDA populates cache; FP16-only or XPU skips it
+    vo.clear_device_caches()
+    cpu_dev = torch.device("cpu")
+    R_cpu = torch.eye(64, device=cpu_dev, dtype=torch.float32)
+    monkeypatch.setattr(vo, "_default_16bit_dtype", lambda _d: torch.bfloat16)
+    vo.prewarm_manifold_device_caches(cpu_dev, preset, R_cpu)
+    key_cpu = (bits, str(vo._canon_device(cpu_dev)), vo._cb_cache_variant(bits))
+    assert key_cpu in vo._CB_BF16_CACHE
+
+    # Non-BF16 (e.g. sm_70 FP16-only) must NOT populate _CB_BF16_CACHE
+    vo.clear_device_caches()
+    monkeypatch.setattr(vo, "_default_16bit_dtype", lambda _d: torch.float16)
+    vo.prewarm_manifold_device_caches(cpu_dev, preset, R_cpu)
+    assert not vo._CB_BF16_CACHE
+
+    # 2b / S4D presets must NOT populate _CB_BF16_CACHE
+    vo.clear_device_caches()
+    monkeypatch.setattr(vo, "_default_16bit_dtype", lambda _d: torch.bfloat16)
+    vo.prewarm_manifold_device_caches(cpu_dev, vo.get_manifold_preset("giga_s4d_2b2b"), R_cpu)
+    assert not vo._CB_BF16_CACHE
+
+    # Restore real _default_16bit_dtype for GPU CG capture proof
+    monkeypatch.undo()
+    if not HAS_TRITON_CUDA:
+        return
+    dev = torch.device("cuda")
+    if vo._default_16bit_dtype(dev) != torch.bfloat16:
+        return
+
+    vo.clear_device_caches()
+    D, Hq, Hk, bs = 128, 8, 2, 64
+    R = torch.eye(D, device=dev, dtype=torch.float32)
+    vo.prewarm_manifold_device_caches(dev, preset, R, active_dtype=torch.bfloat16)
+    key_gpu = (bits, str(vo._canon_device(dev)), vo._cb_cache_variant(bits))
+    assert key_gpu in vo._CB_BF16_CACHE
+    prewarmed_ptr = vo._CB_BF16_CACHE[key_gpu].data_ptr()
+
+    kv = torch.zeros((2, bs, Hk, vo.slot_size(D, preset, block_size=bs)), device=dev, dtype=torch.uint8)
+    torch.manual_seed(77)
+    k = torch.randn((bs, Hk, D), device=dev, dtype=torch.bfloat16)
+    v = torch.randn((bs, Hk, D), device=dev, dtype=torch.bfloat16)
+    vo.manifold_store(k, v, kv, torch.arange(bs, device=dev, dtype=torch.int64), R, preset, contig_hint=True)
+    q = torch.randn((1, Hq, D), device=dev, dtype=torch.bfloat16)
+    bt = torch.tensor([[0]], device=dev, dtype=torch.int32)
+    sl = torch.tensor([bs], device=dev, dtype=torch.int32)
+
+    # Warmup Triton JIT once outside capture (with cache already warm)
+    eager_out = vo.manifold_paged_decode_attention(q, kv, bt, sl, R, preset, scale=D**-0.5)
+    torch.cuda.synchronize()
+
+    # Fail loudly if _get_cb_bf16 ever suffers a cold miss during CUDA Graph capture
+    def _forbid_cold_bf16_cast(*_args, **_kwargs):
+        raise AssertionError("Cold _CB_BF16_CACHE miss triggered _get_unpack_cb_f32 during CG capture!")
+
+    monkeypatch.setattr(vo, "_get_unpack_cb_f32", _forbid_cold_bf16_cast)
+    cg = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(cg):
+        cg_out = vo.manifold_paged_decode_attention(q, kv, bt, sl, R, preset, scale=D**-0.5)
+    cg.replay()
+    torch.cuda.synchronize()
+    assert vo._CB_BF16_CACHE[key_gpu].data_ptr() == prewarmed_ptr
+    assert torch.allclose(cg_out.float(), eager_out.float(), atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.skipif(not HAS_TRITON_CUDA, reason="requires CUDA + Triton")
+@pytest.mark.parametrize("adc_dtype", [torch.bfloat16, torch.float32, torch.float16])
+@pytest.mark.parametrize("preset_name", ["giga_4b4b", "giga_5b5b", "giga_s4d_2b2b"])
+def test_w6_3_unpack_side_to_bf16_anchor_dc_native_dtypes_gpu_vs_cpu(
+    adc_dtype: torch.dtype, preset_name: str
+):
+    """#372 P1: `_unpack_side_to_bf16` must NOT bitcast typed `anchor_dc_slab` pointers
+    (bfloat16 / float32) to `tl.pointer_type(tl.float16)` when `HAS_ANCHOR_DC=True`, while
+    still casting raw `uint8*` inline DC bytes when `HAS_ANCHOR_DC=False`."""
+    dev = torch.device("cuda")
+    preset = vo.get_manifold_preset(preset_name)
+    D, Hk, P = 128, 2, 16
+    num_blks = 8  # 2 macro-pages (macro_period=4) -> 128 tokens
+    T = num_blks * P
+    ss = vo.anchor_page_slot_size(D, preset, page_size=P)
+    kv_cache = torch.zeros((num_blks, P, Hk, ss), device=dev, dtype=torch.uint8)
+    adc = torch.zeros((num_blks, Hk, 2, D), device=dev, dtype=adc_dtype)
+    R = torch.eye(D, device=dev, dtype=torch.float32)
+
+    torch.manual_seed(99)
+    # Include exact 1.0 DC offset (bf16 0x3F80 -> 1.875 if wrongly bitcast as fp16!)
+    # plus negative/varied per-channel DC across macro-pages
+    k_dc = torch.linspace(-2.0, 2.0, D, device=dev).view(1, 1, D)
+    k_dc[..., :16] = 1.0
+    v_dc = torch.linspace(1.5, -1.5, D, device=dev).view(1, 1, D)
+    v_dc[..., :16] = -1.0
+    k = (k_dc + 0.15 * torch.randn((T, Hk, D), device=dev)).to(torch.bfloat16)
+    v = (v_dc + 0.15 * torch.randn((T, Hk, D), device=dev)).to(torch.bfloat16)
+
+    bt = torch.arange(num_blks, device=dev, dtype=torch.int32)
+    bt_2d = bt.unsqueeze(0)
+    # Populate all 8 P=16 blocks (anchor blocks 0 and 4 finalize adc[0] and adc[4])
+    for t in range(T):
+        vo.manifold_anchor_page_store_batch(
+            k[t : t + 1],
+            v[t : t + 1],
+            kv_cache,
+            torch.tensor([t], device=dev, dtype=torch.int64),
+            None,
+            R,
+            preset,
+            adc,
+            block_table=bt_2d,
+            seq_lens=torch.tensor([t + 1], device=dev, dtype=torch.int32),
+            q_len=1,
+            macro_period=4,
+        )
+    # Verify anchor_dc_slab actually holds non-zero DC in native adc_dtype
+    assert adc[0].abs().max().item() > 0.5
+    assert adc[4].abs().max().item() > 0.5
+
+    # GPU Triton unpack via manifold_unpack_paged_to_bf16 (exercises _unpack_side_to_bf16)
+    k_gpu = torch.empty((T, Hk, D), device=dev, dtype=torch.bfloat16)
+    v_gpu = torch.empty((T, Hk, D), device=dev, dtype=torch.bfloat16)
+    vo.manifold_unpack_paged_to_bf16(
+        kv_cache,
+        bt,
+        T,
+        D,
+        preset,
+        k_gpu,
+        v_gpu,
+        anchor_dc_slab=adc,
+        macro_period=4,
+    )
+
+    # Exact CPU reference unpack via manifold_anchor_page_dequant_slice
+    eye_cpu = torch.eye(D, device="cpu", dtype=torch.float32)
+    k_ref, v_ref = vo.manifold_anchor_page_dequant_slice(
+        kv_cache.cpu(),
+        bt.cpu(),
+        0,
+        T,
+        D,
+        eye_cpu,
+        preset,
+        adc.cpu(),
+        out_dtype=torch.bfloat16,
+        rotated_space=True,
+        macro_period=4,
+    )
+    torch.cuda.synchronize()
+    k_err = (k_gpu.cpu().float() - k_ref.float()).abs().max().item()
+    v_err = (v_gpu.cpu().float() - v_ref.float()).abs().max().item()
+    assert k_err < 2e-2, f"GPU vs CPU anchor-DC K unpack mismatch ({adc_dtype}, {preset_name}): max_abs={k_err}"
+    assert v_err < 2e-2, f"GPU vs CPU anchor-DC V unpack mismatch ({adc_dtype}, {preset_name}): max_abs={v_err}"
+
+    # Also verify HAS_ANCHOR_DC=False (uint8* inline FP16 mu path) still matches CPU ref
+    if adc_dtype == torch.bfloat16 and preset_name == "giga_4b4b":
+        bs64 = 64
+        ss64 = vo.slot_size(D, preset, block_size=bs64)
+        kv64 = torch.zeros((2, bs64, Hk, ss64), device=dev, dtype=torch.uint8)
+        vo.manifold_store(
+            k[:bs64],
+            v[:bs64],
+            kv64,
+            torch.arange(bs64, device=dev, dtype=torch.int64),
+            R,
+            preset,
+            contig_hint=True,
+        )
+        bt64 = torch.tensor([0], device=dev, dtype=torch.int32)
+        k_g64 = torch.empty((bs64, Hk, D), device=dev, dtype=torch.bfloat16)
+        v_g64 = torch.empty((bs64, Hk, D), device=dev, dtype=torch.bfloat16)
+        vo.manifold_unpack_paged_to_bf16(kv64, bt64, bs64, D, preset, k_g64, v_g64)
+        k_r64, v_r64 = vo.manifold_dequant_kv_slice(
+            kv64.cpu(), bt64.cpu(), 0, bs64, D, eye_cpu, preset, out_dtype=torch.bfloat16, rotated_space=True
+        )
+        torch.cuda.synchronize()
+        assert (k_g64.cpu().float() - k_r64.float()).abs().max().item() < 2e-2
+        assert (v_g64.cpu().float() - v_r64.float()).abs().max().item() < 2e-2
+

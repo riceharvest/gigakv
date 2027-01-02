@@ -1649,6 +1649,12 @@ def prewarm_manifold_device_caches(
             _get_unpack_cb_f32(bits, device)
             _get_cb_fp16(bits, device)
             if (
+                bits in (4, 5)
+                and _canon_device(device).type != "xpu"
+                and _default_16bit_dtype(device) == torch.bfloat16
+            ):
+                _get_cb_bf16(bits, device)
+            if (
                 bits in (2, 3, 4) or (bits == 5 and _is_5b_fp8_mma_enabled())
             ) and _supports_fp8_mma(device):
                 _get_cb_fp8(bits, device)
@@ -2590,6 +2596,176 @@ def _extract_rope_params(
     return rot_dim, rope_base, is_neox
 
 
+def _refresh_dual_band_carrier_inplace(
+    old_carrier: object, new_carrier: object
+) -> bool:
+    """Update a matching-shape Case-A `DualBandCarrier` and any cached GPU buffers
+    (`_DUAL_BAND_QAB_CACHE` and `DualBandCarrier._dev_cache`) in-place via `.copy_()`.
+
+    Preserves GPU tensor pointers across RLHF weight reloads while FULL CUDA Graphs
+    remain live. Returns `True` if updated in-place, `False` if shapes/layout differ
+    and the caller must replace the carrier object.
+    """
+    if old_carrier is None or new_carrier is None or old_carrier is new_carrier:
+        return old_carrier is new_carrier and old_carrier is not None
+    old_cf = getattr(old_carrier, "c_fast", None)
+    new_cf = getattr(new_carrier, "c_fast", None)
+    old_am = getattr(old_carrier, "active_mask", None)
+    new_am = getattr(new_carrier, "active_mask", None)
+    old_idx = getattr(old_carrier, "fast_pair_indices", None)
+    new_idx = getattr(new_carrier, "fast_pair_indices", None)
+    old_om = getattr(old_carrier, "omega_fast", None)
+    new_om = getattr(new_carrier, "omega_fast", None)
+    if not (
+        isinstance(old_cf, torch.Tensor)
+        and isinstance(new_cf, torch.Tensor)
+        and isinstance(old_am, torch.Tensor)
+        and isinstance(new_am, torch.Tensor)
+        and isinstance(old_idx, torch.Tensor)
+        and isinstance(new_idx, torch.Tensor)
+        and isinstance(old_om, torch.Tensor)
+        and isinstance(new_om, torch.Tensor)
+    ):
+        return False
+    if (
+        old_cf.shape != new_cf.shape
+        or old_am.shape != new_am.shape
+        or old_idx.shape != new_idx.shape
+        or old_om.shape != new_om.shape
+        or int(getattr(old_carrier, "rotary_dim", -1))
+        != int(getattr(new_carrier, "rotary_dim", -2))
+        or bool(getattr(old_carrier, "is_neox_style", True))
+        != bool(getattr(new_carrier, "is_neox_style", True))
+    ):
+        return False
+    if old_idx.numel() > 0 and not torch.equal(
+        old_idx.detach().cpu(), new_idx.detach().cpu()
+    ):
+        return False
+    if old_om.numel() > 0 and not torch.allclose(
+        old_om.detach().cpu().double(),
+        new_om.detach().cpu().double(),
+        rtol=1e-6,
+        atol=1e-12,
+    ):
+        return False
+
+    with torch.inference_mode(old_cf.is_inference()), torch.no_grad():
+        old_cf.copy_(new_cf.detach().to(device=old_cf.device, dtype=old_cf.dtype))
+    with torch.inference_mode(old_am.is_inference()), torch.no_grad():
+        old_am.copy_(new_am.detach().to(device=old_am.device, dtype=old_am.dtype))
+
+    if hasattr(old_carrier, "_mkv_any_active"):
+        try:
+            delattr(old_carrier, "_mkv_any_active")
+        except Exception:
+            try:
+                object.__setattr__(old_carrier, "_mkv_any_active", None)
+            except Exception:
+                pass
+
+    new_cf_ver = int(getattr(old_cf, "_version", 0))
+    new_mk_ver = int(getattr(old_am, "_version", 0))
+    new_om_ver = int(getattr(old_om, "_version", 0))
+
+    # Update DualBandCarrier._dev_cache (`cf_masked` used by `_strip_dual_band_keys`)
+    # in-place and re-key to bumped tensor versions so CG-captured store pointers stay valid.
+    dev_cache = getattr(old_carrier, "_dev_cache", None)
+    if isinstance(dev_cache, dict) and dev_cache:
+        for dk in list(dev_cache.keys()):
+            d_entry = dev_cache.pop(dk, None)
+            if not (isinstance(d_entry, tuple) and len(d_entry) == 4):
+                continue
+            cf_masked_old, omega_dev, idx_dev, omega_cpu_f64 = d_entry
+            if not isinstance(cf_masked_old, torch.Tensor):
+                continue
+            dev_t = cf_masked_old.device
+            with torch.inference_mode(cf_masked_old.is_inference()), torch.no_grad():
+                cf_d = old_cf.detach().to(device=dev_t, dtype=torch.float32)
+                mk_d = old_am.detach().to(device=dev_t).view(-1, 1, 1)
+                cf_m_new = torch.where(mk_d, cf_d, torch.zeros_like(cf_d)).contiguous()
+                if (
+                    cf_masked_old.shape == cf_m_new.shape
+                    and cf_masked_old.dtype == cf_m_new.dtype
+                ):
+                    cf_masked_old.copy_(cf_m_new)
+                    new_dk = (
+                        (dk[0], new_cf_ver, new_mk_ver, new_om_ver, *dk[4:])
+                        if len(dk) >= 4
+                        else (dk[0], new_cf_ver, new_mk_ver)
+                    )
+                    dev_cache[new_dk] = (
+                        cf_masked_old,
+                        omega_dev,
+                        idx_dev,
+                        omega_cpu_f64,
+                    )
+
+    # Update all live `_DUAL_BAND_QAB_CACHE` `(c_re_q, c_im_q)` GPU buffers in-place
+    # so captured FULL CUDA Graphs stay pointer-valid across RLHF weight reload.
+    cid = id(old_carrier)
+    Hk_c = int(old_cf.shape[0])
+    with _CACHE_LOCK:
+        matching_keys = [
+            k for k in _DUAL_BAND_QAB_CACHE if len(k) >= 5 and k[0] == cid
+        ]
+        for k in matching_keys:
+            entry = _DUAL_BAND_QAB_CACHE.get(k)
+            if entry is None:
+                continue
+            ref, c_re_q, c_im_q, omega_dev, pair_idx_dev = entry
+            is_same = (
+                isinstance(ref, weakref.ReferenceType) and ref() is old_carrier
+            ) or (ref is old_carrier)
+            if not is_same:
+                continue
+            dev_str = k[1]
+            Hq = int(k[2])
+            if Hk_c <= 0 or Hq % Hk_c != 0:
+                _DUAL_BAND_QAB_CACHE.pop(k, None)
+                continue
+            num_kv_groups = Hq // Hk_c
+            dev_t = c_re_q.device
+            with torch.inference_mode(False), torch.no_grad():
+                cf_d = old_cf.detach().to(device=dev_t, dtype=torch.float32)
+                mk_d = old_am.detach().to(device=dev_t).view(-1, 1, 1)
+                cf_d = torch.where(mk_d, cf_d, torch.zeros_like(cf_d))
+                cf_q = cf_d.repeat_interleave(num_kv_groups, dim=0)
+                c_re_new = cf_q[:, :, 0].contiguous()
+                c_im_new = cf_q[:, :, 1].contiguous()
+            if (
+                c_re_q.shape == c_re_new.shape
+                and c_im_q.shape == c_im_new.shape
+                and c_re_q.dtype == c_re_new.dtype
+                and c_im_q.dtype == c_im_new.dtype
+            ):
+                with torch.inference_mode(c_re_q.is_inference()), torch.no_grad():
+                    c_re_q.copy_(c_re_new)
+                with torch.inference_mode(c_im_q.is_inference()), torch.no_grad():
+                    c_im_q.copy_(c_im_new)
+                _DUAL_BAND_QAB_CACHE.pop(k, None)
+                new_k = (cid, dev_str, Hq, new_cf_ver, new_mk_ver)
+                try:
+                    new_ref: object = weakref.ref(
+                        old_carrier,
+                        lambda _r, _k=new_k: _DUAL_BAND_QAB_CACHE.pop(_k, None)
+                        if (_DUAL_BAND_QAB_CACHE.get(_k) or (None,))[0] is _r
+                        else None,
+                    )
+                except TypeError:
+                    new_ref = old_carrier
+                _DUAL_BAND_QAB_CACHE[new_k] = (
+                    new_ref,
+                    c_re_q,
+                    c_im_q,
+                    omega_dev,
+                    pair_idx_dev,
+                )
+            else:
+                _DUAL_BAND_QAB_CACHE.pop(k, None)
+    return True
+
+
 def attach_manifold_dual_band_carriers(
     model: torch.nn.Module,
     *,
@@ -2608,6 +2784,8 @@ def attach_manifold_dual_band_carriers(
     from gigakv.codec import estimate_fast_carrier_from_bias
 
     do_attach = is_dual_band_dc_enabled() if attach_carrier is None else bool(attach_carrier)
+    model._mkv_dual_band_block_size = int(block_size)
+    model._mkv_dual_band_max_fast_pairs = int(max_fast_pairs)
     cfg = _resolve_text_config(model)
     frank_biases = getattr(model, "k_proj_biases", None)
     attached = 0
@@ -2741,17 +2919,34 @@ def attach_manifold_dual_band_carriers(
                 layer_idx += 1
                 continue
             kb_dev = k_bias.detach().reshape(n_kh, D)
-            carrier = estimate_fast_carrier_from_bias(
-                kb_dev,
-                rotary_dim=rot_dim,
-                block_size=block_size,
-                base=rope_base,
-                max_fast_pairs=max_fast_pairs,
-                is_neox_style=is_neox,
-            )
+            with torch.inference_mode(False), torch.no_grad():
+                carrier = estimate_fast_carrier_from_bias(
+                    kb_dev,
+                    rotary_dim=rot_dim,
+                    block_size=block_size,
+                    base=rope_base,
+                    max_fast_pairs=max_fast_pairs,
+                    is_neox_style=is_neox,
+                )
+            refreshed_ids: set[int] = set()
             for t_att in targets:
-                t_att._mkv_dual_band_carrier = carrier
-                t_att._mkv_dual_band_source = "bias"
+                old_c = getattr(t_att, "_mkv_dual_band_carrier", None)
+                old_src = getattr(t_att, "_mkv_dual_band_source", None)
+                can_inplace = (
+                    old_c is not None and old_src not in ("block0", "case_b")
+                )
+                if can_inplace and (
+                    id(old_c) in refreshed_ids
+                    or _refresh_dual_band_carrier_inplace(old_c, carrier)
+                ):
+                    refreshed_ids.add(id(old_c))
+                    t_att._mkv_dual_band_source = "bias"
+                else:
+                    t_att._mkv_dual_band_carrier = carrier
+                    t_att._mkv_dual_band_source = "bias"
+                t_att._mkv_dual_band_block_size = int(block_size)
+                t_att._mkv_dual_band_max_fast_pairs = int(max_fast_pairs)
+                t_att._mkv_dual_band_carrier_ever = True
             attached += 1
         layer_idx += 1
     return attached
@@ -3558,6 +3753,8 @@ def refresh_weight_derived_state(
         or getattr(model, "_mkv_rv_absorbed_ever", False)
     )
     saved_cfg = getattr(model, "_mkv_rv_absorb_cfg", None)
+    saved_db_bs = getattr(model, "_mkv_dual_band_block_size", None)
+    saved_db_max_fp = getattr(model, "_mkv_dual_band_max_fast_pairs", None)
     want_qk = False
     want_db = False
     layers_invalidated = 0
@@ -3569,12 +3766,20 @@ def refresh_weight_derived_state(
             want_rv = True
         if saved_cfg is None:
             saved_cfg = getattr(mod, "_mkv_rv_absorb_cfg", None)
+        if saved_db_bs is None:
+            saved_db_bs = getattr(mod, "_mkv_dual_band_block_size", None)
+        if saved_db_max_fp is None:
+            saved_db_max_fp = getattr(mod, "_mkv_dual_band_max_fast_pairs", None)
         if getattr(mod, "_mkv_qk_norm", None) is not None or getattr(
             mod, "_mkv_qk_norm_ever", False
         ):
             want_qk = True
             mod._mkv_qk_norm_ever = True
-        if (
+        db_src = getattr(mod, "_mkv_dual_band_source", None)
+        if db_src in ("block0", "case_b"):
+            mod._mkv_dual_band_carrier = None
+            mod._mkv_dual_band_source = None
+        elif (
             getattr(mod, "_mkv_dual_band_carrier", None) is not None
             or getattr(mod, "_mkv_dual_band_k_bias_ever", False)
             or getattr(mod, "_mkv_dual_band_carrier_ever", False)
@@ -3584,11 +3789,16 @@ def refresh_weight_derived_state(
         if hasattr(mod, "_mkv_ready_sig") or hasattr(mod, "_tq_cached"):
             mod._mkv_ready_sig = None
             if hasattr(mod, "_tq_cached"):
-                mod._tq_cached = False
+                try:
+                    delattr(mod, "_tq_cached")
+                except Exception:
+                    mod._tq_cached = False
             layers_invalidated += 1
 
     eff_seed = int(seed) if seed is not None else (int(saved_cfg[0]) if saved_cfg is not None else 1337)
     eff_rht2 = use_rht2 if use_rht2 is not None else (bool(saved_cfg[1]) if saved_cfg is not None else None)
+    eff_db_bs = int(saved_db_bs) if saved_db_bs is not None else 64
+    eff_db_max_fp = int(saved_db_max_fp) if saved_db_max_fp is not None else 16
 
     rv_reabsorbed = 0
     if want_rv:
@@ -3600,7 +3810,12 @@ def refresh_weight_derived_state(
         qk_refreshed = attach_manifold_qk_norm_weights(model)
     db_refreshed = 0
     if want_db:
-        db_refreshed = attach_manifold_dual_band_carriers(model, attach_carrier=True)
+        db_refreshed = attach_manifold_dual_band_carriers(
+            model,
+            block_size=eff_db_bs,
+            max_fast_pairs=eff_db_max_fp,
+            attach_carrier=True,
+        )
     return {
         "rv_reabsorbed": int(rv_reabsorbed),
         "qk_norm_refreshed": int(qk_refreshed),
@@ -7108,11 +7323,18 @@ if HAVE_TRITON:
         IS_S4D: tl.constexpr = False,
     ):
         offs_d = tl.arange(0, HEAD_DIM)
-        mu = tl.load(
-            mu_ptr.to(tl.pointer_type(tl.float16)) + offs_d,
-            mask=mu_valid,
-            other=0.0,
-        ).to(tl.float32)
+        if mu_ptr.dtype.element_ty == tl.uint8:
+            mu = tl.load(
+                mu_ptr.to(tl.pointer_type(tl.float16)) + offs_d,
+                mask=mu_valid,
+                other=0.0,
+            ).to(tl.float32)
+        else:
+            mu = tl.load(
+                mu_ptr + offs_d,
+                mask=mu_valid,
+                other=0.0,
+            ).to(tl.float32)
         TILE_T: tl.constexpr = (
             16
             if (HEAD_DIM >= 512 and SUB_BLK >= 16)
