@@ -1210,14 +1210,30 @@ def test_live_nested_do_kv_cache_update_dual_band_900k_absorbed_rv_and_hostile_s
     # Recycled block overwrite: rewriting physical block 0 from offset 0 resets tier to K4V4 cleanly!
     k_new = torch.randn((P, Hk, D), device=dev, dtype=torch.bfloat16)
     v_new = torch.randn((P, Hk, D), device=dev, dtype=torch.bfloat16)
-    fwd_ctx.attn_metadata = None
+    sm_recycle = torch.arange(P, device=dev, dtype=torch.int64)
+    meta_recycle = vab.ManifoldMetadata(
+        seq_lens=torch.tensor([P], device=dev, dtype=torch.int32),
+        seq_lens_cpu=torch.tensor([P], dtype=torch.int32),
+        slot_mapping=sm_recycle,
+        block_table=torch.tensor([[0]], device=dev, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, P], device=dev, dtype=torch.int32),
+        query_start_loc_cpu=torch.tensor([0, P], dtype=torch.int32),
+        num_actual_tokens=P,
+        max_query_len=P,
+        max_seq_len=P,
+        is_prefill=True,
+        pos_offset=pos_offset,
+        kv_usage_ratio=0.92,
+    )
+    fwd_ctx.attn_metadata = meta_recycle
     impl.do_kv_cache_update(
         layer,
         k_new.reshape(P, -1),
         v_new.reshape(P, -1),
         kv_cache,
-        torch.arange(P, device=dev, dtype=torch.int64),
+        sm_recycle,
     )
+    fwd_ctx.attn_metadata = None
     assert ctrl.get_tier(0) == TIER_K4V4
     assert isinstance(ctrl.get_page(0), NestedBlockEncoding)
     assert ctrl.get_page(0).plane1_k is not None and ctrl.get_page(0).plane1_v is not None
