@@ -154,21 +154,69 @@ def _warn_unknown_env_vars(env: Any) -> None:
         print(f"warning: unrecognized GigaKV env var {key!r}{hint}", file=sys.stderr)
 
 
-def _extract_tp_from_passthrough(passthrough: Sequence[str]) -> int:
-    """Extract `--tensor-parallel-size` / `-tp` integer from passthrough flags if present."""
+def _extract_int_flag_from_passthrough(
+    passthrough: Sequence[str], names: Tuple[str, ...]
+) -> int:
+    """Extract a positive integer flag (e.g. `-tp`/`--tensor-parallel-size`) from passthrough."""
     for i, tok in enumerate(passthrough):
-        if tok in ("-tp", "--tensor-parallel-size") and i + 1 < len(passthrough):
+        if tok in names and i + 1 < len(passthrough):
             try:
                 return max(1, int(passthrough[i + 1]))
             except ValueError:
                 return 1
-        for pref in ("--tensor-parallel-size=", "-tp="):
+        for name in names:
+            pref = name + "="
             if tok.startswith(pref):
                 try:
                     return max(1, int(tok[len(pref) :]))
                 except ValueError:
                     return 1
     return 1
+
+
+def _extract_tp_from_passthrough(passthrough: Sequence[str]) -> int:
+    """Extract `--tensor-parallel-size` / `-tp` integer from passthrough flags if present."""
+    return _extract_int_flag_from_passthrough(passthrough, ("-tp", "--tensor-parallel-size"))
+
+
+def _extract_pp_from_passthrough(passthrough: Sequence[str]) -> int:
+    """Extract `--pipeline-parallel-size` / `-pp` integer from passthrough flags if present."""
+    return _extract_int_flag_from_passthrough(passthrough, ("-pp", "--pipeline-parallel-size"))
+
+
+_RAY_EXTRA_PREFIXES: Tuple[str, ...] = ("GIGAKV_", "MANIFOLD_KV", "GIGA_KV")
+
+
+def _ensure_ray_env_var_prefixes(environ: Optional[Any] = None) -> str:
+    """Ensure vLLM multi-node Ray workers forward `GIGAKV_*`, `MANIFOLD_KV*`, and `GIGA_KV`.
+
+    Appends missing prefixes to `VLLM_RAY_EXTRA_ENV_VAR_PREFIXES_TO_COPY` (preserving
+    any existing user entries) and updates `vllm.ray.ray_env.DEFAULT_ENV_VAR_PREFIXES`
+    when importable so multi-node NVL72 `DP+EP`/`TP`/`PP` workers never silently drop
+    GigaKV env vars.
+    """
+    env = os.environ if environ is None else environ
+    raw = str(env.get("VLLM_RAY_EXTRA_ENV_VAR_PREFIXES_TO_COPY", "") or "")
+    items = [p.strip() for p in raw.split(",") if p.strip()]
+    for pref in _RAY_EXTRA_PREFIXES:
+        if pref not in items:
+            items.append(pref)
+    joined = ",".join(items)
+    env["VLLM_RAY_EXTRA_ENV_VAR_PREFIXES_TO_COPY"] = joined
+    try:
+        import importlib
+
+        ray_env = importlib.import_module("vllm.ray.ray_env")
+        default_prefixes = getattr(ray_env, "DEFAULT_ENV_VAR_PREFIXES", None)
+        if isinstance(default_prefixes, set):
+            default_prefixes.update(_RAY_EXTRA_PREFIXES)
+        elif isinstance(default_prefixes, list):
+            for pref in _RAY_EXTRA_PREFIXES:
+                if pref not in default_prefixes:
+                    default_prefixes.append(pref)
+    except Exception:  # noqa: BLE001 - optional vllm.ray dependency
+        pass
+    return joined
 
 
 def _has_conflicting_kv_dtype_flag(passthrough: Sequence[str]) -> bool:
@@ -538,6 +586,7 @@ def _launch(argv: List[str], dtype: str) -> int:
     os.environ["GIGAKV_DTYPE"] = dtype
     os.environ[DTYPE_ENV_VAR] = dtype
     os.environ.pop("GIGA_KV", None)
+    _ensure_ray_env_var_prefixes(os.environ)
 
     # 1. Preferred: call vLLM's CLI in-process so the plugin entry point and any
     #    --kv-cache-dtype validation happen exactly as in `vllm serve`.
@@ -805,12 +854,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         _set_override("VLLM_MANIFOLD_ROTATION", ns.rotation)
 
     tp_size = _extract_tp_from_passthrough(vllm_passthrough)
+    pp_size = _extract_pp_from_passthrough(vllm_passthrough)
+    cluster_gpus = tp_size * pp_size
     vllm_argv = build_vllm_argv(model, dtype, vllm_passthrough)
     if ns.dry_run:
         if profile_info is not None:
             n_layers, n_kv_heads, head_dim = _probe_model_kv_geometry(model)
             per_gpu_gib = _default_kv_budget_gib(ns.kv_budget_gib)
-            budget_gib = per_gpu_gib if ns.kv_budget_gib is not None else round(per_gpu_gib * tp_size, 2)
+            budget_gib = per_gpu_gib if ns.kv_budget_gib is not None else round(per_gpu_gib * cluster_gpus, 2)
             rep = kv_capacity_report(
                 dtype,
                 num_layers=n_layers,
@@ -845,7 +896,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     n_layers, n_kv_heads, head_dim = _probe_model_kv_geometry(model)
     per_gpu_gib = _default_kv_budget_gib(ns.kv_budget_gib)
-    budget_gib = per_gpu_gib if ns.kv_budget_gib is not None else round(per_gpu_gib * tp_size, 2)
+    budget_gib = per_gpu_gib if ns.kv_budget_gib is not None else round(per_gpu_gib * cluster_gpus, 2)
     rep = kv_capacity_report(
         dtype,
         num_layers=n_layers,

@@ -792,3 +792,70 @@ def test_benchmark_scripts_and_notebook_contracts(monkeypatch, tmp_path):
     # Verify `benchmarks/README.md` bumped from `>=0.5.2` to `>=0.5.4`
     assert ">=0.5.4" in (BENCH_DIR / "README.md").read_text(encoding="utf-8")
     assert ">=0.5.2" not in (BENCH_DIR / "README.md").read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# 8. `#214` P0-1 (Ray env propagation), `#214` P1-2 (TP*PP budget), `#174`/`#208` Dockerfile
+# ---------------------------------------------------------------------------
+
+
+def test_serve_ray_env_prefixes_tp_pp_scaling_and_dockerfile(monkeypatch, capsys):
+    _clean_gigakv_env(monkeypatch)
+    monkeypatch.setenv("VLLM_RAY_EXTRA_ENV_VAR_PREFIXES_TO_COPY", "CUSTOM_PREFIX_")
+
+    fake_ray_env = types.ModuleType("vllm.ray.ray_env")
+    fake_ray_env.DEFAULT_ENV_VAR_PREFIXES = {"VLLM_", "NCCL_"}
+    for pkg in ("vllm", "vllm.ray"):
+        m = types.ModuleType(pkg)
+        m.__path__ = []
+        monkeypatch.setitem(sys.modules, pkg, m)
+    monkeypatch.setitem(sys.modules, "vllm.ray.ray_env", fake_ray_env)
+
+    seen_env: dict[str, str] = {}
+    fake_cli = types.ModuleType("vllm.entrypoints.cli.main")
+
+    def _fake_cli_main(argv):
+        seen_env["ray_extra"] = os.environ.get("VLLM_RAY_EXTRA_ENV_VAR_PREFIXES_TO_COPY", "")
+        return 0
+
+    fake_cli.main = _fake_cli_main
+    monkeypatch.setitem(sys.modules, "vllm.entrypoints.cli.main", fake_cli)
+    monkeypatch.setattr(serve, "have_vllm", lambda: True)
+    monkeypatch.setattr(serve, "_default_kv_budget_gib", lambda explicit: 16.0 if explicit is None else float(explicit))
+
+    # `#214` P0-1: `_launch()` preserves CUSTOM_PREFIX_ and appends GIGAKV_, MANIFOLD_KV, GIGA_KV
+    assert serve.main(["Qwen/Qwen3-8B", "--kv-cache-dtype", "giga_5b5b"]) == 0
+    parts = seen_env["ray_extra"].split(",")
+    assert parts[0] == "CUSTOM_PREFIX_"
+    for pref in ("GIGAKV_", "MANIFOLD_KV", "GIGA_KV"):
+        assert pref in parts
+        assert pref in fake_ray_env.DEFAULT_ENV_VAR_PREFIXES
+
+    # Idempotent: calling again does not duplicate prefixes
+    assert serve._ensure_ray_env_var_prefixes(os.environ).split(",").count("GIGAKV_") == 1
+
+    # `#214` P1-2: `-tp 8 -pp 2` scales 16 GiB/GPU -> 256.0 GiB cluster KV budget
+    assert serve._extract_tp_from_passthrough(["-tp", "8", "-pp", "2"]) == 8
+    assert serve._extract_pp_from_passthrough(["-tp", "8", "-pp", "2"]) == 2
+    assert serve._extract_pp_from_passthrough(["--pipeline-parallel-size=4"]) == 4
+    monkeypatch.setattr(serve, "have_vllm", lambda: False)
+    _ = capsys.readouterr()
+    assert serve.main(["--dry-run", "--profile", "enterprise", "Qwen/Qwen3-8B", "-tp", "8", "-pp", "2"]) == 0
+    out_tp_pp = capsys.readouterr().out
+    assert "KV budget=256.0 GiB" in out_tp_pp
+
+    # Explicit `--kv-budget-gib 40` is NOT multiplied by tp*pp
+    assert serve.main(["--dry-run", "--profile", "enterprise", "--kv-budget-gib", "40", "Qwen/Qwen3-8B", "-tp", "8", "-pp", "2"]) == 0
+    assert "KV budget=40.0 GiB" in capsys.readouterr().out
+
+    # `#174` P1-3 & `#208` P0-2: Dockerfile checks
+    df = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
+    assert "AS vllm-0.36.0" in df and "AS vllm-latest" in df
+    assert '--index-url "https://wheels.vllm.ai/${VLLM_REDHAT_COMMIT}"' in df
+    assert '"vllm<0.21"' in df
+    assert "--no-deps" in df and "[vllm]" not in df
+    assert "cd /tmp &&" in df and "'/opt/gigakv/' not in gigakv.__file__" in df
+    assert "gigakv.register(force=True)" in df
+    assert '-v "$PWD/results:/opt/gigakv/results"' in df
+    assert "ENV GIGAKV_PROFILE=enterprise" not in df
+
