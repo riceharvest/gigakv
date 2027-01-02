@@ -910,16 +910,16 @@ def plot_hero_pareto(
             axes[0],
             "serve_1024_512",
             "serve_latest_1024_512",
-            "A. Red Hat Exact Regime (1024/512, 300 prompts, rate=inf)\n"
-            "FP8 Speed Parity at 1.49x–1.83x Real FP8 KV Capacity",
+            "A. Standard Burst Serving (1024/512, rate=inf)\n"
+            "Real KV Capacity vs Output Throughput",
             False,
         ),
         (
             axes[1],
             "serve_8192_512",
             "serve_latest_8192_512",
-            "B. Long-Context FP8 KV-Cliff (8192/512, 200 prompts, rate=inf)\n"
-            "Throughput + P99 TTFT Knockout Past FP8 Saturation",
+            "B. Long-Context Burst Serving (8192/512, rate=inf)\n"
+            "Real KV Capacity vs Output Throughput & P99 TTFT",
             True,
         ),
     ]
@@ -937,12 +937,12 @@ def plot_hero_pareto(
 
         # Deterministic label nudge offsets to prevent collisions
         nudge = {
-            "bf16": (8, -14),
-            "fp8": (8, -16),
-            "tq_4bit_nc": (-18, -28),
-            "giga_5b5b": (-26, 12),
-            "giga_4b4b": (-46, 12),
-            "giga_2b2b": (-42, -22),
+            "bf16": (8, -16),
+            "fp8": (-10, 14),
+            "tq_4bit_nc": (-24, -30),
+            "giga_5b5b": (-44, -32),
+            "giga_4b4b": (-36, 14),
+            "giga_2b2b": (-42, -24),
         }
 
         ordered_arms = [a for a in ARM_ORDER if a in arms] + [a for a in arms if a not in ARM_ORDER]
@@ -1035,13 +1035,13 @@ def plot_hero_pareto(
         fontsize=12.6, fontweight="bold", y=0.99,
     )
     footer = (
-        f"Hardware: {gpu} | vLLM {v_rh} (solid) & {v_lat} (hollow) | FP8 backend: {fp8_be} | {cg}. "
+        f"Hardware: {gpu} | vLLM {v_rh} | FP8 backend: {fp8_be} | {cg}.\n"
         f"Zero-origin axes. Disclosure: GigaKV quantizes 100% of layers; TurboQuant 4bit-nc skips first & last 2 layers (4 unquantized)."
     )
-    fig.text(0.5, 0.012, footer, ha="center", va="bottom", fontsize=7.6, color="#444444")
+    fig.text(0.5, 0.010, footer, ha="center", va="bottom", fontsize=7.5, color="#444444")
 
     _stamp_watermark_if_needed(fig, summary)
-    fig.tight_layout(rect=[0.0, 0.035, 1.0, 0.875])
+    fig.tight_layout(rect=[0.0, 0.055, 1.0, 0.875])
 
     out_png.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_png, dpi=220)
