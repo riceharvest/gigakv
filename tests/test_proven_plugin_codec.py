@@ -3721,13 +3721,15 @@ def test_wave11_plugin_compat_alias_and_explicit_backend_proofs(monkeypatch):
     from dataclasses import dataclass, replace
     from gigakv import plugin
 
-    # 1. #486 P0 (#1): register() registers "manifold_5b5b" via register_kv_cache_dtype
+    # 1. #486 P0 (#1) + #492: register() keeps canonical result.registered AND mirrors "manifold_5b5b"
+    #    into vllm.config.cache._KV_CACHE_DTYPE_HANDLERS so get_kv_cache_dtype_handler("manifold_5b5b") works!
     reg_handlers: dict = {}
     cache_mod = types.ModuleType("vllm.config.cache")
+    cache_mod._KV_CACHE_DTYPE_HANDLERS = reg_handlers
     def _fake_register_kv(name, handler):
         reg_handlers[name] = handler
     cache_mod.register_kv_cache_dtype = _fake_register_kv
-    cache_mod.get_kv_cache_dtype_handler = lambda name: reg_handlers.get(name)
+    cache_mod.get_kv_cache_dtype_handler = lambda name: cache_mod._KV_CACHE_DTYPE_HANDLERS.get(name)
     monkeypatch.setitem(sys.modules, "vllm.config.cache", cache_mod)
 
     reg_mod = types.ModuleType("vllm.v1.attention.backends.registry")
@@ -3765,9 +3767,8 @@ def test_wave11_plugin_compat_alias_and_explicit_backend_proofs(monkeypatch):
     plugin.reset_registration()
     try:
         res = plugin.register(force=True)
-        assert "manifold_5b5b" in reg_handlers, f"manifold_5b5b missing from register_kv_cache_dtype: {sorted(reg_handlers)}"
-        assert reg_handlers["manifold_5b5b"].dtype == "manifold_5b5b"
-        assert "manifold_5b5b" in res.registered
+        assert "manifold_5b5b" not in res.registered, "canonical res.registered must not include compat alias"
+        assert cache_mod.get_kv_cache_dtype_handler("manifold_5b5b") is reg_handlers["manifold_5b5b_fp16"]
 
         giga_enum = getattr(_FakeEnumW11, "GIGA_5B5B")
         for non_comp_dt in ("auto", "fp8_e4m3"):

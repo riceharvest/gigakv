@@ -878,6 +878,17 @@ def _fallback_str_dtype_map(custom_dtypes: Sequence[str]) -> Tuple[str, List[str
                     touched = True
                 except Exception:  # noqa: BLE001
                     pass
+        # Mirror compat alias `manifold_5b5b` handler into vLLM's `_KV_CACHE_DTYPE_HANDLERS`
+        # so `get_kv_quant_mode("manifold_5b5b")` resolves to `KVQuantMode.CUSTOM` (not NONE)
+        # while keeping canonical `result.registered` / `register_kv_cache_dtype` unchanged (#486 P0-1, #492).
+        h_map = getattr(mod, "_KV_CACHE_DTYPE_HANDLERS", None)
+        if (
+            isinstance(h_map, dict)
+            and "manifold_5b5b_fp16" in h_map
+            and "manifold_5b5b" not in h_map
+        ):
+            h_map["manifold_5b5b"] = h_map["manifold_5b5b_fp16"]
+            touched = True
         if touched:
             patched.append(mod_path)
     return ("str_dtype_map_fallback" if patched else ""), patched
@@ -1014,17 +1025,6 @@ def register(force: bool = False) -> RegistrationResult:
             reg_items = {k: v for k, v in registry.items() if k in _BACKEND_ENUM_MAP}
         else:
             reg_items = dict(registry)
-        # Register compat alias `manifold_5b5b` alongside `manifold_5b5b_fp16` so
-        # vLLM's `get_kv_quant_mode("manifold_5b5b")` returns a real quantized mode
-        # instead of KVQuantMode.NONE (#486 P0-1).
-        if "manifold_5b5b_fp16" in reg_items and "manifold_5b5b" not in reg_items:
-            h_5b = reg_items["manifold_5b5b_fp16"]
-            try:
-                reg_items["manifold_5b5b"] = type(h_5b)(
-                    dtype="manifold_5b5b", cfg=PRESETS["manifold_5b5b_fp16"]
-                )
-            except Exception:  # noqa: BLE001
-                reg_items["manifold_5b5b"] = h_5b
         reg_dtypes = tuple(reg_items)
 
         hook_path, hook, custom_mode, errors = _find_hook()
