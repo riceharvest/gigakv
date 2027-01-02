@@ -1290,6 +1290,7 @@ def _is_manifold_attn_module(attn: Any) -> bool:
         or "MLA" in cls_u
         or "RSWA" in cls_u
         or "STATICSINK" in cls_u
+        or "SDSA" in cls_u
         or bool(getattr(attn, "use_mla", False))
     ):
         return False
@@ -1299,8 +1300,10 @@ def _is_manifold_attn_module(attn: Any) -> bool:
         if atype_u and atype_u != "DECODER" and not atype_u.endswith(".DECODER"):
             return False
     impl = getattr(attn, "impl", None)
-    if impl is not None and "MLA" in type(impl).__name__.upper():
-        return False
+    if impl is not None:
+        impl_u = type(impl).__name__.upper()
+        if "MLA" in impl_u or "SDSA" in impl_u:
+            return False
     kv_dtype = getattr(attn, "kv_cache_dtype", None)
     if isinstance(kv_dtype, str):
         return kv_dtype.startswith(DTYPE_PREFIXES)
@@ -2690,61 +2693,100 @@ def cleanup_gigakv_runtime_state(
     return cleaned
 
 
+def _model_has_attn_impl(model: Any) -> bool:
+    """True if any attention module in `model` exposes a non-None `.impl` backend
+    (distinguishes real vLLM models from bare synthetic unit-test mocks, #397 P1-2).
+    """
+    if model is None or not hasattr(model, "named_modules"):
+        return False
+    for _, m_sub in model.named_modules():
+        for a_sub in _iter_child_attns(m_sub):
+            if getattr(a_sub, "impl", None) is not None:
+                return True
+        if getattr(m_sub, "impl", None) is not None and (
+            hasattr(m_sub, "kv_cache_dtype")
+            or "ATTN" in type(m_sub).__name__.upper()
+            or "ATTENTION" in type(m_sub).__name__.upper()
+        ):
+            return True
+    return False
+
+
 def _install_block_cow_and_zero_hooks() -> None:
     """Hook vLLM block copy-on-write (`copy_kv_cache_blocks_inplace`) and prefix-cache
     block zeroing (`KVBlockZeroer.zero_block_ids`) so GigaKV sidecars stay coherent
-    when blocks are copied or wiped (#265 P0-1, #274 P0-3).
+    when blocks are copied or wiped (#265 P0-1, #274 P0-3, #396 P1-2, #400 P0-1).
     """
     try:
         wu_mod = importlib.import_module("vllm.v1.worker.utils")
     except Exception:  # noqa: BLE001
         wu_mod = None
-    def _infer_block_stride(kv_caches: Any, num_blocks: Any) -> int:
+
+    def _infer_block_stride_info(kv_caches: Any, num_blocks: Any) -> Tuple[Dict[Any, int], int]:
+        """Return ``(layer_strides, scalar_fallback_stride)``.
+
+        When heterogeneous GigaKV ``uint8`` groups have differing strides (e.g.
+        Gemma-4 SWA ``stride=2`` + Global ``stride=1``), ``scalar_fallback_stride``
+        stays ``1`` so callers rely on ``layer_strides`` / ``num_blocks`` per layer
+        instead of broadcasting ``max`` across unrelated ``stride=1`` groups (#400 P0-1).
+        """
+        layer_strides: Dict[Any, int] = {}
         if not isinstance(num_blocks, int) or num_blocks <= 0 or kv_caches is None:
-            return 1
+            return layer_strides, 1
+        u8_strides: set[int] = set()
+        any_strides: set[int] = set()
         if isinstance(kv_caches, Mapping):
-            seq = kv_caches.values()
+            items = list(kv_caches.items())
         elif isinstance(kv_caches, torch.Tensor):
-            seq = (kv_caches,)
+            items = [(None, kv_caches)]
         elif isinstance(kv_caches, _AbcIterable) and not isinstance(kv_caches, (str, bytes)):
-            seq = kv_caches
+            items = [(None, x) for x in kv_caches]
         else:
-            seq = (kv_caches,)
-        u8_max = 0
-        any_max = 0
-        for item in seq:
+            items = [(None, kv_caches)]
+        for key, item in items:
             tensors = item if isinstance(item, (list, tuple)) else (item,)
+            k_u8 = 0
+            k_any = 0
             for t in tensors:
                 if isinstance(t, torch.Tensor) and t.dim() >= 1 and t.shape[0] >= num_blocks:
                     if (int(t.shape[0]) % num_blocks) == 0:
                         stride_i = max(1, int(t.shape[0]) // num_blocks)
                         if t.dtype == torch.uint8:
-                            if stride_i > u8_max:
-                                u8_max = stride_i
-                        if stride_i > any_max:
-                            any_max = stride_i
-        if u8_max > 0:
-            return u8_max
-        return any_max if any_max > 0 else 1
+                            u8_strides.add(stride_i)
+                            k_u8 = max(k_u8, stride_i)
+                        any_strides.add(stride_i)
+                        k_any = max(k_any, stride_i)
+            if key is not None and (k_u8 > 0 or k_any > 0):
+                layer_strides[key] = k_u8 if k_u8 > 0 else k_any
+        if len(u8_strides) == 1:
+            scalar = next(iter(u8_strides))
+        elif len(u8_strides) > 1:
+            scalar = 1
+        elif len(any_strides) == 1:
+            scalar = next(iter(any_strides))
+        else:
+            scalar = 1
+        return layer_strides, scalar
 
-    def _infer_zeroer_block_stride(
+    def _infer_zeroer_block_stride_info(
         attn_groups: Any,
         static_forward_context: Any,
         num_blocks: Any,
         kernel_block_sizes: Any = None,
         runner_only_attn_layers: Any = None,
-    ) -> int:
+    ) -> Tuple[Dict[Any, int], int]:
+        layer_strides: Dict[Any, int] = {}
         if not isinstance(num_blocks, int) or num_blocks <= 0 or attn_groups is None:
-            return 1
+            return layer_strides, 1
         skip_layers = set(runner_only_attn_layers) if runner_only_attn_layers is not None else set()
         try:
             _kci = sys.modules.get("vllm.v1.kv_cache_interface")
             attn_spec_cls = getattr(_kci, "AttentionSpec", None) if _kci is not None else None
         except Exception:  # noqa: BLE001
             attn_spec_cls = None
-        u8_max = 0
-        any_max = 0
-        spec_max = 0
+        u8_strides: set[int] = set()
+        any_strides: set[int] = set()
+        spec_strides: set[int] = set()
         for group in attn_groups:
             spec = getattr(group, "kv_cache_spec", None)
             if spec is not None:
@@ -2754,6 +2796,7 @@ def _install_block_cow_and_zero_hooks() -> None:
                     attn_spec_cls is not None and "Attention" not in type(spec).__name__
                 ):
                     continue
+            spec_stride = 0
             gid = getattr(group, "kv_cache_group_id", None)
             if (
                 spec is not None
@@ -2764,36 +2807,58 @@ def _install_block_cow_and_zero_hooks() -> None:
                 kbs = kernel_block_sizes[gid]
                 sbs = getattr(spec, "block_size", None)
                 if isinstance(sbs, int) and isinstance(kbs, int) and kbs > 0 and (sbs % kbs) == 0:
-                    spec_max = max(spec_max, max(1, sbs // kbs))
+                    spec_stride = max(1, sbs // kbs)
+                    spec_strides.add(spec_stride)
             g_kstride = getattr(group, "kernel_block_stride", None)
             g_kstride_i = int(g_kstride) if isinstance(g_kstride, int) and g_kstride > 1 else 0
             layer_names = getattr(group, "layer_names", None) or ()
-            if isinstance(static_forward_context, Mapping):
-                for lname in layer_names:
-                    if lname in skip_layers:
+            for lname in layer_names:
+                if lname in skip_layers:
+                    continue
+                ctx_obj = (
+                    static_forward_context.get(lname)
+                    if isinstance(static_forward_context, Mapping)
+                    else None
+                )
+                kv = getattr(ctx_obj, "kv_cache", None) if ctx_obj is not None else None
+                tensors = kv if isinstance(kv, (list, tuple)) else (kv,)
+                l_u8 = 0
+                l_any = 0
+                for t in tensors:
+                    if not isinstance(t, torch.Tensor) or t.dim() < 1:
                         continue
-                    ctx_obj = static_forward_context.get(lname)
-                    kv = getattr(ctx_obj, "kv_cache", None) if ctx_obj is not None else None
-                    tensors = kv if isinstance(kv, (list, tuple)) else (kv,)
-                    for t in tensors:
-                        if not isinstance(t, torch.Tensor) or t.dim() < 1:
-                            continue
-                        stride_i = 0
-                        if t.shape[0] >= num_blocks and (int(t.shape[0]) % num_blocks) == 0:
-                            stride_i = max(1, int(t.shape[0]) // num_blocks)
-                        if g_kstride_i > stride_i:
-                            stride_i = g_kstride_i
-                        if stride_i > 0:
-                            if t.dtype == torch.uint8:
-                                if stride_i > u8_max:
-                                    u8_max = stride_i
-                            if stride_i > any_max:
-                                any_max = stride_i
-        if u8_max > 0:
-            return u8_max
-        if any_max > 0:
-            return any_max
-        return spec_max if spec_max > 0 else 1
+                    stride_i = 0
+                    if t.shape[0] >= num_blocks and (int(t.shape[0]) % num_blocks) == 0:
+                        stride_i = max(1, int(t.shape[0]) // num_blocks)
+                    if g_kstride_i > stride_i:
+                        stride_i = g_kstride_i
+                    if stride_i > 0:
+                        if t.dtype == torch.uint8:
+                            u8_strides.add(stride_i)
+                            l_u8 = max(l_u8, stride_i)
+                        any_strides.add(stride_i)
+                        l_any = max(l_any, stride_i)
+                eff_l_stride = l_u8 if l_u8 > 0 else (l_any if l_any > 0 else (g_kstride_i or spec_stride))
+                if eff_l_stride > 0:
+                    layer_strides[lname] = eff_l_stride
+                    if ctx_obj is not None:
+                        layer_strides[id(ctx_obj)] = eff_l_stride
+                        c_attn = getattr(ctx_obj, "attn", None)
+                        if c_attn is not None:
+                            layer_strides[id(c_attn)] = eff_l_stride
+        if len(u8_strides) == 1:
+            scalar = next(iter(u8_strides))
+        elif len(u8_strides) > 1:
+            scalar = 1
+        elif len(any_strides) == 1:
+            scalar = next(iter(any_strides))
+        elif len(any_strides) > 1:
+            scalar = 1
+        elif len(spec_strides) == 1:
+            scalar = next(iter(spec_strides))
+        else:
+            scalar = 1
+        return layer_strides, scalar
 
     if wu_mod is not None:
         orig_copy = getattr(wu_mod, "copy_kv_cache_blocks_inplace", None)
@@ -2801,7 +2866,7 @@ def _install_block_cow_and_zero_hooks() -> None:
             def _mkv_copy_kv_cache_blocks_inplace(*args, **kwargs):
                 # Materialize one-shot generator/iterator kv_caches BEFORE orig_copy exhausts it (#376 P1-2a).
                 # Real vLLM V1 signature: (kv_caches, num_blocks, kv_cache_block_copies)
-                # Keep 1-arg (src_to_dsts,) compatibility for unit tests (#335 P0-4, #370 P1-5).
+                # Keep 1-arg (src_to_dsts,) compatibility for unit tests (#335 P0-4, #370 P1-5, #400 P0-1).
                 call_args = args
                 call_kwargs = kwargs
                 if "kv_caches" in kwargs:
@@ -2840,7 +2905,7 @@ def _install_block_cow_and_zero_hooks() -> None:
                 else:
                     copies_arg = None
                 if copies_arg is not None:
-                    b_stride = _infer_block_stride(kv_caches_arg, num_blocks_arg)
+                    l_strides, b_stride = _infer_block_stride_info(kv_caches_arg, num_blocks_arg)
                     try:
                         _vab = _get_vllm_attn_backend()
 
@@ -2850,8 +2915,19 @@ def _install_block_cow_and_zero_hooks() -> None:
                                 _sync_params = inspect.signature(sync_fn).parameters
                             except (ValueError, TypeError):
                                 _sync_params = {}
-                            if b_stride > 1 or "block_stride" in _sync_params:
-                                sync_fn(copies_arg, block_stride=b_stride)
+                            _kw: Dict[str, Any] = {}
+                            if "layer_strides" in _sync_params and l_strides:
+                                _kw["layer_strides"] = l_strides
+                            if (
+                                "num_blocks" in _sync_params
+                                and isinstance(num_blocks_arg, int)
+                                and num_blocks_arg > 0
+                            ):
+                                _kw["num_blocks"] = num_blocks_arg
+                            if "block_stride" in _sync_params or (b_stride > 1 and not _kw):
+                                _kw["block_stride"] = b_stride
+                            if _kw:
+                                sync_fn(copies_arg, **_kw)
                             else:
                                 sync_fn(copies_arg)
                     except Exception as exc:  # noqa: BLE001
@@ -2894,17 +2970,23 @@ def _install_block_cow_and_zero_hooks() -> None:
         def _make_zero_wrap(_orig):
             def _mkv_zero_block_ids(self, block_ids, *args, **kwargs):
                 res = _orig(self, block_ids, *args, **kwargs)
+                l_strides = getattr(self, "_mkv_layer_strides", None)
+                n_blks = getattr(self, "_mkv_num_blocks", None)
+                if not (isinstance(n_blks, int) and n_blks > 0):
+                    n_blks = getattr(self, "num_blocks", None)
                 b_stride = 1
                 for _s_attr in ("_mkv_block_stride", "kernel_block_stride", "block_ratio", "ratio"):
                     _sv = getattr(self, _s_attr, None)
                     if isinstance(_sv, int) and _sv > 1:
                         b_stride = _sv
                         break
-                if b_stride == 1:
-                    b_stride = _infer_block_stride(
+                if b_stride == 1 and not l_strides:
+                    l_fb, b_stride = _infer_block_stride_info(
                         getattr(self, "kv_caches", None),
-                        getattr(self, "num_blocks", None),
+                        n_blks,
                     )
+                    if l_fb:
+                        l_strides = l_fb
                 try:
                     _vab = _get_vllm_attn_backend()
 
@@ -2914,8 +2996,19 @@ def _install_block_cow_and_zero_hooks() -> None:
                             _inv_params = inspect.signature(inv_fn).parameters
                         except (ValueError, TypeError):
                             _inv_params = {}
-                        if b_stride > 1 or "block_stride" in _inv_params:
-                            inv_fn(block_ids, block_stride=b_stride)
+                        _kw: Dict[str, Any] = {}
+                        if "layer_strides" in _inv_params and l_strides:
+                            _kw["layer_strides"] = l_strides
+                        if (
+                            "num_blocks" in _inv_params
+                            and isinstance(n_blks, int)
+                            and n_blks > 0
+                        ):
+                            _kw["num_blocks"] = n_blks
+                        if "block_stride" in _inv_params or (b_stride > 1 and not _kw):
+                            _kw["block_stride"] = b_stride
+                        if _kw:
+                            inv_fn(block_ids, **_kw)
                         else:
                             inv_fn(block_ids)
                 except Exception as exc:  # noqa: BLE001
@@ -2993,15 +3086,19 @@ def _install_block_cow_and_zero_hooks() -> None:
                     )
 
                 _orig_init(self, *call_args, **call_kwargs)
-                inferred = _infer_zeroer_block_stride(
+                inferred_map, inferred_scalar = _infer_zeroer_block_stride_info(
                     groups_list,
                     static_fc,
                     num_blocks,
                     kernel_block_sizes=kernel_block_sizes,
                     runner_only_attn_layers=runner_only,
                 )
-                if inferred > 1 or not hasattr(self, "_mkv_block_stride"):
-                    self._mkv_block_stride = inferred
+                if inferred_map:
+                    self._mkv_layer_strides = inferred_map
+                if isinstance(num_blocks, int) and num_blocks > 0:
+                    self._mkv_num_blocks = num_blocks
+                if inferred_scalar > 1 or not hasattr(self, "_mkv_block_stride"):
+                    self._mkv_block_stride = inferred_scalar
 
             _mkv_zeroer_init._mkv_zeroer_init_patched = True  # type: ignore[attr-defined]
             return _mkv_zeroer_init
@@ -3161,7 +3258,7 @@ def _install_worker_lifecycle_hooks() -> None:
             except Exception:  # noqa: BLE001
                 pass
 
-        # Hook RLHF WeightTransferEngine / reload_weights -> on_target_weights_replaced (#209 P0-1)
+        # Hook RLHF WeightTransferEngine / reload_weights -> on_target_weights_replaced (#209 P0-1, #397 P1-2, #400 P0-2)
         orig_rep = getattr(cls_obj, "on_target_weights_replaced", None)
         if callable(orig_rep):
             def _make_rep_wrap(_orig):
@@ -3172,31 +3269,63 @@ def _install_worker_lifecycle_hooks() -> None:
                         try:
                             from gigakv import vllm_ops as _vops
 
+                            # Scope RLHF refresh to language model on VLMs (#397 P1-2)
+                            get_lm = getattr(mdl, "get_language_model", None)
+                            target_mdl = get_lm() if callable(get_lm) else mdl
+                            if target_mdl is None:
+                                target_mdl = mdl
+                            if (
+                                target_mdl is not mdl
+                                and getattr(mdl, "_mkv_rv_absorbed_ever", False)
+                                and not getattr(target_mdl, "_mkv_rv_absorbed_ever", False)
+                            ):
+                                try:
+                                    target_mdl._mkv_rv_absorbed_ever = True
+                                except Exception:  # noqa: BLE001
+                                    pass
+
                             refresher = getattr(_vops, "refresh_weight_derived_state", None)
                             if callable(refresher):
-                                refresher(mdl)
+                                refresher(target_mdl)
                             else:
-                                # Re-absorb R_v in-place if previously absorbed (even partially, or
-                                # cleared by load_weights right before on_target_weights_replaced,
-                                # #337 P0-3 & #340 P0-1) so FULL CG stays valid.
+                                # Re-absorb R_v in-place ONLY for invalidated layers (never pass
+                                # force_reabsorb=True blindly over untouched layers on partial
+                                # load_weights, #400 P0-2 & #397 P1-2).
                                 absorb_fn = getattr(_vops, "absorb_value_rotation_into_model", None)
                                 had_absorbed = bool(
                                     getattr(mdl, "absorbed_manifold_rv", False)
                                     or getattr(mdl, "_mkv_rv_absorbed_ever", False)
+                                    or getattr(target_mdl, "absorbed_manifold_rv", False)
+                                    or getattr(target_mdl, "_mkv_rv_absorbed_ever", False)
                                     or any(
                                         getattr(m_sub, "_mkv_absorbed_rv", None) is True
                                         or getattr(m_sub, "_mkv_rv_absorbed_ever", False)
-                                        for _, m_sub in mdl.named_modules()
+                                        for _, m_sub in target_mdl.named_modules()
                                     )
                                 )
                                 if callable(absorb_fn) and had_absorbed:
+                                    req_mkv = _model_has_attn_impl(target_mdl)
                                     try:
-                                        absorb_fn(mdl, force_reabsorb=True)
-                                    except TypeError:
-                                        for _, m_sub in mdl.named_modules():
-                                            if getattr(m_sub, "_mkv_absorbed_rv", None) is True:
-                                                m_sub._mkv_absorbed_rv = False
-                                        absorb_fn(mdl)
+                                        _abs_params = inspect.signature(absorb_fn).parameters
+                                    except (ValueError, TypeError):
+                                        _abs_params = {}
+                                    _akw: Dict[str, Any] = {}
+                                    if "force_reabsorb" in _abs_params:
+                                        _akw["force_reabsorb"] = False
+                                    if "require_manifold_attn" in _abs_params:
+                                        _akw["require_manifold_attn"] = req_mkv
+                                    absorb_fn(target_mdl, **_akw)
+                            if target_mdl is not mdl and getattr(target_mdl, "absorbed_manifold_rv", False):
+                                try:
+                                    mdl.absorbed_manifold_rv = True
+                                except Exception:  # noqa: BLE001
+                                    pass
+                            for _m_clr in (mdl, target_mdl):
+                                if getattr(_m_clr, "_mkv_last_load_weights_partial", False):
+                                    try:
+                                        _m_clr._mkv_last_load_weights_partial = False
+                                    except Exception:  # noqa: BLE001
+                                        pass
                         except Exception as exc:  # noqa: BLE001
                             _LOG.warning(
                                 "GigaKV: RLHF weight-derived state refresh failed: %s", exc
@@ -4088,8 +4217,17 @@ def _install_vllm_backend_and_hooks() -> List[str]:
             and not getattr(model, "absorbed_manifold_rv", False)
         )
         if can_absorb_rv:
-            # Skip absorption on modules with mixed Manifold/non-Manifold ModuleList attns (#284 P0-1)
-            n_rv_absorbed = _absorb_rv(target_model)
+            # Skip absorption on modules with mixed Manifold/non-Manifold ModuleList attns (#284 P0-1),
+            # and enforce require_manifold_attn=True on real vLLM models exposing `.impl` (#397 P1-2).
+            req_mkv_init = _model_has_attn_impl(target_model)
+            try:
+                _init_abs_params = inspect.signature(_absorb_rv).parameters
+            except (ValueError, TypeError):
+                _init_abs_params = {}
+            if "require_manifold_attn" in _init_abs_params:
+                n_rv_absorbed = _absorb_rv(target_model, require_manifold_attn=req_mkv_init)
+            else:
+                n_rv_absorbed = _absorb_rv(target_model)
             if target_model is not model and getattr(target_model, "absorbed_manifold_rv", False):
                 try:
                     model.absorbed_manifold_rv = True
@@ -4149,6 +4287,7 @@ def _install_vllm_backend_and_hooks() -> List[str]:
                         if reloaded_names is None:
                             try:
                                 mdl.absorbed_manifold_rv = False
+                                mdl._mkv_last_load_weights_partial = False
                             except Exception:  # noqa: BLE001
                                 pass
                             for _, m_sub in mdl.named_modules():
@@ -4158,6 +4297,10 @@ def _install_vllm_backend_and_hooks() -> List[str]:
                                     if _is_manifold_attn_module(a_sub):
                                         a_sub._mkv_absorbed_rv = False
                         else:
+                            try:
+                                mdl._mkv_last_load_weights_partial = True
+                            except Exception:  # noqa: BLE001
+                                pass
                             any_invalidated = False
                             for m_name, m_sub in mdl.named_modules():
                                 child_attns = _iter_child_attns(m_sub)
@@ -4309,13 +4452,28 @@ def _install_vllm_backend_and_hooks() -> List[str]:
                     or _is_direct_attn_base_unsup_model(getattr(vllm_config, "model_config", None))
                 )
             ):
-                eff_vc = copy.copy(vllm_config)
-                cc_copy = copy.copy(cache_cfg)
-                cc_copy.cache_dtype = "auto"
-                eff_vc.cache_config = cc_copy
+                target_mc_pre = getattr(vllm_config, "model_config", None)
+                if model_config is target_mc_pre or target_mc_pre is None:
+                    # Target model itself is MLA / custom-sparse (e.g. Inkling FA4):
+                    # mutate live cache_config.cache_dtype in-place so post-load JIT
+                    # warmup hooks do not resolve "giga_*" -> torch.uint8 (#397 P1-3).
+                    try:
+                        cache_cfg.cache_dtype = "auto"
+                    except Exception:  # noqa: BLE001
+                        eff_vc = copy.copy(vllm_config)
+                        cc_copy = copy.copy(cache_cfg)
+                        cc_copy.cache_dtype = "auto"
+                        eff_vc.cache_config = cc_copy
+                else:
+                    # Separate draft model_config: downgrade only a shallow copy so
+                    # the target model retains GigaKV cache_dtype.
+                    eff_vc = copy.copy(vllm_config)
+                    cc_copy = copy.copy(cache_cfg)
+                    cc_copy.cache_dtype = "auto"
+                    eff_vc.cache_config = cc_copy
                 _LOG.warning(
                     "GigaKV: pre-downgrading cache_dtype=%r -> 'auto' before model load for "
-                    "MLA / custom-sparse AttentionLayerBase model (#270 P0-2).",
+                    "MLA / custom-sparse AttentionLayerBase model (#270 P0-2, #397 P1-3).",
                     cache_dtype,
                 )
             depth = int(getattr(_LOAD_MODEL_LOCAL, "depth", 0))

@@ -906,22 +906,35 @@ def _subs_to_tokens(per_sub: torch.Tensor) -> torch.Tensor:
 
 
 def _tokens_from_blocks(
-    per_sub: torch.Tensor, block_table: torch.Tensor, seq_len: int, spec: RecordSpec
-) -> torch.Tensor:
+    per_sub: torch.Tensor,
+    block_table: torch.Tensor,
+    seq_len: int,
+    spec: RecordSpec,
+    *,
+    return_valid: bool = False,
+):
     """Gather ``[T, H, D]`` dequantised tokens for one sequence from its block table.
 
     ``per_sub`` is the ``[nsub_total, n_heads, sub_blk, D]`` dequantised record slab.
     Negative or OOB physical block IDs are masked cleanly to zeros (no negative-index wrap).
+    When ``return_valid=True``, also returns a ``[T]`` bool mask of tokens backed by
+    in-bounds non-negative physical blocks (#400 P1-5).
     """
     Hkv, sub_blk, D = per_sub.shape[-3], per_sub.shape[-2], per_sub.shape[-1]
     if seq_len <= 0:
-        return torch.empty((0, Hkv, D), device=per_sub.device, dtype=per_sub.dtype)
+        empty_tok = torch.empty((0, Hkv, D), device=per_sub.device, dtype=per_sub.dtype)
+        if return_valid:
+            return empty_tok, torch.empty((0,), device=per_sub.device, dtype=torch.bool)
+        return empty_tok
     n_blocks = (seq_len + spec.block_size - 1) // spec.block_size
     num_sub_tot = int(per_sub.shape[0])
     num_phys_blks = num_sub_tot // max(1, spec.n_sub)
     bt_avail = int(block_table.shape[0]) if block_table.dim() >= 1 else 0
     if bt_avail <= 0 or num_phys_blks <= 0:
-        return torch.zeros((seq_len, Hkv, D), device=per_sub.device, dtype=per_sub.dtype)
+        z_tok = torch.zeros((seq_len, Hkv, D), device=per_sub.device, dtype=per_sub.dtype)
+        if return_valid:
+            return z_tok, torch.zeros((seq_len,), device=per_sub.device, dtype=torch.bool)
+        return z_tok
     take = min(n_blocks, bt_avail)
     phys = torch.full((n_blocks,), -1, device=per_sub.device, dtype=torch.int64)
     phys[:take] = block_table[:take].to(device=per_sub.device, dtype=torch.int64)
@@ -931,8 +944,11 @@ def _tokens_from_blocks(
     gathered = per_sub.index_select(0, subs)
     valid_sub = valid_blk.repeat_interleave(spec.n_sub).view(-1, 1, 1, 1)
     gathered = torch.where(valid_sub, gathered, torch.zeros_like(gathered))
-    toks = _subs_to_tokens(gathered)
-    return toks[:seq_len]
+    toks = _subs_to_tokens(gathered)[:seq_len]
+    if return_valid:
+        valid_tok = valid_blk.repeat_interleave(spec.block_size)[:seq_len]
+        return toks, valid_tok
+    return toks
 
 
 def _normalize_bt_and_sl(
@@ -1065,14 +1081,18 @@ def decode_manifold_v2_torch(
         if L <= 0:
             outs.append(torch.zeros(Hq, D, device=q_rot.device, dtype=torch.float32))
             continue
-        k = _tokens_from_blocks(k_all, bt[b], L, spec)
+        k, valid_tok = _tokens_from_blocks(k_all, bt[b], L, spec, return_valid=True)
         v = _tokens_from_blocks(v_all, bt[b], L, spec)
-        logits = torch.einsum("hgd,thd->hgt", qf[b], k) * sc  # [Hkv, g, T]
-        p = torch.softmax(logits, dim=-1)
-        out_rot = torch.einsum("hgt,thd->hgd", p, v)  # [Hkv, g, D]
-        out_rot = out_rot.reshape(Hq, D)
-        if rv_f is not None:
-            out_rot = out_rot @ rv_f
+        if not bool(valid_tok.any().item()):
+            out_rot = torch.zeros(Hq, D, device=q_rot.device, dtype=torch.float32)
+        else:
+            logits = torch.einsum("hgd,thd->hgt", qf[b], k) * sc  # [Hkv, g, T]
+            logits = logits.masked_fill(~valid_tok.view(1, 1, -1), float("-inf"))
+            p = torch.softmax(logits, dim=-1)
+            out_rot = torch.einsum("hgt,thd->hgd", p, v)  # [Hkv, g, D]
+            out_rot = out_rot.reshape(Hq, D)
+            if rv_f is not None:
+                out_rot = out_rot @ rv_f
         outs.append(out_rot)
     out = torch.stack(outs, dim=0)
     return out if out_dtype is None else out.to(out_dtype)
@@ -3027,12 +3047,13 @@ def decode_manifold_causal_anchor_torch(
             outs.append(torch.zeros(Hq, D, device=q_rot.device, dtype=torch.float32))
             continue
         n_pages = (L + P - 1) // P
-        ks, vs = [], []
+        ks, vs, valids = [], [], []
         for p_idx in range(n_pages):
             phys_p = int(bt[b, p_idx].item()) if p_idx < max_bt_cols else -1
             if phys_p < 0 or phys_p >= num_phys_pages:
                 ks.append(torch.zeros((P, Hkv, D), device=q_rot.device, dtype=torch.float32))
                 vs.append(torch.zeros((P, Hkv, D), device=q_rot.device, dtype=torch.float32))
+                valids.append(torch.zeros((P,), device=q_rot.device, dtype=torch.bool))
                 continue
             anc_idx = (p_idx // M) * M
             phys_a = int(bt[b, anc_idx].item()) if anc_idx < max_bt_cols else -1
@@ -3063,13 +3084,19 @@ def decode_manifold_causal_anchor_torch(
             v_p = (vq * v_sc.unsqueeze(-1) + torch.where(v_g.unsqueeze(-1) > 0.0, v_mu.unsqueeze(1), 0.0)).transpose(0, 1)
             ks.append(k_p)
             vs.append(v_p)
-        k_tok = torch.cat(ks, dim=0)[:L]  # [L, Hkv, D]
-        v_tok = torch.cat(vs, dim=0)[:L]
-        logits = torch.einsum("hgd,thd->hgt", qf[b], k_tok) * sc
-        p = torch.softmax(logits, dim=-1)
-        out_rot = torch.einsum("hgt,thd->hgd", p, v_tok).reshape(Hq, D)
-        if rv_f is not None:
-            out_rot = out_rot @ rv_f
+            valids.append(torch.ones((P,), device=q_rot.device, dtype=torch.bool))
+        valid_tok = torch.cat(valids, dim=0)[:L]  # [L] bool
+        if not bool(valid_tok.any().item()):
+            out_rot = torch.zeros(Hq, D, device=q_rot.device, dtype=torch.float32)
+        else:
+            k_tok = torch.cat(ks, dim=0)[:L]  # [L, Hkv, D]
+            v_tok = torch.cat(vs, dim=0)[:L]
+            logits = torch.einsum("hgd,thd->hgt", qf[b], k_tok) * sc
+            logits = logits.masked_fill(~valid_tok.view(1, 1, -1), float("-inf"))
+            p = torch.softmax(logits, dim=-1)
+            out_rot = torch.einsum("hgt,thd->hgd", p, v_tok).reshape(Hq, D)
+            if rv_f is not None:
+                out_rot = out_rot @ rv_f
         outs.append(out_rot)
     out = torch.stack(outs, dim=0)
     return out if out_dtype is None else out.to(out_dtype)

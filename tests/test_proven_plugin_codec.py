@@ -2418,7 +2418,7 @@ def test_wave5_all_plugin_codec_hopper_proofs(monkeypatch):
         lambda m, force_reabsorb=False: (reabsorb_calls.append(1 if force_reabsorb else 0) or 1),
     )
     _FakeMR(model=_ToyAbsModel()).on_target_weights_replaced()
-    assert reabsorb_calls == [1]
+    assert reabsorb_calls == [0]
 
     # 7. #338 P1-3: _make_fixed_page_backend_proxy(..., kernel_block_multiple=64) keeps block_size % 64 == 0
     class _FakeBaseBackend:
@@ -2762,3 +2762,317 @@ def test_wave6_all_plugin_and_kernels_proofs(monkeypatch):
     import gc
     gc.collect()
     assert len(kernels._DB_CARRIER_POW_CACHE) == 0
+
+
+def test_wave7_plugin_and_kernels_proofs(monkeypatch):
+    """Wave-7 mechanistic proofs (#396-#402) for plugin.py and kernels.py:
+    1. #396 P1-2 + #400 P0-1: Heterogeneous multi-group CoW & KVBlockZeroer forward
+       per-layer `layer_strides` + `num_blocks` with safe `block_stride=1` fallback
+       (never broadcasting global `u8_max` across `stride=1` groups).
+    2. #400 P0-2 + #397 P1-2: `"SDSA"` rejected by `_is_manifold_attn_module`;
+       `require_manifold_attn=True` passed when any attn has `.impl`;
+       `on_target_weights_replaced` scopes VLMs via `get_language_model()` and
+       never passes `force_reabsorb=True` blindly on partial `load_weights`.
+    3. #397 P1-3: `_mkv_load_model` mutates `vllm_config.cache_config.cache_dtype = "auto"`
+       in-place for unsupported target models (Inkling/MLA), while using a shallow copy
+       only for separate draft `model_config`.
+    4. #400 P1-5: `decode_manifold_v2_torch` & `decode_manifold_causal_anchor_torch`
+       mask invalid/OOB (`phys < 0` or `>= num_phys`) blocks to `-inf` before softmax
+       (zero weight dilution vs valid-only reference, and finite zeros when all-invalid).
+    """
+    import gigakv as _gigakv_pkg
+    from gigakv import kernels, layout, plugin, vllm_ops
+
+    # 1. #396 P1-2 + #400 P0-1: Heterogeneous multi-group CoW & KVBlockZeroer
+    cow_log: list[dict] = []
+    zero_log: list[dict] = []
+    fake_vab = types.ModuleType("gigakv.vllm_attn_backend")
+    fake_vab.sync_sidecars_on_block_copy = (
+        lambda copies, *, block_stride=1, layer_strides=None, num_blocks=None: cow_log.append(
+            {"copies": copies, "block_stride": block_stride, "layer_strides": layer_strides, "num_blocks": num_blocks}
+        )
+    )
+    fake_vab.invalidate_sidecars_on_block_zero = (
+        lambda bids, *, block_stride=1, layer_strides=None, num_blocks=None: zero_log.append(
+            {"bids": bids, "block_stride": block_stride, "layer_strides": layer_strides, "num_blocks": num_blocks}
+        )
+    )
+    monkeypatch.setitem(sys.modules, "gigakv.vllm_attn_backend", fake_vab)
+    monkeypatch.setattr(_gigakv_pkg, "vllm_attn_backend", fake_vab, raising=False)
+
+    wu_mod = types.ModuleType("vllm.v1.worker.utils")
+    wu_mod.copy_kv_cache_blocks_inplace = lambda kv_caches, num_blocks, copies: len(list(kv_caches))
+
+    class _FakeMambaSpecW7:
+        block_size = 16
+
+    class _FakeAttentionSpecW7:
+        block_size = 64
+
+    class _RealLikeZeroerW7:
+        def __init__(self, device, attn_groups_iter, kernel_block_sizes, static_forward_context, num_blocks):
+            self.device = device
+            self._meta = len(list(attn_groups_iter))
+
+        def zero_block_ids(self, block_ids):
+            return None
+
+    wu_mod.KVBlockZeroer = _RealLikeZeroerW7
+    monkeypatch.setitem(sys.modules, "vllm.v1.worker.utils", wu_mod)
+    plugin._install_block_cow_and_zero_hooks()
+
+    # Heterogeneous uint8 groups: Global stride=1 + SWA stride=4 -> block_stride MUST stay 1, num_blocks=4 forwarded!
+    het_list = [
+        torch.zeros((4, 8), dtype=torch.uint8),   # Global stride=1
+        torch.zeros((16, 8), dtype=torch.uint8),  # SWA stride=4
+    ]
+    wu_mod.copy_kv_cache_blocks_inplace((t for t in het_list), 4, [(0, 1)])
+    assert len(cow_log) == 1
+    assert cow_log[0]["block_stride"] == 1 and cow_log[0]["num_blocks"] == 4
+    # Mapping form also populates per-layer layer_strides
+    wu_mod.copy_kv_cache_blocks_inplace({"global_0": het_list[0], "swa_1": het_list[1]}, 4, [(2, 3)])
+    assert cow_log[1]["block_stride"] == 1 and cow_log[1]["num_blocks"] == 4
+    assert cow_log[1]["layer_strides"] == {"global_0": 1, "swa_1": 4}
+
+    # KVBlockZeroer with Mamba (uint8 ratio=8 skipped) + Global (uint8 ratio=1) + SWA (uint8 ratio=4)
+    ctx_m = types.SimpleNamespace(kv_cache=torch.zeros((32, 8), dtype=torch.uint8))
+    ctx_g = types.SimpleNamespace(kv_cache=torch.zeros((4, 8), dtype=torch.uint8))
+    ctx_s = types.SimpleNamespace(kv_cache=torch.zeros((16, 8), dtype=torch.uint8))
+    z_het = _RealLikeZeroerW7(
+        torch.device("cpu"),
+        attn_groups_iter=(
+            g
+            for g in (
+                types.SimpleNamespace(kv_cache_spec=_FakeMambaSpecW7(), kv_cache_group_id=0, layer_names=["m0"], kernel_block_stride=0),
+                types.SimpleNamespace(kv_cache_spec=_FakeAttentionSpecW7(), kv_cache_group_id=1, layer_names=["g0"], kernel_block_stride=0),
+                types.SimpleNamespace(kv_cache_spec=_FakeAttentionSpecW7(), kv_cache_group_id=2, layer_names=["s0"], kernel_block_stride=0),
+            )
+        ),
+        kernel_block_sizes=[16, 64, 16],
+        static_forward_context={"m0": ctx_m, "g0": ctx_g, "s0": ctx_s},
+        num_blocks=4,
+    )
+    z_het.zero_block_ids([2])
+    assert len(zero_log) == 1
+    assert zero_log[0]["block_stride"] == 1 and zero_log[0]["num_blocks"] == 4
+    assert zero_log[0]["layer_strides"]["g0"] == 1 and zero_log[0]["layer_strides"]["s0"] == 4
+    assert zero_log[0]["layer_strides"][id(ctx_g)] == 1 and zero_log[0]["layer_strides"][id(ctx_s)] == 4
+    assert "m0" not in zero_log[0]["layer_strides"]
+
+    # 2. #400 P0-2 + #397 P1-2: SDSA rejection, VLM get_language_model() scoping, require_manifold_attn=True, no blind force_reabsorb=True
+    class SdsaAttention(torch.nn.Module):
+        pass
+
+    class _SdsaImpl:
+        pass
+
+    class _GenericAttn(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.impl = _SdsaImpl()
+
+    assert plugin._is_manifold_attn_module(SdsaAttention()) is False
+    assert plugin._is_manifold_attn_module(_GenericAttn()) is False
+
+    class _FakeRealImpl:
+        kv_cache_dtype = "giga_5b5b"
+
+    class _LMWithImpl(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.attn = torch.nn.Module()
+            self.attn.impl = _FakeRealImpl()
+            self.attn._mkv_absorbed_rv = False
+            self.attn._mkv_rv_absorbed_ever = True
+            self.untouched = torch.nn.Module()
+            self.untouched._mkv_absorbed_rv = True
+            self.untouched._mkv_rv_absorbed_ever = True
+            self._mkv_rv_absorbed_ever = True
+
+    class _FakeVLM(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.vpm = torch.nn.Module()
+            self.lm = _LMWithImpl()
+            self._mkv_rv_absorbed_ever = True
+
+        def get_language_model(self):
+            return self.lm
+
+    refreshed_targets: list = []
+    monkeypatch.setattr(vllm_ops, "refresh_weight_derived_state", lambda m: refreshed_targets.append(m))
+    gw_mod = types.ModuleType("vllm.v1.worker.gpu_worker")
+
+    class _FakeWorkerW7:
+        def __init__(self, model):
+            self.model = model
+
+        def on_target_weights_replaced(self):
+            return None
+
+    gw_mod.Worker = _FakeWorkerW7
+    monkeypatch.setitem(sys.modules, "vllm.v1.worker.gpu_worker", gw_mod)
+    plugin._install_worker_lifecycle_hooks()
+    vlm = _FakeVLM()
+    _FakeWorkerW7(vlm).on_target_weights_replaced()
+    assert refreshed_targets == [vlm.lm], "VLM RLHF refresh must scope via get_language_model()"
+
+    # Fallback (refresh_weight_derived_state=None): passes target_mdl, require_manifold_attn=True, force_reabsorb=False!
+    abs_calls: list[tuple] = []
+    monkeypatch.setattr(vllm_ops, "refresh_weight_derived_state", None, raising=False)
+    monkeypatch.setattr(
+        vllm_ops,
+        "absorb_value_rotation_into_model",
+        lambda m, force_reabsorb=False, require_manifold_attn=False: (
+            abs_calls.append((m, force_reabsorb, require_manifold_attn)) or 1
+        ),
+    )
+    _FakeWorkerW7(vlm).on_target_weights_replaced()
+    assert abs_calls == [(vlm.lm, False, True)]
+
+    # 3. #397 P1-3: _mkv_load_model mutates live vllm_config.cache_config.cache_dtype = "auto"
+    #    in-place for Inkling target model, but preserves live cache_dtype for separate draft model;
+    #    and initial load passes require_manifold_attn=True when model has `.impl` (#397 P1-2)!
+    reg_mod_w7 = types.ModuleType("vllm.v1.attention.backends.registry")
+    class _FakeEnumW7:
+        @classmethod
+        def register(cls, name, path):
+            obj = types.SimpleNamespace(name=name, get_path=lambda p=path: p)
+            setattr(cls, name, obj)
+            return obj
+    reg_mod_w7.AttentionBackendEnum = _FakeEnumW7
+    monkeypatch.setitem(sys.modules, "vllm.v1.attention.backends.registry", reg_mod_w7)
+
+    ml_pkg = types.ModuleType("vllm.model_executor.model_loader")
+    ml_base = types.ModuleType("vllm.model_executor.model_loader.base_loader")
+
+    class _FakeBaseLoaderW7:
+        def load_model(self, vllm_config, model_config):
+            self.last_dt = vllm_config.cache_config.cache_dtype
+            return _LMWithImpl()
+
+    ml_base.BaseModelLoader = _FakeBaseLoaderW7
+    ml_pkg.get_model_loader = lambda *a, **kw: _FakeBaseLoaderW7()
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.model_loader", ml_pkg)
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.model_loader.base_loader", ml_base)
+    monkeypatch.setenv("GIGAKV_AUTO_ABSORB_RV", "1")
+    monkeypatch.setattr(vllm_ops, "attach_manifold_qk_norm_weights", lambda m: 0)
+    monkeypatch.setattr(vllm_ops, "attach_manifold_dual_band_carriers", lambda m, **kw: 0)
+    init_abs_calls: list[bool] = []
+    monkeypatch.setattr(
+        vllm_ops,
+        "absorb_value_rotation_into_model",
+        lambda m, require_manifold_attn=False: (init_abs_calls.append(bool(require_manifold_attn)) or 1),
+    )
+    plugin._install_vllm_backend_and_hooks()
+    ldr_w7 = ml_pkg.get_model_loader()
+
+    ink_mc = types.SimpleNamespace(use_mla=False, hf_config=types.SimpleNamespace(model_type="inkling"))
+    vc_ink = types.SimpleNamespace(
+        cache_config=types.SimpleNamespace(cache_dtype="giga_5b5b", block_size=64),
+        model_config=ink_mc,
+        speculative_config=None,
+        lora_config=None,
+        kv_transfer_config=None,
+    )
+    ldr_w7.load_model(vc_ink, ink_mc)
+    assert ldr_w7.last_dt == "auto"
+    assert vc_ink.cache_config.cache_dtype == "auto", "target Inkling live cache_dtype must be mutated in-place"
+
+    # Supported target model with `.impl` passes require_manifold_attn=True during initial load
+    target_ok_mc = types.SimpleNamespace(use_mla=False, hf_config=types.SimpleNamespace(model_type="qwen3"))
+    vc_ok = types.SimpleNamespace(
+        cache_config=types.SimpleNamespace(cache_dtype="giga_5b5b", block_size=64),
+        model_config=target_ok_mc,
+        speculative_config=None,
+        lora_config=None,
+        kv_transfer_config=None,
+    )
+    ldr_w7.load_model(vc_ok, target_ok_mc)
+    assert init_abs_calls == [True], f"expected require_manifold_attn=True on model with .impl, got {init_abs_calls}"
+
+    # Separate MLA draft model_config keeps target model's live cache_dtype intact
+    draft_mla_mc = types.SimpleNamespace(use_mla=True, hf_config=types.SimpleNamespace(model_type="deepseek_v3"))
+    vc_draft = types.SimpleNamespace(
+        cache_config=types.SimpleNamespace(cache_dtype="giga_5b5b", block_size=64),
+        model_config=target_ok_mc,
+        speculative_config=types.SimpleNamespace(draft_model_config=draft_mla_mc),
+        lora_config=None,
+        kv_transfer_config=None,
+    )
+    ldr_w7.load_model(vc_draft, draft_mla_mc)
+    assert ldr_w7.last_dt == "auto"
+    assert vc_draft.cache_config.cache_dtype == "giga_5b5b", "separate draft downgrade must not clobber target cache_dtype"
+
+    # 4. #400 P1-5: decode_manifold_v2_torch & decode_manifold_causal_anchor_torch mask invalid/OOB blocks to -inf
+    spec_v2 = kernels.RecordSpec(head_dim=64, k_bits=4, v_bits=4, sub_blk=16, block_size=16)
+    D_t, Hkv_t, Hq_t = spec_v2.head_dim, 2, 4
+    g_w7 = torch.Generator().manual_seed(77)
+    cb4 = kernels.default_codebook(4)
+    off_v2 = kernels.record_layout(spec_v2)
+    kv_sub_1 = torch.zeros((1, Hkv_t, spec_v2.record_bytes), dtype=torch.uint8)
+    sg_v2 = kernels.pack_scale_gate_torch(
+        torch.ones((Hkv_t, spec_v2.sub_blk), dtype=torch.float32),
+        torch.ones((Hkv_t, spec_v2.sub_blk), dtype=torch.bool),
+    ).view(torch.uint8).reshape(Hkv_t, -1)
+    kv_sub_1[0, :, off_v2["k_sc"][0] : off_v2["k_sc"][1]] = sg_v2
+    kv_sub_1[0, :, off_v2["v_sc"][0] : off_v2["v_sc"][1]] = sg_v2
+    kv_sub_1[0, :, off_v2["k_mu"][0] : off_v2["k_mu"][1]] = (
+        torch.full((Hkv_t, D_t), 1.5, dtype=torch.float16).view(torch.uint8).reshape(Hkv_t, -1)
+    )
+    kv_sub_1[0, :, off_v2["v_mu"][0] : off_v2["v_mu"][1]] = (
+        torch.full((Hkv_t, D_t), 5.0, dtype=torch.float16).view(torch.uint8).reshape(Hkv_t, -1)
+    )
+    q_t = torch.randn((1, Hq_t, D_t), generator=g_w7, dtype=torch.float32)
+
+    out_valid_only = kernels.decode_manifold_v2_torch(
+        q_t, kv_sub_1, torch.tensor([[0]], dtype=torch.int32), torch.tensor([16], dtype=torch.int32),
+        spec=spec_v2, codebooks=(cb4, cb4), out_dtype=torch.float32,
+    )
+    assert out_valid_only.abs().mean().item() > 1.0  # sanity: non-zero valid output
+    out_with_invalid = kernels.decode_manifold_v2_torch(
+        q_t, kv_sub_1, torch.tensor([[0, -1, 99]], dtype=torch.int32), torch.tensor([48], dtype=torch.int32),
+        spec=spec_v2, codebooks=(cb4, cb4), out_dtype=torch.float32,
+    )
+    assert torch.allclose(out_valid_only, out_with_invalid, atol=1e-6), (
+        f"v2_torch diluted valid output with invalid blocks: max_diff={(out_valid_only - out_with_invalid).abs().max().item()}"
+    )
+    out_all_invalid = kernels.decode_manifold_v2_torch(
+        q_t, kv_sub_1, torch.tensor([[-1, 99]], dtype=torch.int32), torch.tensor([32], dtype=torch.int32),
+        spec=spec_v2, codebooks=(cb4, cb4), out_dtype=torch.float32,
+    )
+    assert torch.isfinite(out_all_invalid).all() and (out_all_invalid == 0).all()
+
+    # Causal Anchor P=16 PyTorch decoder: same invariant
+    acfg = layout.CausalAnchorConfig(head_dim=64, k_bits=4, v_bits=4, page_size=16, macro_period=4)
+    P_a, D_a = acfg.page_size, acfg.head_dim
+    kv_pages = torch.zeros((1, Hkv_t, acfg.page_bytes), dtype=torch.uint8)
+    dc_slab = torch.zeros((1, Hkv_t, 2, D_a), dtype=torch.float16)
+    dc_slab[0, :, 0, :] = 1.5
+    dc_slab[0, :, 1, :] = 5.0
+    offs_a = acfg.page_payload_layout()
+    sg_a = kernels.pack_scale_gate_torch(
+        torch.ones((Hkv_t, P_a), dtype=torch.float32),
+        torch.ones((Hkv_t, P_a), dtype=torch.bool),
+    ).view(torch.uint8).reshape(Hkv_t, -1)
+    kv_pages[0, :, offs_a["k_sc"][0] : offs_a["k_sc"][1]] = sg_a
+    kv_pages[0, :, offs_a["v_sc"][0] : offs_a["v_sc"][1]] = sg_a
+    q_a = torch.randn((1, Hq_t, D_a), generator=g_w7, dtype=torch.float32)
+
+    a_valid = kernels.decode_manifold_causal_anchor_torch(
+        q_a, kv_pages, dc_slab, torch.tensor([[0]], dtype=torch.int32), torch.tensor([16], dtype=torch.int32),
+        acfg, codebooks=(cb4, cb4), out_dtype=torch.float32,
+    )
+    assert a_valid.abs().mean().item() > 1.0  # sanity: non-zero valid output
+    a_with_inv = kernels.decode_manifold_causal_anchor_torch(
+        q_a, kv_pages, dc_slab, torch.tensor([[0, -1, 99]], dtype=torch.int32), torch.tensor([48], dtype=torch.int32),
+        acfg, codebooks=(cb4, cb4), out_dtype=torch.float32,
+    )
+    assert torch.allclose(a_valid, a_with_inv, atol=1e-6), (
+        f"causal_anchor_torch diluted valid output with invalid pages: max_diff={(a_valid - a_with_inv).abs().max().item()}"
+    )
+    a_all_inv = kernels.decode_manifold_causal_anchor_torch(
+        q_a, kv_pages, dc_slab, torch.tensor([[-1, 99]], dtype=torch.int32), torch.tensor([32], dtype=torch.int32),
+        acfg, codebooks=(cb4, cb4), out_dtype=torch.float32,
+    )
+    assert torch.isfinite(a_all_inv).all() and (a_all_inv == 0).all()
