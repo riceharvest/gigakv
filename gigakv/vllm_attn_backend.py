@@ -4676,10 +4676,14 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             return None
         if require_meta_contiguous:
             if not self._positions_contiguous_for_dual_band(meta, dev_chk):
-                if bool(getattr(layer, "_mkv_stored_stripped", False)):
-                    # Layer already holds live stripped KV history: keep Dual-Band add-back
-                    # active rather than disabling it for the whole mixed batch and corrupting
-                    # stripped sequences!
+                if bool(getattr(layer, "_mkv_stored_stripped", False)) or (
+                    bool(getattr(layer, "_mkv_cg_locked", False))
+                    and getattr(layer, "_mkv_dual_band_carrier", None) is not None
+                ):
+                    # Layer already holds live stripped KV history OR has live captured
+                    # FULL CUDA graphs with HAS_DUAL_BAND=True baked in: keep Dual-Band
+                    # active so non-contiguous prefills cancel via force_logical=True and
+                    # meta=None fails closed rather than tainting a CG-locked layer!
                     pass
                 else:
                     if (
@@ -7483,6 +7487,7 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                     blk_to_sink=(b2s_upd if inline_sink_store else None),
                     sink_k=(sink_k_upd if inline_sink_store else None),
                     sink_v=(sink_v_upd if inline_sink_store else None),
+                    zero_sync=(meta is None),
                 )
                 if do_store
                 else None
@@ -7723,6 +7728,7 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
         blk_to_sink: torch.Tensor | None = None,
         sink_k: torch.Tensor | None = None,
         sink_v: torch.Tensor | None = None,
+        zero_sync: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         eff_absorbed = (
             is_absorbed_rv_enabled(layer) if absorbed_rv is None else bool(absorbed_rv)
@@ -7752,6 +7758,7 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             sink_k=sink_k,
             sink_v=sink_v,
             is_swa=(self.sliding_window is not None and self.sliding_window > 0),
+            zero_sync=zero_sync,
         )
 
     def _get_tail_blk0_list(

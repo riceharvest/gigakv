@@ -3925,3 +3925,147 @@ def test_wave11_sinks_inference_mode_and_dual_band_meta_none_invariants(monkeypa
             lay_a, k_b[16:17].reshape(1, -1), v_b[16:17].reshape(1, -1), kv_a,
             torch.tensor([16], device=dev, dtype=torch.int64),
         )
+
+
+# ---------------------------------------------------------------------------
+# 24. Wave 12: DFlash/DSpark out-of-order split meta=None B>=64 KV store DC
+#     integrity (#509 P0) & Dual-Band + FULL CG _mkv_cg_locked=True after
+#     reset_prefix_cache()/sleep()/wake_up() (#508 P1)
+# ---------------------------------------------------------------------------
+def test_wave12_dflash_split_meta_none_dc_and_cg_locked_dual_band_after_reset(monkeypatch):
+    dev = _need_cuda()
+    vab, fwd_ctx, cfg_box, Spec = _load_vab(monkeypatch, decoupled=True)
+    Hq, Hk, D, bs = 8, 2, 128, 64
+    scale = D**-0.5
+    ss4 = slot_size(D, "giga_4b4b", block_size=bs)
+
+    # (1) #509 P0: DFlash/DSpark out-of-order split context precompute with meta=None on
+    #     B=64 (sub_blk=32) into a recycled block containing huge stale KMU/VMU (+40.0):
+    #     Call 1 (eager) writes tail tokens [17..32), Call 2 (captured CG) writes head
+    #     tokens [0..17) (off_t==0 zeroes KMU/VMU). Both MUST encode with g_t=0 so
+    #     attention over all 32 tokens matches FP64 (zero mu_stale subtraction corruption!).
+    torch.manual_seed(1201)
+    impl_df = vab.ManifoldAttentionImpl(Hq, D, scale, num_kv_heads=Hk, kv_cache_dtype="giga_4b4b")
+    lay_df = nn.Module()
+    kv_df = _alloc_vllm_kv(4, Hk, bs, ss4, dev)
+    impl_df._ensure_on_device(lay_df, dev, num_blocks=4, active_dtype=torch.bfloat16)
+    # Seed block 0 sub-block 0 with huge stale KMU/VMU (+40.0 / -40.0) as in recycled KV block!
+    k_stale = torch.full((32, Hk, D), 40.0, device=dev, dtype=torch.bfloat16)
+    v_stale = torch.full((32, Hk, D), -40.0, device=dev, dtype=torch.bfloat16)
+    manifold_store(
+        k_stale, v_stale, kv_df.transpose(1, 2),
+        torch.arange(32, device=dev, dtype=torch.int64), lay_df._tq_PiT, impl_df.preset,
+    )
+    # Now DFlash writes fresh 32-token prompt out-of-order via two meta=None calls:
+    k_fresh = torch.randn((32, Hk, D), device=dev, dtype=torch.bfloat16) * 0.25
+    v_fresh = torch.randn((32, Hk, D), device=dev, dtype=torch.bfloat16) * 0.25
+    q_fresh = torch.randn((1, Hq, D), device=dev, dtype=torch.bfloat16) * 0.25
+    fwd_ctx.attn_metadata = None
+    # Call 1 (eager, tail tokens 17..31 — misses off_t=0!)
+    impl_df.do_kv_cache_update(
+        lay_df, k_fresh[17:32].reshape(15, -1), v_fresh[17:32].reshape(15, -1), kv_df,
+        torch.arange(17, 32, device=dev, dtype=torch.int64),
+    )
+    # Warm Call 2 on scratch block 1 before CUDA Graph capture
+    impl_df.do_kv_cache_update(
+        lay_df, k_fresh[:17].reshape(17, -1), v_fresh[:17].reshape(17, -1), kv_df,
+        torch.arange(64, 81, device=dev, dtype=torch.int64),
+    )
+    torch.cuda.synchronize()
+    # Call 2 (captured FULL CUDA graph replay, head tokens 0..16 — off_t==0 zeroes KMU/VMU!)
+    g_df = torch.cuda.CUDAGraph()
+    sm_head = torch.arange(0, 17, device=dev, dtype=torch.int64)
+    k_head = k_fresh[:17].reshape(17, -1).contiguous()
+    v_head = v_fresh[:17].reshape(17, -1).contiguous()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        with torch.cuda.graph(g_df):
+            impl_df.do_kv_cache_update(lay_df, k_head, v_head, kv_df, sm_head)
+        g_df.replay()
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
+    torch.cuda.synchronize()
+    # Decode over all 32 tokens (reading via KV-sharing / has_kv=False) MUST match FP64!
+    m_rd = vab.ManifoldMetadata(
+        seq_lens=torch.tensor([32], device=dev, dtype=torch.int32),
+        slot_mapping=torch.tensor([31], device=dev, dtype=torch.int64),
+        block_table=torch.tensor([[0]], device=dev, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 1], device=dev, dtype=torch.int32),
+        num_actual_tokens=1, max_query_len=1, max_seq_len=32, is_prefill=False,
+        num_decodes=1, num_decode_tokens=1,
+    )
+    out_df = impl_df.forward(lay_df, q_fresh.reshape(1, -1), None, None, kv_df, m_rd)
+    ref_df = _fp64_attn(q_fresh, k_fresh, v_fresh, scale=scale)
+    assert _cos_sim(out_df.view(1, Hq, D), ref_df) > 0.99, (
+        "Out-of-order DFlash meta=None split write subtracted stale KMU/VMU (+40) before Call 2 zeroed it!"
+    )
+
+    # (2) #508 P1: Dual-Band DC + FULL CG (_mkv_cg_locked=True) after reset_prefix_cache() /
+    #     sleep()/wake_up() (preserve_cg_ptrs=True resets _mkv_stored_stripped=False while
+    #     keeping _mkv_cg_locked=True and _mkv_dual_band_carrier intact!):
+    #     (a) non-contiguous prefill MUST keep Dual-Band active (never taint!) and cancel
+    #         identically via force_logical=True;
+    #     (b) eager meta=None MUST fail closed (RuntimeError), NEVER tainting the CG-locked layer!
+    torch.manual_seed(1202)
+    from gigakv.codec import estimate_fast_carrier_from_bias
+
+    strong_bias = torch.randn((Hk, D), device=dev, dtype=torch.float32) * 5.0
+    carrier_cg = estimate_fast_carrier_from_bias(
+        strong_bias, rotary_dim=D, block_size=bs, base=10000.0, is_neox_style=True
+    )
+    impl_cg = vab.ManifoldAttentionImpl(Hq, D, scale, num_kv_heads=Hk, kv_cache_dtype="giga_4b4b")
+    lay_cg = nn.Module()
+    kv_cg = _alloc_vllm_kv(4, Hk, bs, ss4, dev)
+    impl_cg.attach_dual_band_carrier(lay_cg, carrier_cg)
+    impl_cg._ensure_on_device(lay_cg, dev, num_blocks=4, active_dtype=torch.bfloat16)
+    lay_cg._mkv_cg_locked = True
+    lay_cg._mkv_stored_stripped = True
+    # Simulate reset_prefix_cache() / wake_up() with preserve_cg_ptrs=True!
+    vab.reset_sidecars_for_cache_reset([lay_cg], zero_gpu_tensors=True, preserve_cg_ptrs=True)
+    assert lay_cg._mkv_cg_locked is True
+    assert lay_cg._mkv_stored_stripped is False
+    assert lay_cg._mkv_dual_band_carrier is carrier_cg
+    # (2a) Non-contiguous prefill arrives first after reset: MUST NOT taint & MUST cancel via force_logical=True!
+    k_nc = torch.randn((17, Hk, D), device=dev, dtype=torch.bfloat16) * 0.25
+    v_nc = torch.randn((17, Hk, D), device=dev, dtype=torch.bfloat16) * 0.25
+    q_nc = torch.randn((1, Hq, D), device=dev, dtype=torch.bfloat16) * 0.25
+    pos_nc = torch.tensor(
+        [0, 1, 2, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112],
+        device=dev, dtype=torch.int64,
+    )
+    m_nc = vab.ManifoldMetadata(
+        seq_lens=torch.tensor([16], device=dev, dtype=torch.int32),
+        seq_lens_cpu=torch.tensor([16], dtype=torch.int32),
+        slot_mapping=torch.arange(16, device=dev, dtype=torch.int64),
+        block_table=torch.tensor([[0]], device=dev, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 16], device=dev, dtype=torch.int32),
+        query_start_loc_cpu=torch.tensor([0, 16], dtype=torch.int32),
+        num_actual_tokens=16, max_query_len=16, max_seq_len=16, is_prefill=True,
+        positions=pos_nc,
+    )
+    fwd_ctx.attn_metadata = m_nc
+    impl_cg.do_kv_cache_update(lay_cg, k_nc[:16].reshape(16, -1), v_nc[:16].reshape(16, -1), kv_cg, m_nc.slot_mapping)
+    assert getattr(lay_cg, "_mkv_dual_band_tainted", False) is False
+    assert getattr(lay_cg, "_mkv_stored_stripped", False) is True
+    m_nc_dec = vab.ManifoldMetadata(
+        seq_lens=torch.tensor([17], device=dev, dtype=torch.int32),
+        slot_mapping=torch.tensor([16], device=dev, dtype=torch.int64),
+        block_table=torch.tensor([[0]], device=dev, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 1], device=dev, dtype=torch.int32),
+        num_actual_tokens=1, max_query_len=1, max_seq_len=17, is_prefill=False,
+        num_decodes=1, num_decode_tokens=1,
+    )
+    fwd_ctx.attn_metadata = m_nc_dec
+    impl_cg.do_kv_cache_update(lay_cg, k_nc[16:17].reshape(1, -1), v_nc[16:17].reshape(1, -1), kv_cg, m_nc_dec.slot_mapping)
+    out_nc = impl_cg.forward(lay_cg, q_nc.reshape(1, -1), None, None, kv_cg, m_nc_dec)
+    fwd_ctx.attn_metadata = None
+    assert _cos_sim(out_nc.view(1, Hq, D), _fp64_attn(q_nc, k_nc[:17], v_nc[:17], scale=scale)) > 0.99
+    # (2b) After another reset_prefix_cache(preserve_cg_ptrs=True), eager meta=None MUST fail closed (RuntimeError)!
+    vab.reset_sidecars_for_cache_reset([lay_cg], zero_gpu_tensors=True, preserve_cg_ptrs=True)
+    assert lay_cg._mkv_cg_locked is True and lay_cg._mkv_stored_stripped is False
+    with pytest.raises(RuntimeError, match="Dual-Band DC is active"):
+        impl_cg.do_kv_cache_update(
+            lay_cg, k_nc[:4].reshape(4, -1), v_nc[:4].reshape(4, -1), kv_cg,
+            torch.arange(4, device=dev, dtype=torch.int64),
+        )
+    assert getattr(lay_cg, "_mkv_dual_band_tainted", False) is False
