@@ -4069,3 +4069,118 @@ def test_wave12_dflash_split_meta_none_dc_and_cg_locked_dual_band_after_reset(mo
             torch.arange(4, device=dev, dtype=torch.int64),
         )
     assert getattr(lay_cg, "_mkv_dual_band_tainted", False) is False
+
+
+# ---------------------------------------------------------------------------
+# 25. Wave 13: Zero-query rows (q_len == 0) in uniform_query_len — Trigger A
+#     (non-trailing [0, 4] / [4, 0, 4] cross-tenant sink/DC isolation) &
+#     Trigger B (trailing [4, 0] + fresh prompt [4, 128] exact-sink save) (#527)
+# ---------------------------------------------------------------------------
+def test_wave13_zero_query_rows_uniform_query_len_prefix_and_sink_guard(monkeypatch):
+    dev = _need_cuda()
+    vab, fwd_ctx, cfg_box, Spec = _load_vab(monkeypatch, decoupled=True)
+    Hq, Hk, D, bs = 8, 2, 128, 64
+    scale = D**-0.5
+    ss4 = slot_size(D, "giga_4b4b", block_size=bs)
+    s64 = vab.Giga4B4BBackend.customize_spec(
+        Spec(block_size=bs, num_kv_heads=Hk, head_size=D, dtype=torch.uint8)
+    )
+    vc = types.SimpleNamespace(
+        scheduler_config=types.SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=64),
+        cache_config=types.SimpleNamespace(cache_dtype="giga_4b4b"),
+        compilation_config=types.SimpleNamespace(static_forward_context={}),
+    )
+    b = vab.ManifoldAttentionMetadataBuilder(s64, [], vc, dev)
+    impl = vab.ManifoldAttentionImpl(Hq, D, scale, num_kv_heads=Hk, kv_cache_dtype="giga_4b4b")
+
+    # (1) Trigger A (P0): Non-trailing q_len==0 row (`q_lens=[0, 4]`, `seq_lens=[6, 64]`)
+    #     MUST yield uniform_query_len == 0 in BOTH build() and build_for_cudagraph_capture(),
+    #     and do_kv_cache_update MUST NOT overwrite Tenant 0's exact sinks (blk 0)!
+    cam_a = types.SimpleNamespace(
+        seq_lens=torch.tensor([6, 64], device=dev, dtype=torch.int32),
+        seq_lens_cpu=torch.tensor([6, 64], dtype=torch.int32),
+        slot_mapping=torch.arange(124, 128, device=dev, dtype=torch.int64),
+        block_table_tensor=torch.tensor([[0], [1]], device=dev, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 0, 4], device=dev, dtype=torch.int32),
+        query_start_loc_cpu=torch.tensor([0, 0, 4], dtype=torch.int32),
+        num_actual_tokens=4, max_query_len=4, max_seq_len=64,
+    )
+    m_a = b.build(0, cam_a)
+    assert m_a.uniform_query_len == 0, "Non-trailing zero-query row [0, 4] entered uniform_query_len!"
+    m_a_cg = b.build_for_cudagraph_capture(cam_a)
+    assert m_a_cg.uniform_query_len == 0
+    # Also verify middle zero-query row [4, 0, 4]
+    cam_mid = types.SimpleNamespace(
+        seq_lens=torch.tensor([32, 6, 64], device=dev, dtype=torch.int32),
+        seq_lens_cpu=torch.tensor([32, 6, 64], dtype=torch.int32),
+        slot_mapping=torch.cat([torch.arange(28, 32, device=dev), torch.arange(188, 192, device=dev)]).to(torch.int64),
+        block_table_tensor=torch.tensor([[0], [1], [2]], device=dev, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 4, 4, 8], device=dev, dtype=torch.int32),
+        query_start_loc_cpu=torch.tensor([0, 4, 4, 8], dtype=torch.int32),
+        num_actual_tokens=8, max_query_len=4, max_seq_len=64,
+    )
+    assert b.build(0, cam_mid).uniform_query_len == 0
+    assert b.build_for_cudagraph_capture(cam_mid).uniform_query_len == 0
+    # End-to-end Tenant 0 sink isolation check on m_a (`q_lens=[0, 4]`):
+    lay_a = nn.Module()
+    kv_a = _alloc_vllm_kv(4, Hk, bs, ss4, dev)
+    impl._ensure_on_device(lay_a, dev, num_blocks=4, active_dtype=torch.bfloat16)
+    s0 = impl._alloc_sink_slot(lay_a, 0)
+    lay_a._mkv_sink_k[s0].fill_(7.25)
+    lay_a._mkv_sink_v[s0].fill_(-3.5)
+    fwd_ctx.attn_metadata = m_a
+    impl.do_kv_cache_update(
+        lay_a,
+        torch.full((4, Hk * D), 99.0, device=dev, dtype=torch.bfloat16),
+        torch.full((4, Hk * D), -99.0, device=dev, dtype=torch.bfloat16),
+        kv_a,
+        m_a.slot_mapping,
+    )
+    fwd_ctx.attn_metadata = None
+    assert float((lay_a._mkv_sink_k[s0] - 7.25).abs().max().item()) == 0.0, (
+        "Tenant 1's tokens overwrote Tenant 0's exact K sinks!"
+    )
+    assert float((lay_a._mkv_sink_v[s0] - (-3.5)).abs().max().item()) == 0.0
+
+    # (2) Trigger B (P1): Trailing zero-query row + fresh prompt (`q_lens=[4, 0]`, `seq_lens=[4, 128]`)
+    #     MUST yield uniform_query_len == 0 and persist Request 0's exact BF16 sinks 0..3!
+    cam_b = types.SimpleNamespace(
+        seq_lens=torch.tensor([4, 128], device=dev, dtype=torch.int32),
+        seq_lens_cpu=torch.tensor([4, 128], dtype=torch.int32),
+        slot_mapping=torch.arange(0, 4, device=dev, dtype=torch.int64),
+        block_table_tensor=torch.tensor([[0], [1]], device=dev, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 4, 4], device=dev, dtype=torch.int32),
+        query_start_loc_cpu=torch.tensor([0, 4, 4], dtype=torch.int32),
+        num_actual_tokens=4, max_query_len=4, max_seq_len=128,
+    )
+    m_b = b.build(0, cam_b)
+    assert m_b.uniform_query_len == 0, "Fresh prompt [4, 0] with seq_lens=[4, 128] entered uniform_query_len!"
+    lay_b = nn.Module()
+    kv_b = _alloc_vllm_kv(4, Hk, bs, ss4, dev)
+    impl._ensure_on_device(lay_b, dev, num_blocks=4, active_dtype=torch.bfloat16)
+    fwd_ctx.attn_metadata = m_b
+    impl.do_kv_cache_update(
+        lay_b,
+        torch.randn((4, Hk * D), device=dev, dtype=torch.bfloat16) * 0.25,
+        torch.randn((4, Hk * D), device=dev, dtype=torch.bfloat16) * 0.25,
+        kv_b,
+        m_b.slot_mapping,
+    )
+    fwd_ctx.attn_metadata = None
+    assert int(lay_b._mkv_blk_to_sink[0].item()) >= 0, (
+        "Request 0's exact BF16 sinks 0..3 were permanently skipped on [4, 0] fresh prompt!"
+    )
+
+    # (3) Positive control: Valid trailing zero-query continuation (`q_lens=[4, 0]`, `seq_lens=[68, 128]`)
+    #     STILL keeps uniform_query_len == 4!
+    cam_ok = types.SimpleNamespace(
+        seq_lens=torch.tensor([68, 128], device=dev, dtype=torch.int32),
+        seq_lens_cpu=torch.tensor([68, 128], dtype=torch.int32),
+        slot_mapping=torch.arange(64, 68, device=dev, dtype=torch.int64),
+        block_table_tensor=torch.tensor([[0, 1], [2, 3]], device=dev, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 4, 4], device=dev, dtype=torch.int32),
+        query_start_loc_cpu=torch.tensor([0, 4, 4], dtype=torch.int32),
+        num_actual_tokens=4, max_query_len=4, max_seq_len=128,
+    )
+    assert b.build(0, cam_ok).uniform_query_len == 4
+    assert b.build_for_cudagraph_capture(cam_ok).uniform_query_len == 4

@@ -2990,20 +2990,30 @@ class ManifoldAttentionMetadataBuilder(TurboQuantMetadataBuilder):
         if num_reqs > 0 and 2 <= cam.max_query_len <= max_u_qlen:
             qsl_cg = getattr(cam, "query_start_loc_cpu", None)
             if cam.num_actual_tokens == num_reqs * cam.max_query_len:
-                u_qlen = int(cam.max_query_len)
+                if qsl_cg is not None and qsl_cg.shape[0] >= num_reqs + 1:
+                    q_lens_cg = qsl_cg[1 : num_reqs + 1] - qsl_cg[:num_reqs]
+                    if bool((q_lens_cg == cam.max_query_len).all()):
+                        u_qlen = int(cam.max_query_len)
+                else:
+                    u_qlen = int(cam.max_query_len)
             elif cam.num_actual_tokens >= cam.max_query_len:
                 if qsl_cg is None:
                     u_qlen = int(cam.max_query_len)
                 elif qsl_cg.shape[0] >= num_reqs + 1:
                     q_lens_cg = qsl_cg[1 : num_reqs + 1] - qsl_cg[:num_reqs]
                     nz_cg = q_lens_cg > 0
+                    n_nz_cg = int(nz_cg.sum().item())
                     n_full = int(cam.num_actual_tokens) // int(cam.max_query_len)
-                    if bool(nz_cg.any()) and (
-                        bool((q_lens_cg[nz_cg] == cam.max_query_len).all())
+                    if n_nz_cg > 0 and (
+                        (
+                            bool((q_lens_cg[:n_nz_cg] == cam.max_query_len).all())
+                            and bool((q_lens_cg[n_nz_cg:] == 0).all())
+                        )
                         or (
                             n_full > 0
                             and n_full <= q_lens_cg.shape[0]
                             and bool((q_lens_cg[:n_full] == cam.max_query_len).all())
+                            and bool((q_lens_cg[n_full:] == 0).all())
                         )
                     ):
                         u_qlen = int(cam.max_query_len)
@@ -3067,7 +3077,15 @@ class ManifoldAttentionMetadataBuilder(TurboQuantMetadataBuilder):
         ):
             q_lens_chk = qsl_cpu_b[1 : num_reqs + 1] - qsl_cpu_b[:num_reqs]
             nz_chk = q_lens_chk > 0
-            if bool(nz_chk.any()) and bool((q_lens_chk[nz_chk] == cam.max_query_len).all()):
+            n_nz_chk = int(nz_chk.sum().item())
+            # Require active rows to form a strict contiguous prefix `[0..n_nz_chk-1]`
+            # (zero-query rows strictly trailing) so uniform `[:B]` slicing never binds
+            # Tenant 0's `block_table`/`seq_lens` to Tenant 1's tokens!
+            if (
+                n_nz_chk > 0
+                and bool((q_lens_chk[:n_nz_chk] == cam.max_query_len).all())
+                and bool((q_lens_chk[n_nz_chk:] == 0).all())
+            ):
                 u_qlen = int(cam.max_query_len)
                 # Guard first-chunk (`seq_len <= q_len`) and incomplete-sink (`cached < 4`)
                 # rows in mixed batches (including under `--async-scheduling` + spec-decode!)
@@ -3075,7 +3093,7 @@ class ManifoldAttentionMetadataBuilder(TurboQuantMetadataBuilder):
                 sl_ub_raw = getattr(cam, "seq_lens_cpu_upper_bound", None)
                 sl_cpu_chk = sl_ub_raw if sl_ub_raw is not None else getattr(cam, "seq_lens_cpu", None)
                 if sl_cpu_chk is not None and sl_cpu_chk.shape[0] >= num_reqs:
-                    sl_nz = sl_cpu_chk[:num_reqs][nz_chk]
+                    sl_nz = sl_cpu_chk[:n_nz_chk]
                     if self._has_spec_decode:
                         # Under spec-decode, seq_lens_cpu_upper_bound can overestimate true seq_len
                         # by up to num_spec (= max_query_len - 1) after draft rejections!
@@ -3090,11 +3108,9 @@ class ManifoldAttentionMetadataBuilder(TurboQuantMetadataBuilder):
                         else:
                             all_past_sinks_cpu = True
                     else:
-                        if bool((sl_nz == cam.max_query_len).any()) and bool(
-                            (sl_nz > cam.max_query_len).any()
-                        ):
+                        if bool((sl_nz <= cam.max_query_len).any()):
                             u_qlen = 0
-                        if bool((sl_nz >= int(cam.max_query_len) + NUM_EXACT_SINKS).all()):
+                        elif bool((sl_nz >= int(cam.max_query_len) + NUM_EXACT_SINKS).all()):
                             all_past_sinks_cpu = True
                 elif self._has_spec_decode and not self._in_cg_capture:
                     # Without CPU seq_lens under spec-decode, we cannot prove every row is
