@@ -4,4 +4,6 @@ from __future__ import annotations
 import importlib
 import sys
 
-sys.modules[__name__] = importlib.import_module("gigakv.kernels")
+_mod = importlib.import_module("gigakv.kernels")
+if __name__.startswith("manifold_kv."):
+    sys.modules[__name__] = _mod

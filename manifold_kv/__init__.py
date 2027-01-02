@@ -14,6 +14,7 @@ import gigakv as _gigakv
 from gigakv import (
     DEFAULT_PRESET,
     PRESETS,
+    GigaKVConfig,
     ManifoldKVConfig,
     __all__,
     __version__,
@@ -57,4 +58,4 @@ def __getattr__(name: str) -> Any:
 
 
 def __dir__() -> list[str]:
-    return sorted(set(globals()) | set(dir(_gigakv)) | _SUBMODULES)
+    return sorted(set(__all__) | _SUBMODULES)

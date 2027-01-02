@@ -88,13 +88,15 @@ log() {
   printf '[%s] %s\n' "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" "$*"
 }
 
-# Enterprise profile env defaults for GigaKV arms (CUDA graphs ON, guarded R_v absorption)
+# Enterprise profile env defaults for GigaKV arms (CUDA graphs ON, guarded R_v absorption).
+# For non-GigaKV baseline arms (auto/fp8/turboquant_4bit_nc), explicitly unset baked container
+# `GIGAKV_PROFILE`/`MANIFOLD_KV` vars so plugin registration never pollutes baseline arms.
 gigakv_env_prefix() {
   local arm="$1"
   if [[ "${arm}" == giga_* || "${arm}" == manifold_* ]]; then
     echo "GIGAKV_PROFILE=enterprise VLLM_MANIFOLD_AUTO_DEMOTE=0 GIGAKV_AUTO_ABSORB_RV=1 GIGAKV_5B_FP8_MMA=${GIGAKV_5B_FP8_MMA:-0}"
   else
-    echo ""
+    echo "-u GIGAKV_PROFILE -u MANIFOLD_KV_PROFILE -u GIGAKV_DTYPE -u MANIFOLD_KV -u GIGA_KV -u GIGAKV_AUTO_ABSORB_RV"
   fi
 }
 
@@ -171,13 +173,23 @@ else
   fi
 fi
 
-if [[ "${VLLM_TAG}" == *"latest"* || "${VLLM_TAG}" == *"0.35"* ]]; then
+if [[ "${VLLM_TAG}" == *"latest"* || "${VLLM_TAG}" == *"0.35"* || "${VLLM_TAG}" == *"v35"* || "${VLLM_TAG}" == *"0.36"* || "${VLLM_TAG}" == *"v36"* ]]; then
   ARMS=("auto" "fp8" "giga_5b5b" "giga_4b4b")
   IS_LATEST="1"
 else
   ARMS=("auto" "fp8" "turboquant_4bit_nc" "giga_5b5b" "giga_4b4b")
   IS_LATEST="0"
 fi
+
+ACTIVE_SERVER_PID=""
+cleanup_active_server() {
+  if [[ -n "${ACTIVE_SERVER_PID:-}" ]]; then
+    kill "${ACTIVE_SERVER_PID}" 2>/dev/null || true
+    wait "${ACTIVE_SERVER_PID}" 2>/dev/null || true
+    ACTIVE_SERVER_PID=""
+  fi
+}
+trap cleanup_active_server EXIT
 
 log "Hardware: ${GPU_COUNT}x ${GPU_NAME} (sm_${GPU_SM}) | TP=${TP} | gpu_mem=${GPU_MEM}"
 log "Track: ${VLLM_TAG} | Models: ${MODELS[*]} | Arms: ${ARMS[*]} | Out: ${OUT_DIR}"
@@ -262,6 +274,7 @@ run_stage0() {
         --tensor-parallel-size "${TP}" \
         --kv-cache-dtype giga_5b5b \
         --gpu-memory-utilization "${GPU_MEM}" \
+        --max-model-len "$(model_max_len "${probe_model_key}")" \
         --input-len 1024 --output-len 256 \
         --batch-size 32 \
         --num-iters-warmup 5 --num-iters 15 \
@@ -452,7 +465,7 @@ payload = {
         "vllm_version_redhat": getattr(vllm, "__version__", "unknown"),
         "fp8_attn_backend": probes["fp8"]["attn_backend"],
         "cuda_graphs_status": "ON (verified in startup logs)",
-        "gigakv_version": getattr(gigakv, "__version__", "0.5.0"),
+        "gigakv_version": getattr(gigakv, "__version__", "0.5.4"),
     },
     "probes": probes,
     "rv_absorption": {
@@ -510,9 +523,11 @@ run_serve_regime() {
     --kv-cache-dtype "${arm}" \
     --gpu-memory-utilization "${GPU_MEM}" \
     --max-model-len "$(model_max_len "${CURRENT_MODEL_KEY}")" \
+    --no-enable-prefix-caching \
     --port "${PORT}" > "${srv_log}" 2>&1 &
   local spid=$!
-  trap 'kill ${spid} 2>/dev/null || true' RETURN
+  ACTIVE_SERVER_PID="${spid}"
+  trap 'cleanup_active_server' RETURN
 
   local ready=0
   for _ in $(seq 1 360); do
@@ -550,13 +565,16 @@ PY
   local tmp_rates_dir="${arm_dir}/raw_serve_${ilen}_${olen}"
   mkdir -p "${tmp_rates_dir}"
   IFS=',' read -r -a rates_arr <<< "${rates_csv}"
+  local r_idx=0
   for rate in "${rates_arr[@]}"; do
+    r_idx=$((r_idx + 1))
     local n_trials=1
     if [[ "${rate}" == "inf" ]]; then
       n_trials="${TRIALS_INF}"
     fi
     for t in $(seq 1 "${n_trials}"); do
       local rfile="${tmp_rates_dir}/rate_${rate}_t${t}.json"
+      local trial_seed=$((ilen * 100 + r_idx * 10 + t))
       if [[ -f "${rfile}" && "${OVERWRITE}" != "1" ]]; then
         continue
       fi
@@ -570,14 +588,16 @@ PY
         --num-prompts "${nprompts}" \
         --num-warmups 5 \
         --request-rate "${rate}" \
+        --seed "${trial_seed}" \
+        --ignore-eos \
+        --temperature 0.0 \
         --save-result \
         --result-dir "${tmp_rates_dir}" \
         --result-filename "$(basename "${rfile}")"
     done
   done
 
-  kill "${spid}" 2>/dev/null || true
-  wait "${spid}" 2>/dev/null || true
+  cleanup_active_server
   trap - RETURN
 
   # Consolidate rates + trials atomically into out_json
@@ -605,11 +625,27 @@ PY
 }
 
 run_stage1() {
-  local np1k=300
-  local np8k=200
-  local np_tp=200
+  local np1k="${REPRO_NP_1K:-300}"
+  local np8k="${REPRO_NP_8K:-100}"
+  local np_tp="${REPRO_NP_TP:-200}"
   if [[ "${L4_DEBUG_MODE}" == "1" ]]; then
     np1k=32; np8k=24; np_tp=32
+  fi
+
+  if [[ "${DRY_RUN}" != "1" ]]; then
+    mkdir -p "${OUT_DIR}/${VLLM_TAG}"
+    python3 - "${OUT_DIR}/${VLLM_TAG}/track_meta.json" "${IS_LATEST}" <<'PY'
+import json, sys
+from pathlib import Path
+out_p, is_lat = Path(sys.argv[1]), sys.argv[2] == "1"
+try:
+    import vllm
+    ver = getattr(vllm, "__version__", "unknown")
+except Exception:
+    ver = "unknown"
+key = "vllm_version_latest" if is_lat else "vllm_version_redhat"
+out_p.write_text(json.dumps({key: ver}, indent=2) + "\n", encoding="utf-8")
+PY
   fi
 
   for mkey in "${MODELS[@]}"; do
@@ -643,6 +679,7 @@ run_stage1() {
                 --tensor-parallel-size "${TP}" \
                 --kv-cache-dtype "${arm}" \
                 --gpu-memory-utilization "${GPU_MEM}" \
+                --max-model-len "$(model_max_len "${mkey}")" \
                 --input-len 1024 --output-len 256 \
                 --batch-size "${bs}" \
                 --num-iters-warmup 10 --num-iters 30 \
@@ -683,6 +720,7 @@ PY
                 --tensor-parallel-size "${TP}" \
                 --kv-cache-dtype "${arm}" \
                 --gpu-memory-utilization "${GPU_MEM}" \
+                --max-model-len "$(model_max_len "${mkey}")" \
                 --dataset-name random \
                 --input-len "${il}" --output-len "${ol}" \
                 --num-prompts "${np_tp}" \
@@ -754,7 +792,7 @@ run_stage2() {
   fi
 
   log "[Stage 2] Running MRCR 256K + Qwen3-30B-A3B-Thinking reasoning + honest per-token FP8 8K KLD -> ${acc_json}"
-  python3 - "${OUT_DIR}" "${acc_json}" "${TP}" "${GPU_MEM}" "${PORT}" "${RUN_LCB_V6}" <<'PY'
+  python3 - "${OUT_DIR}" "${acc_json}" "${TP}" "${GPU_MEM}" "${PORT}" "${RUN_LCB_V6}" "${L4_DEBUG_MODE}" "${IS_LATEST}" "${OVERWRITE}" <<'PY'
 import json, os, subprocess, sys, time, urllib.request
 from pathlib import Path
 
@@ -764,17 +802,31 @@ tp = int(sys.argv[3])
 gpu_mem = float(sys.argv[4])
 port = int(sys.argv[5])
 run_lcb = sys.argv[6] == "1"
+l4_debug = sys.argv[7] == "1"
+is_latest = sys.argv[8] == "1"
+overwrite = sys.argv[9] == "1"
 
-state = json.loads(acc_json.read_text(encoding="utf-8")) if acc_json.is_file() else {
-    "mrcr": {}, "reasoning": {}, "kld_8k": {}
-}
+state = (
+    json.loads(acc_json.read_text(encoding="utf-8"))
+    if (acc_json.is_file() and not overwrite)
+    else {"mrcr": {}, "reasoning": {}, "kld_8k": {}}
+)
 
 def save_state():
     tmp = Path(str(acc_json) + ".tmp")
     tmp.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
     tmp.replace(acc_json)
 
-def run_lm_eval(model_id: str, arm: str, tasks: str, extra_args: list[str], out_subdir: Path) -> dict:
+def _total_vram_gib() -> float:
+    try:
+        import torch
+        if torch.cuda.is_available():
+            return sum(torch.cuda.get_device_properties(i).total_memory for i in range(torch.cuda.device_count())) / (1024 ** 3)
+    except Exception:
+        pass
+    return 80.0 * max(tp, 1)
+
+def run_lm_eval(model_id: str, arm: str, tasks: str, max_model_len: int, extra_args: list[str], out_subdir: Path) -> dict:
     out_subdir.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ)
     if arm.startswith("giga_") or arm.startswith("manifold_"):
@@ -784,10 +836,13 @@ def run_lm_eval(model_id: str, arm: str, tasks: str, extra_args: list[str], out_
             "GIGAKV_AUTO_ABSORB_RV": "1",
             "GIGAKV_5B_FP8_MMA": os.environ.get("GIGAKV_5B_FP8_MMA", "0"),
         })
+    else:
+        for k in ("GIGAKV_PROFILE", "MANIFOLD_KV_PROFILE", "GIGAKV_DTYPE", "MANIFOLD_KV", "GIGA_KV", "GIGAKV_AUTO_ABSORB_RV"):
+            env.pop(k, None)
     cmd = [
         "lm_eval", "--model", "vllm",
         "--model_args",
-        f"pretrained={model_id},tensor_parallel_size={tp},kv_cache_dtype={arm},gpu_memory_utilization={gpu_mem},max_model_len=262144",
+        f"pretrained={model_id},tensor_parallel_size={tp},kv_cache_dtype={arm},gpu_memory_utilization={gpu_mem},max_model_len={max_model_len}",
         "--tasks", tasks,
         "--batch_size", "auto",
         "--output_path", str(out_subdir),
@@ -799,36 +854,62 @@ def run_lm_eval(model_id: str, arm: str, tasks: str, extra_args: list[str], out_
     cands = sorted(out_subdir.rglob("results_*.json"))
     return json.loads(cands[-1].read_text(encoding="utf-8")) if cands else {}
 
-arms = ["auto", "fp8", "turboquant_4bit_nc", "giga_5b5b", "giga_4b4b"]
-for arm in arms:
-    if arm not in state["mrcr"]:
-        res = run_lm_eval(
-            "Qwen/Qwen3-30B-A3B-Instruct-2507", arm, "openai_mrcr_2needle",
-            ["--num_fewshot", "0"], out_dir / "stage2_raw" / "mrcr" / arm,
-        )
-        state["mrcr"][arm] = {"raw": res.get("results", {}), "auc": res.get("results", {}).get("openai_mrcr_2needle", {}).get("auc,none")}
-        save_state()
+total_vram_gib = _total_vram_gib()
+mrcr_model = "Qwen/Qwen3-8B" if l4_debug else "Qwen/Qwen3-30B-A3B-Instruct-2507"
+think_model = "Qwen/Qwen3-8B" if l4_debug else "Qwen/Qwen3-30B-A3B-Thinking-2507"
+arms = ["auto", "fp8", "giga_5b5b", "giga_4b4b"] if is_latest else ["auto", "fp8", "turboquant_4bit_nc", "giga_5b5b", "giga_4b4b"]
 
-    if arm not in state["reasoning"]:
-        tasks = "aime25,hendrycks_math500,gpqa_diamond_zeroshot"
-        if run_lcb:
-            tasks += ",livecodebench_v6"
+for arm in arms:
+    if overwrite or arm not in state["mrcr"]:
+        # BF16 256K on Qwen3-30B-A3B requires ~80.8 GiB (> 1x H100 80GB); cap to 131072 on <=84 GiB BF16
+        if l4_debug:
+            mrcr_max_len = 16384
+        else:
+            mrcr_max_len = 131072 if (arm == "auto" and total_vram_gib < 88.0) else 262144
+        extra_mrcr = ["--num_fewshot", "0"] + (["--limit", "10"] if l4_debug else [])
         res = run_lm_eval(
-            "Qwen/Qwen3-30B-A3B-Thinking-2507", arm, tasks,
-            ["--gen_kwargs", "temperature=0.6,top_p=0.95,max_gen_toks=32768"],
-            out_dir / "stage2_raw" / "reasoning" / arm,
+            mrcr_model, arm, "openai_mrcr_2needle", mrcr_max_len,
+            extra_mrcr, out_dir / "stage2_raw" / "mrcr" / arm,
         )
-        r = res.get("results", {})
-        state["reasoning"][arm] = {
-            "aime25": r.get("aime25", {}).get("exact_match,none"),
-            "math500": r.get("hendrycks_math500", {}).get("exact_match,none"),
-            "gpqa": r.get("gpqa_diamond_zeroshot", {}).get("acc,none"),
-            "lcb_v6": r.get("livecodebench_v6", {}).get("pass@1,none") if run_lcb else None,
+        m_res = res.get("results", {}).get("openai_mrcr_2needle", {})
+        state["mrcr"][arm] = {
+            "raw": res.get("results", {}),
+            "auc": m_res.get("auc,none"),
+            "256k": m_res.get("256k,none") or m_res.get("196608_262144,none"),
         }
         save_state()
 
+    if overwrite or arm not in state["reasoning"]:
+        task_specs = [
+            ("aime25", "aime25", 10, "exact_match,none"),
+            ("math500", "hendrycks_math500", 5, "exact_match,none"),
+            ("gpqa", "gpqa_diamond_zeroshot", 5, "acc,none"),
+        ]
+        if run_lcb:
+            task_specs.append(("lcb_v6", "livecodebench_v6", 5, "pass@1,none"))
+        arm_scores = {}
+        think_max_len = 16384 if l4_debug else 65536
+        for task_idx, (short_k, task_name, repeats, metric_k) in enumerate(task_specs, start=1):
+            n_rep = 1 if l4_debug else repeats
+            rep_vals = []
+            for rep in range(n_rep):
+                seed = 1000 * task_idx + rep
+                extra_r = ["--gen_kwargs", "temperature=0.6,top_p=0.95,max_gen_toks=32768", "--seed", str(seed)]
+                if l4_debug:
+                    extra_r += ["--limit", "4"]
+                res = run_lm_eval(
+                    think_model, arm, task_name, think_max_len,
+                    extra_r, out_dir / "stage2_raw" / "reasoning" / arm / f"{short_k}_r{rep}",
+                )
+                v = res.get("results", {}).get(task_name, {}).get(metric_k)
+                if v is not None:
+                    rep_vals.append(float(v))
+            arm_scores[short_k] = (sum(rep_vals) / len(rep_vals)) if rep_vals else None
+        state["reasoning"][arm] = arm_scores
+        save_state()
+
 # 3) Honest per-token-scaled FP8 vs giga_5b5b vs giga_4b4b 8K full-vocab KLD (50 held-out docs)
-if not all(k in state["kld_8k"] for k in ("fp8", "giga_5b5b", "giga_4b4b")):
+if overwrite or not all(k in state["kld_8k"] for k in ("fp8", "giga_5b5b", "giga_4b4b")):
     import torch
     import torch.nn.functional as F
     from datasets import load_dataset
@@ -836,14 +917,16 @@ if not all(k in state["kld_8k"] for k in ("fp8", "giga_5b5b", "giga_4b4b")):
     from gigakv.codec import encode as giga_encode, decode as giga_decode
     from gigakv.layout import PRESETS
 
-    kld_model_id = "Qwen/Qwen3-30B-A3B-Instruct-2507"
+    kld_model_id = mrcr_model
+    kld_seq_len = 2048 if l4_debug else 8192
+    kld_target_docs = 4 if l4_debug else 50
     tok = AutoTokenizer.from_pretrained(kld_model_id)
     ds = load_dataset("wikitext", "wikitext-103-raw-v1", split="test")
     texts = [r["text"] for r in ds if len(r["text"]) > 200]
     joined = "\n\n".join(texts)
     all_ids = tok(joined, return_tensors="pt", add_special_tokens=False)["input_ids"][0]
-    n_docs = min(50, len(all_ids) // 8192)
-    docs = [all_ids[i * 8192 : (i + 1) * 8192] for i in range(n_docs)]
+    n_docs = min(kld_target_docs, len(all_ids) // kld_seq_len)
+    docs = [all_ids[i * kld_seq_len : (i + 1) * kld_seq_len] for i in range(n_docs)]
 
     mdl = AutoModelForCausalLM.from_pretrained(kld_model_id, torch_dtype=torch.bfloat16, device_map="auto")
     mdl.eval()
@@ -893,7 +976,7 @@ if not all(k in state["kld_8k"] for k in ("fp8", "giga_5b5b", "giga_4b4b")):
 
     def _eval_kld_mode(mode: str) -> float:
         klds = []
-        prefix_len = 8128  # exact multiple of sub_block=64
+        prefix_len = ((kld_seq_len - 64) // 64) * 64  # exact multiple of sub_block=64
         with torch.no_grad():
             for seq in docs:
                 inp = seq[:-1].unsqueeze(0).to(mdl.device)
@@ -923,8 +1006,8 @@ if not all(k in state["kld_8k"] for k in ("fp8", "giga_5b5b", "giga_4b4b")):
         return float(sum(klds) / max(len(klds), 1))
 
     for mode, scaling in (("fp8", "per_token_dynamic"), ("giga_5b5b", "gigakv_5b5b"), ("giga_4b4b", "gigakv_4b4b")):
-        if mode not in state["kld_8k"]:
-            state["kld_8k"][mode] = {"kld": round(_eval_kld_mode(mode), 6), "n_docs": n_docs, "seq_len": 8192, "scaling": scaling}
+        if overwrite or mode not in state["kld_8k"]:
+            state["kld_8k"][mode] = {"kld": round(_eval_kld_mode(mode), 6), "n_docs": n_docs, "seq_len": kld_seq_len, "scaling": scaling}
             save_state()
 
 print(f"[Stage 2] Accuracy checkpoint saved: {acc_json}")

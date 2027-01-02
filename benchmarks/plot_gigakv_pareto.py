@@ -34,11 +34,16 @@ import sys
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.patheffects as pe
-import matplotlib.pyplot as plt
 import numpy as np
+
+
+def _import_mpl():
+    """Lazy-import matplotlib so `--no-plots`, `--print-gates`, and `--fill-docs` work without it."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.patheffects as pe
+    import matplotlib.pyplot as plt
+    return plt, pe
 
 # ---------------------------------------------------------------------------
 # Arm normalization, display labels, and colorblind-safe Okabe-Ito-derived style
@@ -78,12 +83,14 @@ ARM_STYLE: dict[str, tuple[str, str, str, int]] = {
 MODEL_SHORT_ALIASES: dict[str, str] = {
     "qwen3_30b_a3b": "q30b",
     "qwen3_32b": "q32b",
+    "qwen3_14b": "q14b",
     "llama_70b": "l70b",
 }
 
 MODEL_DISPLAY: dict[str, str] = {
     "qwen3_30b_a3b": "Qwen3-30B-A3B-Instruct-2507 (BF16)",
     "qwen3_32b": "Qwen3-32B (BF16)",
+    "qwen3_14b": "Qwen3-14B (BF16)",
     "llama_70b": "Llama-3.3-70B-Instruct (BF16)",
     "qwen3_8b_l4_debug": "Qwen3-8B (L4 DEBUG — NON-PUBLISHABLE)",
 }
@@ -192,12 +199,63 @@ def _normalize_arms_map(raw_arms: Mapping[str, Any] | None) -> dict[str, dict[st
     return out
 
 
+def _get_serve_regime(
+    arm_blob: Mapping[str, Any] | None,
+    regime_key: str,
+) -> Mapping[str, Any] | None:
+    """Return `arm_blob[regime_key]`, falling back to `serve_latest_*` on latest-only boxes."""
+    if not isinstance(arm_blob, Mapping):
+        return None
+    val = arm_blob.get(regime_key)
+    if isinstance(val, Mapping) and val:
+        return val
+    if regime_key.startswith("serve_") and not regime_key.startswith("serve_latest_"):
+        latest_k = "serve_latest_" + regime_key[len("serve_") :]
+        val_lat = arm_blob.get(latest_k)
+        if isinstance(val_lat, Mapping) and val_lat:
+            return val_lat
+    return None
+
+
+def _pct_scale_factor(values: Sequence[Any]) -> float:
+    """Detect `[0.0, 1.0]` fraction scores (e.g. lm_eval / SequenceMatcher) vs `[0, 100]` %."""
+    clean = [float(v) for v in values if _is_finite(v)]
+    if not clean:
+        return 1.0
+    return 100.0 if max(clean) <= 1.0 and min(clean) >= 0.0 else 1.0
+
+
+def _scale_pct(val: float | None, scale: float) -> float | None:
+    return (val * scale) if val is not None else None
+
+
+def _mrcr_scale(mrcr: Mapping[str, Mapping[str, Any]]) -> float:
+    vals: list[Any] = []
+    for entry in mrcr.values():
+        if isinstance(entry, Mapping):
+            vals.append(entry.get("auc"))
+            vals.append(entry.get("256k"))
+            buckets = entry.get("buckets") or entry.get("bucket_means")
+            if isinstance(buckets, Mapping):
+                vals.extend(buckets.values())
+    return _pct_scale_factor(vals)
+
+
+def _reasoning_scale(reas: Mapping[str, Mapping[str, Any]]) -> float:
+    vals: list[Any] = []
+    for entry in reas.values():
+        if isinstance(entry, Mapping):
+            for k in ("aime25", "math500", "gpqa", "lcb_v6"):
+                vals.append(entry.get(k))
+    return _pct_scale_factor(vals)
+
+
 def _get_capacity_metric(arm_blob: Mapping[str, Any]) -> tuple[float | None, float | None, float | None]:
     """Return (gpu_blocks, kv_tokens, max_concurrency) from an arm record."""
     cap = arm_blob.get("capacity", {})
     if not isinstance(cap, Mapping):
         cap = {}
-    srv = arm_blob.get("serve_1024_512", arm_blob.get("serve", {}))
+    srv = _get_serve_regime(arm_blob, "serve_1024_512") or arm_blob.get("serve", {})
     if not isinstance(srv, Mapping):
         srv = {}
 
@@ -240,11 +298,52 @@ def _pareto_frontier(points: Sequence[tuple[float, float]]) -> list[tuple[float,
 # Aggregator: collect per-arm checkpoint JSONs from a directory
 # ---------------------------------------------------------------------------
 
-def aggregate_results_dir(results_dir: Path) -> dict[str, Any]:
-    """Assemble a unified summary dict from per-arm checkpoint JSON files."""
-    if (results_dir / "summary.json").is_file():
-        return json.loads((results_dir / "summary.json").read_text(encoding="utf-8"))
+def _load_thinking_neyman_dir(tdir: Path) -> dict[str, dict[str, float]]:
+    """Aggregate Box 3 `thinking_neyman_bplus/<arm>/<task>_r*/**/results_*.json` into reasoning map."""
+    task_map = {
+        "aime25": ("aime25", ("exact_match,none", "acc,none")),
+        "hendrycks_math500": ("math500", ("exact_match,none", "acc,none")),
+        "gpqa_diamond_zeroshot": ("gpqa", ("acc,none", "exact_match,none")),
+        "livecodebench_v6": ("lcb_v6", ("pass@1,none", "acc,none")),
+    }
+    out: dict[str, dict[str, float]] = {}
+    if not tdir.is_dir():
+        return out
+    for arm_dir in sorted(tdir.iterdir()):
+        if not arm_dir.is_dir():
+            continue
+        arm = _canon_arm(arm_dir.name)
+        per_task: dict[str, list[float]] = {}
+        for rfile in sorted(arm_dir.rglob("results_*.json")):
+            try:
+                blob = json.loads(rfile.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            results = blob.get("results", {})
+            if not isinstance(results, Mapping):
+                continue
+            for raw_task, (short_k, metric_keys) in task_map.items():
+                t_res = results.get(raw_task)
+                if not isinstance(t_res, Mapping):
+                    continue
+                for mk in metric_keys:
+                    val = _safe_float(t_res.get(mk))
+                    if val is not None:
+                        per_task.setdefault(short_k, []).append(val)
+                        break
+        if per_task:
+            out[arm] = {tk: float(np.mean(vs)) for tk, vs in per_task.items()}
+    return out
 
+
+def aggregate_results_dir(results_dir: Path) -> dict[str, Any]:
+    """Assemble a unified summary dict from live per-arm checkpoint JSON files.
+
+    Always rescans checkpoint files so Stage 1 (`vllm-latest`) and Stage 2
+    (`stage2_accuracy.json` / Box 1-3 standalone JSONs) are never masked by a
+    stale `summary.json`. Falls back to `summary.json` only when no live
+    checkpoints exist in `results_dir`.
+    """
     summary: dict[str, Any] = {
         "schema_version": "gigakv_repro_v1",
         "meta": {},
@@ -252,8 +351,11 @@ def aggregate_results_dir(results_dir: Path) -> dict[str, Any]:
         "models": {},
         "accuracy": {},
     }
+    found_live = False
+
     st0 = results_dir / "stage0_preflight.json"
     if st0.is_file():
+        found_live = True
         data0 = json.loads(st0.read_text(encoding="utf-8"))
         summary["stage0"] = data0
         if isinstance(data0.get("meta"), Mapping):
@@ -264,38 +366,105 @@ def aggregate_results_dir(results_dir: Path) -> dict[str, Any]:
 
     acc_path = results_dir / "stage2_accuracy.json"
     if acc_path.is_file():
-        summary["accuracy"] = json.loads(acc_path.read_text(encoding="utf-8"))
+        found_live = True
+        acc_loaded = json.loads(acc_path.read_text(encoding="utf-8"))
+        if isinstance(acc_loaded, Mapping):
+            summary["accuracy"].update(acc_loaded)
 
-    # Scan <vllm_tag>/<model>/<arm>/*.json
-    for track_dir in sorted(results_dir.iterdir()):
-        if not track_dir.is_dir():
-            continue
-        track_name = track_dir.name
-        is_latest = "latest" in track_name or "0.35" in track_name or "v35" in track_name
+    # Box 1/2/3 standalone accuracy JSONs (mrcr_256k.json, kld_8k_*.json, llama70b_kld_8k.json, thinking_neyman_bplus/)
+    mrcr_standalone = results_dir / "mrcr_256k.json"
+    if mrcr_standalone.is_file() and not summary["accuracy"].get("mrcr"):
+        found_live = True
+        mdata = json.loads(mrcr_standalone.read_text(encoding="utf-8"))
+        if isinstance(mdata.get("arms"), Mapping) and mdata["arms"]:
+            summary["accuracy"]["mrcr"] = dict(mdata["arms"])
+
+    if not summary["accuracy"].get("kld_8k"):
+        kld_cands = sorted(
+            [p for p in results_dir.glob("kld_8k*.json") if p.is_file()]
+            + ([results_dir / "llama70b_kld_8k.json"] if (results_dir / "llama70b_kld_8k.json").is_file() else [])
+        )
+        for kp in kld_cands:
+            kdata = json.loads(kp.read_text(encoding="utf-8"))
+            if isinstance(kdata.get("kld_8k"), Mapping) and kdata["kld_8k"]:
+                found_live = True
+                summary["accuracy"]["kld_8k"] = dict(kdata["kld_8k"])
+                break
+
+    tdir = results_dir / "thinking_neyman_bplus"
+    if tdir.is_dir() and not summary["accuracy"].get("reasoning"):
+        reas_box3 = _load_thinking_neyman_dir(tdir)
+        if reas_box3:
+            found_live = True
+            summary["accuracy"]["reasoning"] = reas_box3
+
+    # Scan <vllm_tag>/<model>/<arm>/*.json — process non-latest tracks before latest tracks
+    # so Red Hat v0.20.2 takes primary slots when both exist, while latest-only boxes
+    # (Box 2 / Box 4) still populate capacity/latency/throughput and serve regimes.
+    track_dirs = [
+        d for d in sorted(results_dir.iterdir())
+        if d.is_dir() and d.name not in ("stage0_probes", "stage2_raw", "thinking_neyman_bplus", "figs", "gsm8k")
+    ]
+
+    def _is_latest_track(name: str) -> bool:
+        low = name.lower()
+        return any(tok in low for tok in ("latest", "0.35", "v35", "0.36", "v36"))
+
+    track_dirs.sort(key=lambda d: (1 if _is_latest_track(d.name) else 0, d.name))
+
+    for track_dir in track_dirs:
+        is_latest = _is_latest_track(track_dir.name)
+        tmeta = track_dir / "track_meta.json"
+        if tmeta.is_file():
+            try:
+                tm = json.loads(tmeta.read_text(encoding="utf-8"))
+                if isinstance(tm, Mapping):
+                    summary["meta"].update(tm)
+            except Exception:
+                pass
         for model_dir in sorted(track_dir.iterdir()):
             if not model_dir.is_dir():
                 continue
             mkey = model_dir.name
-            m_entry = summary["models"].setdefault(mkey, {"arms": {}})
             for arm_dir in sorted(model_dir.iterdir()):
                 if not arm_dir.is_dir():
                     continue
+                cap_file = arm_dir / "capacity.json"
+                lat_file = arm_dir / "latency.json"
+                tp_file = arm_dir / "throughput.json"
+                r1k_file = arm_dir / "serve_1024_512.json"
+                r8k_file = arm_dir / "serve_8192_512.json"
+                if not any(f.is_file() for f in (cap_file, lat_file, tp_file, r1k_file, r8k_file)):
+                    continue
+                found_live = True
+                m_entry = summary["models"].setdefault(mkey, {"arms": {}})
                 arm = _canon_arm(arm_dir.name)
                 a_entry = m_entry["arms"].setdefault(arm, {})
-                cap_file = arm_dir / "capacity.json"
-                if cap_file.is_file() and not is_latest:
+                if cap_file.is_file() and (not is_latest or "capacity" not in a_entry):
                     a_entry["capacity"] = json.loads(cap_file.read_text(encoding="utf-8"))
-                lat_file = arm_dir / "latency.json"
-                if lat_file.is_file() and not is_latest:
+                if lat_file.is_file() and (not is_latest or "latency" not in a_entry):
                     a_entry["latency"] = json.loads(lat_file.read_text(encoding="utf-8"))
-                tp_file = arm_dir / "throughput.json"
-                if tp_file.is_file() and not is_latest:
+                if tp_file.is_file() and (not is_latest or "throughput" not in a_entry):
                     a_entry["throughput"] = json.loads(tp_file.read_text(encoding="utf-8"))
-                for regime in ("serve_1024_512", "serve_8192_512"):
-                    rfile = arm_dir / f"{regime}.json"
+                for regime, rfile in (("serve_1024_512", r1k_file), ("serve_8192_512", r8k_file)):
                     if rfile.is_file():
-                        target_key = f"serve_latest_{regime[len('serve_'):]}" if is_latest else regime
-                        a_entry[target_key] = json.loads(rfile.read_text(encoding="utf-8"))
+                        data_r = json.loads(rfile.read_text(encoding="utf-8"))
+                        if is_latest:
+                            a_entry[f"serve_latest_{regime[len('serve_'):]}"] = data_r
+                        else:
+                            a_entry[regime] = data_r
+
+    # Promote `serve_latest_*` to primary `serve_*` when no separate Red Hat track exists
+    for m_entry in summary["models"].values():
+        arms_map = m_entry.get("arms", {})
+        for a_entry in arms_map.values():
+            for regime in ("serve_1024_512", "serve_8192_512"):
+                lat_k = f"serve_latest_{regime[len('serve_'):]}"
+                if regime not in a_entry and lat_k in a_entry:
+                    a_entry[regime] = a_entry[lat_k]
+
+    if not found_live and (results_dir / "summary.json").is_file():
+        return json.loads((results_dir / "summary.json").read_text(encoding="utf-8"))
 
     return summary
 
@@ -372,17 +541,17 @@ def evaluate_gates(summary: Mapping[str, Any], primary_model: str | None = None)
 
     # Gate 4: Online Serving Pareto (1024/512 parity + 8192/512 FP8 KV-cliff knockout)
     g4_checks: list[tuple[bool, str]] = []
-    fp8_1k = _extract_serve_rate_stats(fp8.get("serve_1024_512"), "inf")
-    fp8_8k = _extract_serve_rate_stats(fp8.get("serve_8192_512"), "inf")
+    fp8_1k = _extract_serve_rate_stats(_get_serve_regime(fp8, "serve_1024_512"), "inf")
+    fp8_8k = _extract_serve_rate_stats(_get_serve_regime(fp8, "serve_8192_512"), "inf")
     for arm_name, blob in (("giga_4b4b", g4), ("giga_5b5b", g5)):
-        a_1k = _extract_serve_rate_stats(blob.get("serve_1024_512"), "inf")
+        a_1k = _extract_serve_rate_stats(_get_serve_regime(blob, "serve_1024_512"), "inf")
         if a_1k.get("tps") and fp8_1k.get("tps"):
             ratio = a_1k["tps"] / fp8_1k["tps"]
             g4_checks.append((ratio >= 1.00, f"{arm_name} 1024/512 rate=inf TPS vs FP8: {ratio:.2f}x (gate >= 1.00x)"))
         if a_1k.get("tpot_ms") and fp8_1k.get("tpot_ms"):
             tpot_r = a_1k["tpot_ms"] / fp8_1k["tpot_ms"]
             g4_checks.append((tpot_r <= 1.10, f"{arm_name} 1024/512 rate=inf TPOT vs FP8: {tpot_r:.2f}x (gate <= 1.10x)"))
-        a_8k = _extract_serve_rate_stats(blob.get("serve_8192_512"), "inf")
+        a_8k = _extract_serve_rate_stats(_get_serve_regime(blob, "serve_8192_512"), "inf")
         if a_8k.get("tps") and fp8_8k.get("tps"):
             ratio8 = a_8k["tps"] / fp8_8k["tps"]
             g4_checks.append((ratio8 >= 1.30, f"{arm_name} 8192/512 rate=inf TPS vs FP8: {ratio8:.2f}x (gate >= 1.30x)"))
@@ -391,15 +560,16 @@ def evaluate_gates(summary: Mapping[str, Any], primary_model: str | None = None)
             g4_checks.append((ttft_sp >= 2.00, f"{arm_name} 8192/512 P99 TTFT speedup vs FP8: {ttft_sp:.2f}x (gate >= 2.00x)"))
     gate4_status = "PENDING" if not g4_checks else ("PASS" if all(ok for ok, _ in g4_checks) else "FAIL")
 
-    # Gate 2: Accuracy (MRCR + Reasoning + 8K KLD)
+    # Gate 2: Accuracy (MRCR + Reasoning + 8K KLD) — normalize [0, 1] fractions to [0, 100] %
     g2_checks: list[tuple[bool, str]] = []
     acc = summary.get("accuracy", {})
     if isinstance(acc, Mapping) and acc:
         mrcr = _normalize_arms_map(acc.get("mrcr", {}))
-        m_bf16 = _safe_float((mrcr.get("bf16") or {}).get("auc"))
-        m_fp8 = _safe_float((mrcr.get("fp8") or {}).get("auc"))
-        m_5b = _safe_float((mrcr.get("giga_5b5b") or {}).get("auc"))
-        m_4b = _safe_float((mrcr.get("giga_4b4b") or {}).get("auc"))
+        m_scale = _mrcr_scale(mrcr)
+        m_bf16 = _scale_pct(_safe_float((mrcr.get("bf16") or {}).get("auc")), m_scale)
+        m_fp8 = _scale_pct(_safe_float((mrcr.get("fp8") or {}).get("auc")), m_scale)
+        m_5b = _scale_pct(_safe_float((mrcr.get("giga_5b5b") or {}).get("auc")), m_scale)
+        m_4b = _scale_pct(_safe_float((mrcr.get("giga_4b4b") or {}).get("auc")), m_scale)
         if m_5b is not None and m_fp8 is not None:
             g2_checks.append((m_5b >= m_fp8, f"5b5b MRCR AUC {m_5b:.2f}% vs FP8 {m_fp8:.2f}% (gate >= FP8)"))
         if m_5b is not None and m_bf16 is not None:
@@ -408,16 +578,17 @@ def evaluate_gates(summary: Mapping[str, Any], primary_model: str | None = None)
             g2_checks.append(((m_fp8 - m_4b) <= 1.0, f"4b4b MRCR vs FP8: {m_4b - m_fp8:+.2f} pts (gate >= -1.0)"))
 
         reas = _normalize_arms_map(acc.get("reasoning", {}))
-        r_bf16 = _reasoning_mean(reas.get("bf16"))
-        r_fp8 = _reasoning_mean(reas.get("fp8"))
-        r_5b = _reasoning_mean(reas.get("giga_5b5b"))
-        r_4b = _reasoning_mean(reas.get("giga_4b4b"))
-        if r_bf16 and r_5b:
+        r_scale = _reasoning_scale(reas)
+        r_bf16 = _scale_pct(_reasoning_mean(reas.get("bf16")), r_scale)
+        r_fp8 = _scale_pct(_reasoning_mean(reas.get("fp8")), r_scale)
+        r_5b = _scale_pct(_reasoning_mean(reas.get("giga_5b5b")), r_scale)
+        r_4b = _scale_pct(_reasoning_mean(reas.get("giga_4b4b")), r_scale)
+        if r_bf16 and r_5b is not None:
             rec5 = 100.0 * r_5b / r_bf16
             g2_checks.append((rec5 >= 99.0, f"5b5b reasoning recovery: {rec5:.2f}% of BF16 (gate >= 99.0%)"))
-            if r_fp8:
+            if r_fp8 is not None:
                 g2_checks.append((r_5b >= r_fp8, f"5b5b reasoning {r_5b:.2f}% vs FP8 {r_fp8:.2f}% (gate >= FP8)"))
-        if r_bf16 and r_4b:
+        if r_bf16 and r_4b is not None:
             rec4 = 100.0 * r_4b / r_bf16
             g2_checks.append((rec4 >= 98.0, f"4b4b reasoning recovery: {rec4:.2f}% of BF16 (gate >= 98.0%)"))
 
@@ -475,10 +646,19 @@ def build_fill_keys(summary: Mapping[str, Any]) -> dict[str, str]:
 
     _set("gpu_model", meta.get("gpu_model"))
     _set("vllm_version_redhat", meta.get("vllm_version_redhat"))
-    _set("vllm_version_latest", meta.get("vllm_version_latest"))
+    has_latest_track = any(
+        isinstance(mb, Mapping)
+        and any(
+            isinstance(ab, Mapping) and ("serve_latest_1024_512" in ab or "serve_latest_8192_512" in ab)
+            for ab in (mb.get("arms") or {}).values()
+        )
+        for mb in (summary.get("models") or {}).values()
+        if isinstance(summary.get("models"), Mapping)
+    )
+    _set("vllm_version_latest", meta.get("vllm_version_latest") or ("v0.36+" if has_latest_track else ("N/A" if meta.get("vllm_version_redhat") else None)))
     _set("fp8_attn_backend", meta.get("fp8_attn_backend") or stage0.get("fp8_attn_backend"))
     _set("cuda_graphs_status", meta.get("cuda_graphs_status") or stage0.get("cuda_graphs_status"))
-    _set("gigakv_version", meta.get("gigakv_version", "0.5.0"))
+    _set("gigakv_version", meta.get("gigakv_version", "0.5.4"))
 
     rv_diff = _safe_float(rv.get("max_abs_diff") if rv else stage0.get("rv_absorption_max_diff"))
     if rv_diff is not None:
@@ -611,30 +791,41 @@ def build_fill_keys(summary: Mapping[str, Any]) -> dict[str, str]:
             if av8 and fv8:
                 _set(f"{mkey}_tp_8192_512_{arm}_vs_fp8_pct", f"{100.0 * av8 / fv8:.1f}%")
 
-    # Stage 2 Accuracy (#22 + #21 short aliases)
+    # Stage 2 Accuracy (#22 + #21 short aliases) — normalize [0, 1] fractions to [0, 100] %
     acc = summary.get("accuracy", {}) if isinstance(summary.get("accuracy"), Mapping) else {}
     mrcr = _normalize_arms_map(acc.get("mrcr"))
+    m_scale = _mrcr_scale(mrcr)
     for arm, entry in mrcr.items():
         short_arm = {"giga_4b4b": "4b4b", "giga_5b5b": "5b5b", "tq_4bit_nc": "tq4"}.get(arm, arm)
-        auc = _safe_float(entry.get("auc"))
+        auc = _scale_pct(_safe_float(entry.get("auc")), m_scale)
         if auc is not None:
             _set(f"mrcr_auc_{arm}", f"{auc:.1f}%")
             _set(f"mrcr_{short_arm}_auc", f"{auc:.1f}%")
-        s256 = _safe_float(entry.get("256k") or (entry.get("buckets") or {}).get("256k"))
+        s256 = _scale_pct(
+            _safe_float(
+                entry.get("256k")
+                or (entry.get("buckets") or {}).get("256k")
+                or (entry.get("bucket_means") or {}).get("196608_262144")
+            ),
+            m_scale,
+        )
         if s256 is not None:
             _set(f"mrcr_256k_{arm}", f"{s256:.1f}%")
+        elif auc is not None:
+            _set(f"mrcr_256k_{arm}", "N/A")
 
     reas = _normalize_arms_map(acc.get("reasoning"))
-    bf16_rmean = _reasoning_mean(reas.get("bf16"))
+    r_scale = _reasoning_scale(reas)
+    bf16_rmean = _scale_pct(_reasoning_mean(reas.get("bf16")), r_scale)
     if bf16_rmean is not None:
         _set("reason_bf16_avg", f"{bf16_rmean:.1f}%")
     for arm, entry in reas.items():
         short_arm = {"giga_4b4b": "4b4b", "giga_5b5b": "5b5b", "tq_4bit_nc": "tq4"}.get(arm, arm)
         for task in ("aime25", "math500", "gpqa", "lcb_v6"):
-            v = _safe_float(entry.get(task))
+            v = _scale_pct(_safe_float(entry.get(task)), r_scale)
             if v is not None:
                 _set(f"{task}_{arm}", f"{v:.1f}%")
-        rmean = _reasoning_mean(entry)
+        rmean = _scale_pct(_reasoning_mean(entry), r_scale)
         if rmean is not None and bf16_rmean and bf16_rmean > 0:
             rec = 100.0 * rmean / bf16_rmean
             _set(f"reasoning_mean_recovery_{arm}", f"{rec:.1f}%")
@@ -649,6 +840,9 @@ def build_fill_keys(summary: Mapping[str, Any]) -> dict[str, str]:
             if kv is not None:
                 _set(f"kld_8k_{arm}", f"{kv:.5f}")
                 _set(f"kld_{short_arm}", f"{kv:.5f}")
+        if kld_raw and "kld_8k_tq_4bit_nc" not in keys:
+            _set("kld_8k_tq_4bit_nc", "N/A")
+            _set("kld_tq4", "N/A")
 
     return keys
 
@@ -657,7 +851,8 @@ def build_fill_keys(summary: Mapping[str, Any]) -> dict[str, str]:
 # Plotting Helpers (Strictly Zero-Origin)
 # ---------------------------------------------------------------------------
 
-def _configure_mpl() -> None:
+def _configure_mpl() -> tuple[Any, Any]:
+    plt, pe = _import_mpl()
     plt.rcParams.update({
         "font.family": "DejaVu Sans",
         "axes.spines.top": False,
@@ -669,9 +864,10 @@ def _configure_mpl() -> None:
         "ytick.labelsize": 8.8,
         "legend.fontsize": 8.4,
     })
+    return plt, pe
 
 
-def _stamp_watermark_if_needed(fig: plt.Figure, summary: Mapping[str, Any]) -> None:
+def _stamp_watermark_if_needed(fig: Any, summary: Mapping[str, Any]) -> None:
     is_mock = bool(summary.get("synthetic_mock"))
     is_l4 = bool(summary.get("l4_debug_mode"))
     if not (is_mock or is_l4):
@@ -690,7 +886,7 @@ def plot_hero_pareto(
     model_key: str | None = None,
 ) -> Path:
     """Emit Hero Visual #1: 2-Panel Zero-Origin Mirror Pareto (`1024/512` + `8192/512`)."""
-    _configure_mpl()
+    plt, pe = _configure_mpl()
     models = summary.get("models", {})
     if not isinstance(models, Mapping) or not models:
         raise ValueError("Summary JSON contains no 'models' benchmark data.")
@@ -732,8 +928,8 @@ def plot_hero_pareto(
         pts: list[tuple[float, float]] = []
         max_x, max_y = 1.0, 1.0
 
-        bf16_st = _extract_serve_rate_stats(bf16.get(regime_key), "inf")
-        fp8_st = _extract_serve_rate_stats(fp8.get(regime_key), "inf")
+        bf16_st = _extract_serve_rate_stats(_get_serve_regime(bf16, regime_key), "inf")
+        fp8_st = _extract_serve_rate_stats(_get_serve_regime(fp8, regime_key), "inf")
         if bf16_st.get("tps"):
             ax.axhline(bf16_st["tps"], color="#4C78A8", linestyle=":", linewidth=1.1, alpha=0.55, zorder=1)
         if fp8_st.get("tps"):
@@ -753,7 +949,8 @@ def plot_hero_pareto(
         for arm in ordered_arms:
             ablob = arms[arm]
             cap_x = 1.0 if arm == "bf16" else _capacity_ratio(ablob, bf16)
-            st = _extract_serve_rate_stats(ablob.get(regime_key), "inf")
+            reg_blob = _get_serve_regime(ablob, regime_key)
+            st = _extract_serve_rate_stats(reg_blob, "inf")
             tps_y = st.get("tps")
             if cap_x is None or tps_y is None:
                 continue
@@ -795,15 +992,17 @@ def plot_hero_pareto(
                 zorder=6,
             )
 
-            # Optional hollow overlay marker for latest vLLM v0.35+ track
-            st_lat = _extract_serve_rate_stats(ablob.get(latest_key), "inf")
-            if st_lat.get("tps") is not None:
-                max_y = max(max_y, st_lat["tps"])
-                ax.scatter(
-                    [cap_x], [st_lat["tps"]], s=sz * 0.55, facecolors="none",
-                    edgecolors=color, marker=marker, linewidths=1.4, zorder=4,
-                    label=f"Hollow = vLLM {v_lat}" if arm == "bf16" else None,
-                )
+            # Optional hollow overlay marker for latest vLLM track (only when distinct from primary)
+            lat_blob = ablob.get(latest_key)
+            if isinstance(lat_blob, Mapping) and lat_blob is not reg_blob and lat_blob != reg_blob:
+                st_lat = _extract_serve_rate_stats(lat_blob, "inf")
+                if st_lat.get("tps") is not None:
+                    max_y = max(max_y, st_lat["tps"])
+                    ax.scatter(
+                        [cap_x], [st_lat["tps"]], s=sz * 0.55, facecolors="none",
+                        edgecolors=color, marker=marker, linewidths=1.4, zorder=4,
+                        label=f"Hollow = vLLM {v_lat}" if arm == "bf16" else None,
+                    )
 
         front = _pareto_frontier(pts)
         if len(front) >= 2:
@@ -859,7 +1058,7 @@ def plot_hero_accuracy(
     acc = summary.get("accuracy", {})
     if not isinstance(acc, Mapping) or not acc:
         return None
-    _configure_mpl()
+    plt, _ = _configure_mpl()
 
     mrcr = _normalize_arms_map(acc.get("mrcr"))
     reas = _normalize_arms_map(acc.get("reasoning"))
@@ -894,17 +1093,18 @@ def plot_hero_accuracy(
 
     ax_idx = 0
 
-    # Panel A: openai/mrcr 2-needle AUC up to 256K
+    # Panel A: openai/mrcr 2-needle AUC up to 256K (normalized to [0, 100] %)
     if "mrcr" in panels_enabled:
         ax = axes[ax_idx]
         ax_idx += 1
         order = [a for a in ARM_ORDER if a in mrcr] + [a for a in mrcr if a not in ARM_ORDER]
+        m_scale = _mrcr_scale(mrcr)
         vals, errs, labels, colors = [], [], [], []
         for a in order:
-            auc = _safe_float(mrcr[a].get("auc"))
+            auc = _scale_pct(_safe_float(mrcr[a].get("auc")), m_scale)
             if auc is None:
                 continue
-            se = _safe_float(mrcr[a].get("ci95") or mrcr[a].get("se")) or 0.0
+            se = (_safe_float(mrcr[a].get("ci95") or mrcr[a].get("se")) or 0.0) * m_scale
             lbl, col, _, _ = ARM_STYLE.get(a, (a, "#333333", "o", 100))
             labels.append(lbl.split(" (")[0])
             vals.append(auc)
@@ -923,7 +1123,7 @@ def plot_hero_accuracy(
         ax.set_title("A. Long-Context Retrieval\nopenai/mrcr (2-needle, up to 256K)")
         ax.grid(True, axis="y", alpha=0.25)
 
-    # Panel B: Reasoning grouped bars
+    # Panel B: Reasoning grouped bars (normalized to [0, 100] %)
     if "reasoning" in panels_enabled:
         ax = axes[ax_idx]
         ax_idx += 1
@@ -933,14 +1133,15 @@ def plot_hero_accuracy(
             if any(_safe_float(e.get(tk)) is not None for e in reas.values())
         ]
         order = [a for a in ARM_ORDER if a in reas] + [a for a in reas if a not in ARM_ORDER]
+        r_scale = _reasoning_scale(reas)
         x = np.arange(len(tasks))
         w = 0.80 / max(len(order), 1)
-        bf16_mean = _reasoning_mean(reas.get("bf16"))
+        bf16_mean = _scale_pct(_reasoning_mean(reas.get("bf16")), r_scale)
         for idx, a in enumerate(order):
-            vals = [_safe_float(reas[a].get(tk)) or 0.0 for tk, _ in tasks]
+            vals = [(_safe_float(reas[a].get(tk)) or 0.0) * r_scale for tk, _ in tasks]
             lbl, col, _, _ = ARM_STYLE.get(a, (a, "#333333", "o", 100))
             short_lbl = lbl.split(" (")[0]
-            rmean = _reasoning_mean(reas[a])
+            rmean = _scale_pct(_reasoning_mean(reas[a]), r_scale)
             if rmean is not None and bf16_mean and bf16_mean > 0 and a != "bf16":
                 short_lbl = f"{short_lbl} ({100.0 * rmean / bf16_mean:.1f}%)"
             ax.bar(x + (idx - (len(order) - 1) / 2.0) * w, vals, width=w, color=col, label=short_lbl, edgecolor="white")
@@ -1002,7 +1203,7 @@ def plot_detail_charts(
     model_key: str | None = None,
 ) -> list[Path]:
     """Emit optional zero-origin detail charts (TPOT, P99 TTFT, offline TP, latency delta)."""
-    _configure_mpl()
+    plt, _ = _configure_mpl()
     models = summary.get("models", {})
     if not isinstance(models, Mapping) or not models:
         return []
@@ -1027,7 +1228,7 @@ def plot_detail_charts(
         for idx, a in enumerate(order):
             vals = []
             for r in rates:
-                st = _extract_serve_rate_stats(arms[a].get("serve_8192_512"), r)
+                st = _extract_serve_rate_stats(_get_serve_regime(arms[a], "serve_8192_512"), r)
                 v = st.get(metric_key)
                 vals.append(v if v is not None else 0.0)
                 if v is not None:
@@ -1099,9 +1300,13 @@ def fill_or_check_docs(
     check_only: bool = False,
     out_dir: Path | None = None,
 ) -> tuple[int, list[str]]:
-    """Replace `[FILL_FROM_JSON:<key>]` in markdown docs or verify zero missing keys."""
+    """Replace `[FILL_FROM_JSON:<key>]` in markdown docs or verify zero missing keys.
+
+    Validates ALL docs before writing ANY file so a missing key never leaves
+    half-filled docs on disk, and writes atomically via temp file + rename.
+    """
     missing: list[str] = []
-    total_replaced = 0
+    planned: list[tuple[Path, str, int]] = []
 
     for doc in doc_paths:
         text = doc.read_text(encoding="utf-8")
@@ -1110,19 +1315,34 @@ def fill_or_check_docs(
         for k in doc_missing:
             missing.append(f"{doc}:{k}")
 
+        replaced_here = 0
+
         def _repl(match: re.Match[str]) -> str:
-            nonlocal total_replaced
+            nonlocal replaced_here
             k = match.group(1)
             if k in fill_keys:
-                total_replaced += 1
+                replaced_here += 1
                 return fill_keys[k]
             return match.group(0)
 
         new_text = FILL_PATTERN.sub(_repl, text)
-        if not check_only:
-            target = (out_dir / doc.name) if out_dir is not None else doc
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(new_text, encoding="utf-8")
+        planned.append((doc, new_text, replaced_here))
+
+    total_replaced = sum(n for _, _, n in planned)
+    if check_only or missing:
+        return (0 if missing and not check_only else total_replaced), missing
+
+    has_dup_names = len({d.name for d, _, _ in planned}) < len(planned)
+    for doc, new_text, _ in planned:
+        if out_dir is not None:
+            fname = f"{doc.parent.name}_{doc.name}" if has_dup_names else doc.name
+            target = out_dir / fname
+        else:
+            target = doc
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix(target.suffix + ".tmp")
+        tmp.write_text(new_text, encoding="utf-8")
+        tmp.replace(target)
 
     return total_replaced, missing
 
@@ -1200,7 +1420,7 @@ def generate_synthetic_mock_summary() -> dict[str, Any]:
             "vllm_version_latest": "0.35.0",
             "fp8_attn_backend": "FLASH_ATTN (FA3)",
             "cuda_graphs_status": "ON (UNIFORM_SINGLE_TOKEN_DECODE)",
-            "gigakv_version": "0.5.0",
+            "gigakv_version": "0.5.4",
         },
         "stage0": {
             "rv_absorption": {"max_abs_diff": 2.1e-4, "pass": True},
@@ -1279,7 +1499,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--hero-accuracy-out", type=Path, default=Path("paper/figs/gigakv_accuracy_hero.png"))
     ap.add_argument("--all-charts", action="store_true", help="Also emit TPOT, P99 TTFT, and offline throughput detail charts")
     ap.add_argument("--no-plots", action="store_true", help="Skip generating plots (useful for --check / --dump-keys)")
-    ap.add_argument("--fill-docs", nargs="*", type=Path, default=None, help="Markdown files in which to replace [FILL_FROM_JSON:<key>]")
+    ap.add_argument("--fill-docs", nargs="+", type=Path, default=None, help="Markdown files in which to replace [FILL_FROM_JSON:<key>]")
     ap.add_argument("--fill-out-dir", type=Path, default=None, help="Write filled docs to this dir instead of editing in-place")
     ap.add_argument("--check", action="store_true", help="Verify all [FILL_FROM_JSON:<key>] markers exist without writing files")
     ap.add_argument("--allow-mock", action="store_true", help="Permit --fill-docs using synthetic_mock or l4_debug_mode JSON (dry-runs only)")

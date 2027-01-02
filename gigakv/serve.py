@@ -18,7 +18,9 @@ instead of raising `ModuleNotFoundError`.
 from __future__ import annotations
 
 import argparse
+import difflib
 import json
+import math
 import os
 import shutil
 import sys
@@ -29,6 +31,7 @@ from . import __version__
 from .plugin import (
     DTYPE_ENV_VAR,
     INSTALL_HINT,
+    PROFILES,
     apply_profile,
     available_profiles,
     describe_dtypes,
@@ -47,7 +50,7 @@ DEFAULT_DTYPE = "giga_5b5b"
 #: Where vLLM's console entry point lives, in preference order.
 _VLLM_CLI_MODULES = ("vllm.entrypoints.cli.main",)
 
-_EPILOG = """\
+_EPILOG_TEMPLATE = """\
 examples:
   gigakv-serve Qwen/Qwen3-30B-A3B-Instruct-2507 --profile enterprise
   gigakv-serve Qwen/Qwen3-30B-A3B-Instruct-2507 --kv-cache-dtype giga_5b5b --profile enterprise
@@ -57,20 +60,227 @@ examples:
 
 profiles: %s
 presets: %s
-""" % (", ".join(available_profiles()), ", ".join(supported_dtypes()))
+"""
+
+_KNOWN_VLLM_BOOL_FLAGS = frozenset(
+    {
+        "--allow-credentials",
+        "--async-scheduling",
+        "--calculate-kv-scales",
+        "--data-parallel-hybrid-lb",
+        "--headless",
+        "--multi-step-stream-outputs",
+        "--return-tokens-as-token-ids",
+        "--skip-tokenizer-init",
+        "--use-tqdm-on-load",
+    }
+)
+
+_KNOWN_GIGAKV_ENV_VARS = frozenset(
+    {
+        "GIGAKV_DTYPE",
+        "GIGA_KV",
+        "MANIFOLD_KV",
+        "GIGAKV_PROFILE",
+        "MANIFOLD_KV_PROFILE",
+        "GIGAKV_AUTO_ABSORB_RV",
+        "VLLM_MANIFOLD_AUTO_ABSORB_RV",
+        "GIGAKV_ABSORBED_RV",
+        "MANIFOLD_KV_ABSORBED_RV",
+        "GIGAKV_FP8_MMA",
+        "VLLM_MANIFOLD_FP8_MMA",
+        "GIGAKV_DISABLE_FP8_MMA",
+        "VLLM_MANIFOLD_DISABLE_FP8_MMA",
+        "GIGAKV_5B_FP8_MMA",
+        "GIGAKV_4B_CODEBOOK",
+        "GIGAKV_NON_CAUSAL_NATIVE",
+        "VLLM_MANIFOLD_ANCHOR_PAGE_16",
+        "VLLM_MANIFOLD_ANCHOR_MACRO_PERIOD",
+        "MANIFOLD_KV_PAGE_SIZE",
+        "MANIFOLD_KV_SKIP_L0_KEYS",
+        "VLLM_MANIFOLD_VALUE_COHERENCE",
+        "VLLM_MANIFOLD_DUAL_BAND_DC",
+        "VLLM_MANIFOLD_DUAL_BAND_MIN_FREQ",
+        "VLLM_MANIFOLD_AUTO_DEMOTE",
+        "VLLM_MANIFOLD_DEMOTE_HIGH_WATER",
+        "VLLM_MANIFOLD_DEMOTE_CRITICAL_WATER",
+        "VLLM_MANIFOLD_MAX_DEMOTE_TIER",
+        "VLLM_MANIFOLD_ALLOW_K2_DEMOTE",
+        "VLLM_MANIFOLD_PROTECTED_RECENT_TURNS",
+        "VLLM_MANIFOLD_PROTECTED_RECENT_PAGES",
+        "VLLM_MANIFOLD_ROTATION",
+        "VLLM_MANIFOLD_USE_RHT2",
+        "VLLM_MANIFOLD_USE_SCRATCH_PREFILL",
+        "VLLM_MANIFOLD_DEQUANT_SLAB_MIB",
+        "VLLM_MANIFOLD_LOCAL_TAIL",
+        "VLLM_MANIFOLD_BP_TAIL",
+        "VLLM_MANIFOLD_LOCAL_TAIL_MAX_SLOTS",
+        "VLLM_MANIFOLD_FORCE_PYTORCH",
+        "VLLM_MANIFOLD_OUTLIER_THRESHOLD",
+    }
+)
+
+
+def _resolve_prog() -> str:
+    base = os.path.basename(sys.argv[0]) if sys.argv else ""
+    if base in ("gigakv-serve", "manifold-kv-serve"):
+        return base
+    return PROG
+
+
+def _warn_unknown_env_vars(env: Any) -> None:
+    """Warn on likely typos in `GIGAKV_*` / `VLLM_MANIFOLD_*` / `MANIFOLD_KV_*` env vars."""
+    known_sorted = sorted(_KNOWN_GIGAKV_ENV_VARS)
+    for key in sorted(env):
+        if not key.startswith(("GIGAKV_", "VLLM_MANIFOLD_", "MANIFOLD_KV_")):
+            continue
+        if key in _KNOWN_GIGAKV_ENV_VARS:
+            continue
+        # First check exact suffix match across prefixes (e.g. GIGAKV_AUTO_DEMOTE -> VLLM_MANIFOLD_AUTO_DEMOTE)
+        matches: List[str] = []
+        for pref in ("GIGAKV_", "VLLM_MANIFOLD_", "MANIFOLD_KV_"):
+            if key.startswith(pref):
+                suffix = key[len(pref) :]
+                for alt_pref in ("GIGAKV_", "VLLM_MANIFOLD_", "MANIFOLD_KV_"):
+                    cand = alt_pref + suffix
+                    if cand in _KNOWN_GIGAKV_ENV_VARS and cand not in matches:
+                        matches.append(cand)
+                break
+        for m in difflib.get_close_matches(key, known_sorted, n=2, cutoff=0.6):
+            if m not in matches:
+                matches.append(m)
+        matches = matches[:2]
+        hint = f" (did you mean: {', '.join(matches)}?)" if matches else ""
+        print(f"warning: unrecognized GigaKV env var {key!r}{hint}", file=sys.stderr)
+
+
+def _extract_tp_from_passthrough(passthrough: Sequence[str]) -> int:
+    """Extract `--tensor-parallel-size` / `-tp` integer from passthrough flags if present."""
+    for i, tok in enumerate(passthrough):
+        if tok in ("-tp", "--tensor-parallel-size") and i + 1 < len(passthrough):
+            try:
+                return max(1, int(passthrough[i + 1]))
+            except ValueError:
+                return 1
+        for pref in ("--tensor-parallel-size=", "-tp="):
+            if tok.startswith(pref):
+                try:
+                    return max(1, int(tok[len(pref) :]))
+                except ValueError:
+                    return 1
+    return 1
+
+
+def _has_conflicting_kv_dtype_flag(passthrough: Sequence[str]) -> bool:
+    for tok in passthrough:
+        if tok == "--kv-cache-dtype" or tok.startswith("--kv-cache-dtype="):
+            return True
+    return False
+
+
+def _servable_dtypes() -> Tuple[str, ...]:
+    """Return presets backed by a vLLM attention backend (excludes research-only 1b1b/2b1b)."""
+    from . import plugin as _plugin
+
+    backed = getattr(_plugin, "_BACKEND_ENUM_MAP", None)
+    if backed:
+        return tuple(d for d in supported_dtypes() if d in backed)
+    return tuple(
+        row["dtype"]
+        for row in describe_dtypes()
+        if int(row["k_bits"]) >= 2 and int(row["v_bits"]) >= 2
+    )
+
+
+def _env_nonempty(env: Any, *keys: str) -> Optional[str]:
+    """Return the first stripped non-empty value for `keys` in `env`."""
+    for k in keys:
+        raw = env.get(k)
+        if raw is not None:
+            s = str(raw).strip()
+            if s:
+                return s
+    return None
+
+
+def _is_known_vllm_bool_flag(flag: str) -> bool:
+    return flag in _KNOWN_VLLM_BOOL_FLAGS or flag.startswith(
+        ("--enable-", "--disable-", "--no-", "--enforce-", "--trust-")
+    )
+
+
+def _extract_model_and_passthrough(
+    unknown_pre: Sequence[str],
+    model_opt: Optional[str],
+    post_sep: Sequence[str],
+) -> Tuple[Optional[str], List[str]]:
+    """Extract `MODEL` without stealing values of unknown/multi-value vLLM flags."""
+    if model_opt is not None:
+        return model_opt, [*unknown_pre, *post_sep]
+    # Fast path: MODEL given first before any unknown vLLM flags
+    if unknown_pre and not unknown_pre[0].startswith("-"):
+        return unknown_pre[0], [*unknown_pre[1:], *post_sep]
+    # Otherwise pick the LAST free positional token (handles multi-value flags like
+    # `--served-model-name a b MODEL` as well as `--host 0.0.0.0 --port 8000 MODEL`
+    # and boolean flags like `--headless MODEL`).
+    candidates: List[int] = []
+    for i, tok in enumerate(unknown_pre):
+        if tok.startswith("-"):
+            continue
+        if (
+            i == 0
+            or not unknown_pre[i - 1].startswith("-")
+            or "=" in unknown_pre[i - 1]
+            or _is_known_vllm_bool_flag(unknown_pre[i - 1])
+        ):
+            candidates.append(i)
+    if candidates:
+        idx = candidates[-1]
+        passthrough = [*unknown_pre[:idx], *unknown_pre[idx + 1 :], *post_sep]
+        return unknown_pre[idx], passthrough
+    if post_sep and not post_sep[0].startswith("-"):
+        return post_sep[0], [*unknown_pre, *post_sep[1:]]
+    return None, [*unknown_pre, *post_sep]
+
+
+def _coerce_exit_code(code: Any) -> int:
+    """Convert `SystemExit.code` (int, None, or str) to a valid int process exit code."""
+    if code is None:
+        return 0
+    if isinstance(code, bool):
+        return int(code)
+    if isinstance(code, int):
+        return code
+    print(str(code), file=sys.stderr)
+    return 1
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Argument parser; every flag is pass-through apart from the dtype handling."""
+    """Argument parser; every unknown flag is pass-through to `vllm serve`."""
+    prog = _resolve_prog()
+    epilog = _EPILOG_TEMPLATE % (
+        ", ".join(available_profiles()),
+        ", ".join(_servable_dtypes()),
+    )
     parser = argparse.ArgumentParser(
-        prog=PROG,
-        description="Launch vLLM with a ManifoldKV KV cache (out-of-tree plugin).",
-        epilog=_EPILOG,
+        prog=prog,
+        usage="%(prog)s [options] MODEL [-- vllm_args...]",
+        description="Launch vLLM with a GigaKV / ManifoldKV KV cache (out-of-tree plugin).",
+        epilog=epilog,
         formatter_class=argparse.RawDescriptionHelpFormatter,
         add_help=True,
+        allow_abbrev=False,
     )
     parser.add_argument(
-        "--version", action="version", version="%s %s" % (PROG, __version__)
+        "--version", action="version", version="%s %s" % (prog, __version__)
+    )
+    parser.add_argument(
+        "-m",
+        "--model",
+        dest="model_opt",
+        default=None,
+        metavar="MODEL",
+        help="model path or Hugging Face repo id (also accepted positionally)",
     )
     parser.add_argument(
         "--profile",
@@ -83,13 +293,13 @@ def build_parser() -> argparse.ArgumentParser:
         dest="kv_cache_dtype",
         default=None,
         metavar="DTYPE",
-        help="ManifoldKV preset to store K/V in (default: %s; env %s)"
+        help="GigaKV/ManifoldKV preset to store K/V in (default: %s; env %s)"
         % (DEFAULT_DTYPE, DTYPE_ENV_VAR),
     )
     parser.add_argument(
         "--list-kv-cache-dtypes",
         action="store_true",
-        help="print the ManifoldKV presets and their byte accounting, then exit",
+        help="print the GigaKV/ManifoldKV presets and their byte accounting, then exit",
     )
     parser.add_argument(
         "--dry-run",
@@ -162,9 +372,6 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="rotation transform: dense Haar (default) or fast O(D log D) RHT2",
     )
-    parser.add_argument(
-        "model", nargs="?", metavar="MODEL", help="model path or Hugging Face repo id"
-    )
     return parser
 
 
@@ -179,21 +386,71 @@ def _probe_model_kv_geometry(model: str) -> Tuple[int, int, int]:
     if cfg_path is not None:
         try:
             cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-            n_layers = int(cfg.get("num_hidden_layers") or cfg.get("n_layer") or 32)
-            n_heads = int(cfg.get("num_attention_heads") or cfg.get("n_head") or 32)
-            n_kv = int(cfg.get("num_key_value_heads") or n_heads)
-            head_dim = int(
-                cfg.get("head_dim")
-                or (int(cfg.get("hidden_size", 4096)) // max(1, n_heads))
+            text_cfg = (
+                cfg.get("text_config")
+                or cfg.get("llm_config")
+                or cfg.get("language_config")
             )
+            src = text_cfg if isinstance(text_cfg, dict) else cfg
+
+            def _pick(*keys: str, default: Any = None) -> Any:
+                for k in keys:
+                    if src.get(k) is not None:
+                        return src[k]
+                for k in keys:
+                    if cfg.get(k) is not None:
+                        return cfg[k]
+                return default
+
+            n_layers = int(_pick("num_hidden_layers", "n_layer", default=32))
+            n_heads = int(_pick("num_attention_heads", "n_head", default=32))
+            n_kv = int(_pick("num_key_value_heads", default=n_heads))
+            hidden = int(_pick("hidden_size", "n_embd", default=4096))
+            head_dim = int(_pick("head_dim", default=hidden // max(1, n_heads)))
             return n_layers, n_kv, head_dim
         except Exception:
             pass
     return 32, 8, 128
 
 
+def _probe_xpu_vram_gib() -> Optional[float]:
+    """Best-effort Intel XPU VRAM probe via Linux DRM sysfs without initializing a GPU context."""
+    drm_root = Path("/sys/class/drm")
+    if not drm_root.is_dir():
+        return None
+    intel_cards: List[Path] = []
+    for card in sorted(drm_root.glob("card[0-9]*")):
+        if "-" in card.name:
+            continue
+        vendor_p = card / "device" / "vendor"
+        try:
+            if vendor_p.is_file() and vendor_p.read_text(encoding="utf-8").strip().lower() == "0x8086":
+                intel_cards.append(card)
+        except OSError:
+            continue
+    if not intel_cards:
+        return None
+    dev_idx = 0
+    ze_mask = os.environ.get("ZE_AFFINITY_MASK", "").strip()
+    if ze_mask:
+        first = ze_mask.split(",")[0].split(".")[0].strip()
+        if first.isdigit():
+            dev_idx = int(first)
+    card = intel_cards[dev_idx] if 0 <= dev_idx < len(intel_cards) else intel_cards[0]
+    for rel in ("device/mem_info_vram_total", "lmem_total_bytes"):
+        p = card / rel
+        try:
+            if p.is_file():
+                total_bytes = int(p.read_text(encoding="utf-8").strip())
+                if total_bytes > 0:
+                    return max(1.0, round(0.75 * float(total_bytes) / (1024.0 ** 3), 2))
+        except (OSError, ValueError):
+            continue
+    return None
+
+
 def _default_kv_budget_gib(explicit_gib: Optional[float]) -> float:
-    """Query free GPU VRAM without initializing a PyTorch CUDA context in process 0
+    """Query free GPU VRAM without initializing a PyTorch CUDA/XPU context in process 0
     (which would force `spawn` multiprocessing and waste ~300-500 MB VRAM).
     """
     if explicit_gib is not None and explicit_gib > 0:
@@ -203,19 +460,31 @@ def _default_kv_budget_gib(explicit_gib: Optional[float]) -> float:
 
         pynvml.nvmlInit()
         try:
-            dev_idx = 0
             vis = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+            first = ""
             if vis:
-                first = vis.split(",")[0].strip()
-                if first.isdigit():
-                    dev_idx = int(first)
-            handle = pynvml.nvmlDeviceGetHandleByIndex(dev_idx)
+                for tok in vis.split(","):
+                    t = tok.strip()
+                    if t:
+                        first = t
+                        break
+            if first and first.upper().startswith(("GPU-", "MIG-")):
+                try:
+                    handle = pynvml.nvmlDeviceGetHandleByUUID(first)
+                except TypeError:
+                    handle = pynvml.nvmlDeviceGetHandleByUUID(first.encode("utf-8"))
+            else:
+                dev_idx = int(first) if first.isdigit() else 0
+                handle = pynvml.nvmlDeviceGetHandleByIndex(dev_idx)
             mem = pynvml.nvmlDeviceGetMemoryInfo(handle)
             return max(1.0, round(0.75 * float(mem.free) / (1024.0 ** 3), 2))
         finally:
             pynvml.nvmlShutdown()
     except Exception:
         pass
+    xpu_gib = _probe_xpu_vram_gib()
+    if xpu_gib is not None:
+        return xpu_gib
     return 16.0
 
 
@@ -225,12 +494,17 @@ def build_vllm_argv(model: str, dtype: str, extra: Sequence[str]) -> List[str]:
 
 
 def _print_dtype_table() -> int:
-    print("ManifoldKV kv_cache_dtypes (v2 B=64 wire format; K+V bytes per head/token)")
+    servable = set(_servable_dtypes())
+    rows = describe_dtypes()
+    servable_rows = [r for r in rows if r["dtype"] in servable]
+    research_rows = [r for r in rows if r["dtype"] not in servable]
+
+    print("GigaKV / ManifoldKV kv_cache_dtypes (v2 B=64 wire format, D=128; K+V bytes per head/token)")
     print(
         "%-24s %3s %3s %10s %14s %10s"
         % ("dtype", "K", "V", "bpw/coord", "B/head/token", "vs BF16")
     )
-    for row in describe_dtypes():
+    for row in servable_rows:
         print(
             "%-24s %3d %3d %10.3f %14.1f %9.3fx"
             % (
@@ -242,6 +516,20 @@ def _print_dtype_table() -> int:
                 row["compression_ratio"],
             )
         )
+    if research_rows:
+        print("\nResearch-only presets (codec/layout only; no vLLM backend — not servable via gigakv-serve):")
+        for row in research_rows:
+            print(
+                "%-24s %3d %3d %10.3f %14.1f %9.3fx  [research-only]"
+                % (
+                    row["dtype"],
+                    row["k_bits"],
+                    row["v_bits"],
+                    row["bits_per_coordinate"],
+                    row["bytes_per_head_per_token"],
+                    row["compression_ratio"],
+                )
+            )
     return 0
 
 
@@ -285,7 +573,7 @@ def _launch(argv: List[str], dtype: str) -> int:
                     sys.argv = ["vllm", *argv]
                     rc = entry()
             except SystemExit as exc:  # argparse inside vLLM
-                return int(exc.code or 0)
+                return _coerce_exit_code(exc.code)
             except TypeError:
                 # Fallback if signature inspection missed a 0-arg C/wrapped entry
                 if takes_argv:
@@ -293,14 +581,14 @@ def _launch(argv: List[str], dtype: str) -> int:
                         sys.argv = ["vllm", *argv]
                         rc = entry()
                     except SystemExit as exc:
-                        return int(exc.code or 0)
+                        return _coerce_exit_code(exc.code)
                     finally:
                         sys.argv = old_argv
-                    return int(rc or 0)
+                    return _coerce_exit_code(rc)
                 raise
             finally:
                 sys.argv = old_argv
-            return int(rc or 0)
+            return _coerce_exit_code(rc)
 
     # 2. Fall back to the `vllm` console script if it is on PATH.
     exe = shutil.which("vllm")
@@ -324,60 +612,167 @@ def _launch(argv: List[str], dtype: str) -> int:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    """Entry point for both `manifold-kv-serve` and `python -m manifold_kv.serve`."""
+    """Entry point for both `gigakv-serve` and `python -m gigakv.serve` / `manifold_kv.serve`."""
     args = list(sys.argv[1:] if argv is None else argv)
 
-    # `--` is the conventional separator; argparse.REMAINDER keeps a literal "--".
+    # Preserve POSIX `--` end-of-options forwarding: everything after the first `--`
+    # is forwarded verbatim to `vllm serve` without being parsed by `gigakv-serve`.
     if "--" in args:
-        args.remove("--")
+        sep_idx = args.index("--")
+        pre_sep = args[:sep_idx]
+        post_sep = args[sep_idx + 1 :]
+    else:
+        pre_sep = args
+        post_sep = []
 
     parser = build_parser()
-    # Unknown flags (--port, --tensor-parallel-size, ...) are passed straight to
-    # `vllm serve` in the order the user wrote them.
-    ns, vllm_passthrough = parser.parse_known_args(args)
+    ns, unknown_pre = parser.parse_known_args(pre_sep)
 
     if ns.list_kv_cache_dtypes:
         return _print_dtype_table()
 
+    model, vllm_passthrough = _extract_model_and_passthrough(
+        unknown_pre, ns.model_opt, post_sep
+    )
+
+    if _has_conflicting_kv_dtype_flag(vllm_passthrough):
+        print(
+            "error: pass --kv-cache-dtype before `--` (conflicting --kv-cache-dtype in passthrough)",
+            file=sys.stderr,
+        )
+        return 2
+
+    # Validate numeric CLI flags up front (reject NaN/Inf/out-of-range values cleanly)
+    if ns.demote_high_water is not None:
+        if not math.isfinite(ns.demote_high_water) or not (0.0 < ns.demote_high_water < 1.0):
+            print(
+                "error: --demote-high-water must be a finite float in (0, 1), got %r"
+                % (ns.demote_high_water,),
+                file=sys.stderr,
+            )
+            return 2
+    if ns.protected_recent_turns is not None and ns.protected_recent_turns < 0:
+        print(
+            "error: --protected-recent-turns must be >= 0, got %r"
+            % (ns.protected_recent_turns,),
+            file=sys.stderr,
+        )
+        return 2
+    if ns.protected_recent_pages is not None and ns.protected_recent_pages < 0:
+        print(
+            "error: --protected-recent-pages must be >= 0, got %r"
+            % (ns.protected_recent_pages,),
+            file=sys.stderr,
+        )
+        return 2
+    if ns.kv_budget_gib is not None:
+        if not math.isfinite(ns.kv_budget_gib) or ns.kv_budget_gib <= 0.0:
+            print(
+                "error: --kv-budget-gib must be a finite positive float, got %r"
+                % (ns.kv_budget_gib,),
+                file=sys.stderr,
+            )
+            return 2
+
     target_env: dict[str, str] | os._Environ[str] = (
         dict(os.environ) if ns.dry_run else os.environ
     )
+    _warn_unknown_env_vars(target_env)
+
+    # Strip whitespace-only dtype/profile env vars in working env so fallback resolution works cleanly
+    env_dtype = _env_nonempty(target_env, "GIGAKV_DTYPE", "GIGA_KV", DTYPE_ENV_VAR)
+    env_profile = _env_nonempty(target_env, "GIGAKV_PROFILE", "MANIFOLD_KV_PROFILE")
+    cli_dtype = ns.kv_cache_dtype.strip() if ns.kv_cache_dtype is not None else None
+    if ns.kv_cache_dtype is not None and not cli_dtype:
+        print("error: empty --kv-cache-dtype value", file=sys.stderr)
+        print("presets: %s" % ", ".join(_servable_dtypes()), file=sys.stderr)
+        return 2
 
     profile_info: Optional[dict[str, Any]] = None
     if ns.profile is not None:
+        # Strict precedence: CLI > GIGAKV_* > legacy MANIFOLD_KV*/VLLM_MANIFOLD_* > profile > default
+        dtype_override = cli_dtype or env_dtype
+        # Clear mutually-exclusive knobs belonging only to OTHER profiles when switching
+        # profiles explicitly via CLI `--profile` (e.g. agent-parallel-longctx -> enterprise).
+        chosen_key = str(ns.profile).strip().lower().replace("_", "-")
+        if chosen_key in PROFILES:
+            chosen_env_keys = set(PROFILES[chosen_key]["env"])
+            for other_k, other_spec in PROFILES.items():
+                if other_k == chosen_key:
+                    continue
+                for k_stale in other_spec["env"]:
+                    if k_stale not in chosen_env_keys:
+                        target_env.pop(k_stale, None)
         try:
             profile_info = apply_profile(
                 ns.profile,
                 environ=target_env,
-                kv_cache_dtype_override=ns.kv_cache_dtype,
+                overwrite=True,
+                kv_cache_dtype_override=dtype_override,
             )
         except ValueError as exc:
             print("error: %s" % exc, file=sys.stderr)
-            print("presets: %s" % ", ".join(supported_dtypes()), file=sys.stderr)
+            print("presets: %s" % ", ".join(_servable_dtypes()), file=sys.stderr)
             return 2
+        # Update GIGAKV_PROFILE & clear stale legacy profile/dtype aliases so plugin.register()
+        # does not re-apply an old profile (e.g. Docker ENV GIGAKV_PROFILE=agent-parallel-longctx).
+        target_env["GIGAKV_PROFILE"] = str(profile_info["profile"])
+        target_env.pop("MANIFOLD_KV_PROFILE", None)
+        target_env.pop("GIGA_KV", None)
+        profile_info["env"]["GIGAKV_PROFILE"] = str(profile_info["profile"])
+        raw_dtype = str(profile_info["kv_cache_dtype"])
+    elif env_profile is not None:
+        dtype_override = cli_dtype or env_dtype
+        # Preserve legacy VLLM_MANIFOLD_AUTO_ABSORB_RV when GIGAKV_AUTO_ABSORB_RV is unset
+        legacy_absorb = _env_nonempty(target_env, "VLLM_MANIFOLD_AUTO_ABSORB_RV")
+        primary_absorb = _env_nonempty(target_env, "GIGAKV_AUTO_ABSORB_RV")
+        # Clear whitespace-only profile keys so overwrite=False populates defaults
+        for k_chk in ("GIGAKV_DTYPE", DTYPE_ENV_VAR, "GIGAKV_AUTO_ABSORB_RV"):
+            if k_chk in target_env and not str(target_env[k_chk]).strip():
+                target_env.pop(k_chk, None)
+        try:
+            profile_info = apply_profile(
+                env_profile,
+                environ=target_env,
+                overwrite=False,
+                kv_cache_dtype_override=dtype_override,
+            )
+        except ValueError as exc:
+            print("error: %s" % exc, file=sys.stderr)
+            print("profiles: %s" % ", ".join(available_profiles()), file=sys.stderr)
+            return 2
+        if primary_absorb is None and legacy_absorb is not None:
+            target_env["GIGAKV_AUTO_ABSORB_RV"] = legacy_absorb
+            profile_info["env"]["GIGAKV_AUTO_ABSORB_RV"] = legacy_absorb
         raw_dtype = str(profile_info["kv_cache_dtype"])
     else:
-        raw_dtype = (
-            ns.kv_cache_dtype
-            or target_env.get("GIGAKV_DTYPE")
-            or target_env.get("GIGA_KV")
-            or target_env.get(DTYPE_ENV_VAR)
-            or DEFAULT_DTYPE
-        )
+        raw_dtype = cli_dtype or env_dtype or DEFAULT_DTYPE
 
     try:
         dtype = preset_name_for_dtype(raw_dtype)
     except ValueError as exc:
         print("error: %s" % exc, file=sys.stderr)
-        print("presets: %s" % ", ".join(supported_dtypes()), file=sys.stderr)
+        print("presets: %s" % ", ".join(_servable_dtypes()), file=sys.stderr)
         return 2
 
-    if not ns.model:
-        parser.error("MODEL is required unless --list-kv-cache-dtypes/--dry-run is used")
-    assert ns.model is not None
+    servable = _servable_dtypes()
+    if dtype not in servable:
+        print(
+            "error: %r is a research-only codec preset with no vLLM attention backend" % dtype,
+            file=sys.stderr,
+        )
+        print("servable presets: %s" % ", ".join(servable), file=sys.stderr)
+        return 2
+
+    if not model:
+        parser.error("MODEL is required unless --list-kv-cache-dtypes is used")
+    assert model is not None
+
+    cli_overrides: dict[str, str] = {}
 
     def _set_override(env_k: str, env_v: str) -> None:
         target_env[env_k] = env_v
+        cli_overrides[env_k] = env_v
         if profile_info is not None:
             profile_info["env"][env_k] = env_v
 
@@ -404,60 +799,67 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "1" if ns.max_demote_tier == "k2v2" else "0",
         )
     if ns.absorbed_rv:
+        _set_override("GIGAKV_ABSORBED_RV", "1")
         _set_override("MANIFOLD_KV_ABSORBED_RV", "1")
     if ns.rotation is not None:
         _set_override("VLLM_MANIFOLD_ROTATION", ns.rotation)
 
-    vllm_argv = build_vllm_argv(ns.model, dtype, vllm_passthrough)
-    if profile_info is not None or not ns.dry_run:
-        n_layers, n_kv_heads, head_dim = _probe_model_kv_geometry(ns.model)
-        budget_gib = _default_kv_budget_gib(ns.kv_budget_gib)
-        rep = kv_capacity_report(
-            dtype,
-            num_layers=n_layers,
-            num_kv_heads=n_kv_heads,
-            head_dim=head_dim,
-            kv_budget_gib=budget_gib,
-        )
+    tp_size = _extract_tp_from_passthrough(vllm_passthrough)
+    vllm_argv = build_vllm_argv(model, dtype, vllm_passthrough)
+    if ns.dry_run:
         if profile_info is not None:
+            n_layers, n_kv_heads, head_dim = _probe_model_kv_geometry(model)
+            per_gpu_gib = _default_kv_budget_gib(ns.kv_budget_gib)
+            budget_gib = per_gpu_gib if ns.kv_budget_gib is not None else round(per_gpu_gib * tp_size, 2)
+            rep = kv_capacity_report(
+                dtype,
+                num_layers=n_layers,
+                num_kv_heads=n_kv_heads,
+                head_dim=head_dim,
+                kv_budget_gib=budget_gib,
+            )
             print(
                 format_kv_capacity_report(
                     rep, profile=profile_info["profile"], env=target_env
                 )
             )
-    if ns.dry_run:
-        if profile_info is not None:
             env_prefix = " ".join(
                 "%s=%s" % (k, _shell_quote(str(v)))
                 for k, v in profile_info["env"].items()
             )
-            print(
-                "%s vllm %s"
-                % (env_prefix, " ".join(_shell_quote(a) for a in vllm_argv))
-            )
         else:
-            print(
-                "%s=%s vllm %s"
-                % (DTYPE_ENV_VAR, dtype, " ".join(_shell_quote(a) for a in vllm_argv))
+            env_pairs = [(DTYPE_ENV_VAR, dtype), *cli_overrides.items()]
+            env_prefix = " ".join(
+                "%s=%s" % (k, _shell_quote(str(v))) for k, v in env_pairs
             )
+        print(
+            "%s vllm %s"
+            % (env_prefix, " ".join(_shell_quote(a) for a in vllm_argv))
+        )
         return 0
 
     if not have_vllm():
         print(INSTALL_HINT, file=sys.stderr)
-        print("presets: %s" % ", ".join(supported_dtypes()), file=sys.stderr)
+        print("presets: %s" % ", ".join(servable), file=sys.stderr)
         return 2
 
-    if profile_info is None:
-        n_layers, n_kv_heads, head_dim = _probe_model_kv_geometry(ns.model)
-        budget_gib = _default_kv_budget_gib(ns.kv_budget_gib)
-        rep = kv_capacity_report(
-            dtype,
-            num_layers=n_layers,
-            num_kv_heads=n_kv_heads,
-            head_dim=head_dim,
-            kv_budget_gib=budget_gib,
+    n_layers, n_kv_heads, head_dim = _probe_model_kv_geometry(model)
+    per_gpu_gib = _default_kv_budget_gib(ns.kv_budget_gib)
+    budget_gib = per_gpu_gib if ns.kv_budget_gib is not None else round(per_gpu_gib * tp_size, 2)
+    rep = kv_capacity_report(
+        dtype,
+        num_layers=n_layers,
+        num_kv_heads=n_kv_heads,
+        head_dim=head_dim,
+        kv_budget_gib=budget_gib,
+    )
+    print(
+        format_kv_capacity_report(
+            rep,
+            profile=profile_info["profile"] if profile_info is not None else None,
+            env=os.environ,
         )
-        print(format_kv_capacity_report(rep, env=os.environ))
+    )
 
     return _launch(vllm_argv, dtype)
 

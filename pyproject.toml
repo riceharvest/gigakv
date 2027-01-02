@@ -27,6 +27,8 @@ classifiers = [
   "Programming Language :: Python :: 3.10",
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
   "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 dependencies = ["torch>=2.3"]
@@ -41,6 +43,14 @@ Issues = "https://github.com/riceharvest/gigakv/issues"
 triton = ["triton>=3.0"]
 # Enough to run the out-of-tree plugin against stock vLLM (V1) with no fork.
 vllm = ["vllm>=0.20.2"]
+bench = [
+  "matplotlib>=3.8",
+  "numpy>=1.26",
+  "datasets>=2.18",
+  "transformers>=4.46",
+  "lm-eval>=0.4.3",
+  "nvidia-ml-py>=12.535",
+]
 dev = ["pytest>=8"]
 
 [project.scripts]
@@ -53,6 +63,10 @@ gigakv = "gigakv.plugin:register"
 
 [tool.setuptools.packages.find]
 include = ["gigakv*", "manifold_kv*"]
+
+[tool.setuptools.package-data]
+gigakv = ["py.typed"]
+manifold_kv = ["py.typed"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
