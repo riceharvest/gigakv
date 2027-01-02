@@ -2633,3 +2633,399 @@ def test_wave6_bp_chunked_causality_uniform_split_cg_sleep_qk_layout_fp16_sink_c
     vab.invalidate_sidecars_on_block_zero([2], layers=[lay_st], block_stride=2)
     assert ctrl_st.get_tier(4) == TIER_K4V4 and ctrl_st.get_tier(5) == TIER_K4V4
     assert ctrl_st.num_demoted_pages == 0
+
+
+# ---------------------------------------------------------------------------
+# 19. Wave 7: Real vLLM V1 P=16 BLNHC/LBNHC multi-layer aliasing + CG sleep/wake
+#     (#398 P0-1, #400 P0-3), heterogeneous per-layer/per-builder CoW & zero stride
+#     (#396 P1-2, #400 P0-1), multi-tenant Dual-Band non-contiguous angle cancellation
+#     (#400 P0-4), cg_locked cold-init sink allocator reset (#396 P1-1), split-write
+#     uniform verify tail_ring_pages>=2 (#396 P1-3), & PIECEWISE bp-tail pure-decode
+#     N clamp (#398 P1-3)
+# ---------------------------------------------------------------------------
+def test_wave7_p16_v1_alias_sleep_cg_hetero_cow_dualband_sink_ring_bp_clamp(monkeypatch):
+    dev = _need_cuda()
+    vab, fwd_ctx, cfg_box, Spec = _load_vab(monkeypatch, decoupled=True)
+    Hq, Hk, D, bs = 8, 2, 128, 64
+    scale = D**-0.5
+    ss4 = slot_size(D, "giga_4b4b", block_size=bs)
+
+    # (a) #398 P0-1 + #400 P0-3: Real vLLM V1 L=2 shared buffer in BOTH LBNHC and BLNHC
+    #     (including unified hybrid page_size_padded > real_page_b + per_blk_sidecar),
+    #     exact byte-level zero overlap, rejection of unpadded L=2 BLNHC, and
+    #     sleep(zero_gpu_tensors=False, drop_p16_alias=True, preserve_cg_ptrs=True) ->
+    #     wake_up(zero_gpu_tensors=True, preserve_cg_ptrs=True) CG pointer preservation!
+    monkeypatch.setenv("VLLM_MANIFOLD_ANCHOR_PAGE_16", "1")
+    P = 16
+    s16 = vab.Giga4B4BBackend.customize_spec(
+        Spec(block_size=P, num_kv_heads=Hk, head_size=D, dtype=torch.uint8)
+    )
+    ss16 = int(s16.state_content_bytes)
+    real_page_b = P * Hk * ss16
+    for extra_pad in (0, 2048):  # Exact spec_pad AND unified hybrid page_size_padded!
+        pad_b = int(s16.page_size_padded) + extra_pad
+        num_blks_p16 = 6
+        for layout_name in ("LBNHC", "BLNHC"):
+            buf = torch.zeros((2 * num_blks_p16 * pad_b,), device=dev, dtype=torch.uint8)
+            if layout_name == "LBNHC":
+                # Logical [L=2, B, Hk, P, ss16] with inner NHC contiguous:
+                # strides = (num_blks * pad_b, pad_b, ss16, Hk * ss16, 1)
+                view5d = torch.as_strided(
+                    buf,
+                    size=(2, num_blks_p16, Hk, P, ss16),
+                    stride=(num_blks_p16 * pad_b, pad_b, ss16, Hk * ss16, 1),
+                    storage_offset=0,
+                )
+            else:
+                # BLNHC: strides = (pad_b, 2 * pad_b, ss16, Hk * ss16, 1)
+                view5d = torch.as_strided(
+                    buf,
+                    size=(2, num_blks_p16, Hk, P, ss16),
+                    stride=(pad_b, 2 * pad_b, ss16, Hk * ss16, 1),
+                    storage_offset=0,
+                )
+            kv_l0, kv_l1 = view5d[0], view5d[1]
+            kv_l0.fill_(0x11)
+            kv_l1.fill_(0x22)
+            adc_l0 = vab._try_alias_p16_anchor_dc_slab(kv_l0, num_blks_p16, Hk, D, spec_pad=pad_b)
+            adc_l1 = vab._try_alias_p16_anchor_dc_slab(kv_l1, num_blks_p16, Hk, D, spec_pad=pad_b)
+            assert adc_l0 is not None and adc_l1 is not None, (
+                f"{layout_name} (extra_pad={extra_pad}) failed to alias P=16 anchor_dc_slab!"
+            )
+            assert tuple(adc_l0.shape) == (num_blks_p16, Hk, 2, D)
+            assert adc_l0.dtype == torch.float16
+            assert adc_l0.stride(1) == 2 * D and adc_l0.stride(2) == D and adc_l0.stride(3) == 1
+            assert adc_l0.stride(0) == (pad_b // 2 if layout_name == "LBNHC" else pad_b)
+            assert adc_l0.untyped_storage().data_ptr() == buf.untyped_storage().data_ptr()
+            assert adc_l1.untyped_storage().data_ptr() == buf.untyped_storage().data_ptr()
+            # Mechanistic zero-overlap proof: write distinct sentinels into all 4 views!
+            adc_l0.fill_(1.5)
+            adc_l1.fill_(-2.5)
+            assert int(kv_l0.min().item()) == 0x11 and int(kv_l0.max().item()) == 0x11
+            assert int(kv_l1.min().item()) == 0x22 and int(kv_l1.max().item()) == 0x22
+            assert float((adc_l0 - 1.5).abs().max().item()) == 0.0
+            assert float((adc_l1 - (-2.5)).abs().max().item()) == 0.0
+
+        # Unpadded L=2 BLNHC MUST be rejected (would overwrite neighbor layer 1!)
+        raw_unpad_blnhc = torch.ones((num_blks_p16, 2, P, Hk, ss16), device=dev, dtype=torch.uint8)
+        kv_u0 = raw_unpad_blnhc[:, 0].transpose(1, 2)  # (B, Hk, P, ss16)
+        assert vab._try_alias_p16_anchor_dc_slab(kv_u0, num_blks_p16, Hk, D, spec_pad=pad_b) is None
+        assert vab._try_alias_p16_anchor_dc_slab(kv_u0, num_blks_p16, Hk, D, spec_pad=None) is None
+        assert int(raw_unpad_blnhc[:, 1].min().item()) == 1
+
+    # #400 P0-3: sleep(zero_gpu_tensors=False, drop_p16_alias=True, preserve_cg_ptrs=True)
+    #            -> wake_up(zero_gpu_tensors=True, preserve_cg_ptrs=True) keeps aliased CG ptr & zeroes in-place!
+    pad_hyb = int(s16.page_size_padded) + 2048
+    buf_slp = torch.zeros((2 * 4 * pad_hyb,), device=dev, dtype=torch.uint8)
+    v_slp = torch.as_strided(
+        buf_slp,
+        size=(2, 4, Hk, P, ss16),
+        stride=(pad_hyb, 2 * pad_hyb, ss16, Hk * ss16, 1),
+        storage_offset=0,
+    )
+    impl_p16 = vab.ManifoldAttentionImpl(Hq, D, scale, num_kv_heads=Hk, kv_cache_dtype="giga_4b4b")
+    lay_slp = nn.Module()
+    lay_slp._mkv_p16_spec_pad = pad_hyb
+    impl_p16._ensure_on_device(
+        lay_slp, dev, num_blocks=4, use_anchor_page_16=True, active_dtype=torch.bfloat16, kv_cache_ref=v_slp[0]
+    )
+    assert lay_slp._mkv_anchor_dc_is_alias is True
+    adc_ptr_before = lay_slp._mkv_anchor_dc_slab.data_ptr()
+    lay_slp._mkv_anchor_dc_slab.fill_(3.25)
+    lay_slp._mkv_cg_locked = True
+    # Sleep: unmapped VMM (zero_gpu_tensors=False) — MUST keep aliased view & NOT touch GPU bytes!
+    vab.reset_sidecars_for_cache_reset(
+        [lay_slp], zero_gpu_tensors=False, drop_p16_alias=True, preserve_cg_ptrs=True
+    )
+    assert lay_slp._mkv_anchor_dc_slab is not None
+    assert lay_slp._mkv_anchor_dc_slab.data_ptr() == adc_ptr_before
+    assert float((lay_slp._mkv_anchor_dc_slab - 3.25).abs().max().item()) == 0.0
+    # Wake up: remapped VMM (zero_gpu_tensors=True) — zeroes in-place at the exact same CG ptr!
+    vab.reset_sidecars_for_cache_reset(
+        [lay_slp], zero_gpu_tensors=True, preserve_cg_ptrs=True
+    )
+    assert lay_slp._mkv_anchor_dc_slab.data_ptr() == adc_ptr_before
+    assert float(lay_slp._mkv_anchor_dc_slab.abs().max().item()) == 0.0
+    # End-to-end GPU Triton P=16 prefill + decode on BOTH layers of shared L=2 BLNHC buffer
+    # with zero-copy strided aliased _mkv_anchor_dc_slab (proves 0 cross-layer corruption + FP64 parity!)
+    torch.manual_seed(701)
+    lay_slp1 = nn.Module()
+    lay_slp1._mkv_p16_spec_pad = pad_hyb
+    impl_p16._ensure_on_device(
+        lay_slp1, dev, num_blocks=4, use_anchor_page_16=True, active_dtype=torch.bfloat16, kv_cache_ref=v_slp[1]
+    )
+    assert lay_slp1._mkv_anchor_dc_is_alias is True
+    v_slp.zero_()
+    lay_slp._mkv_anchor_dc_slab.zero_()
+    lay_slp1._mkv_anchor_dc_slab.zero_()
+    k_l0 = torch.randn((33, Hk, D), device=dev, dtype=torch.bfloat16) * 0.25 + 1.2
+    v_l0 = torch.randn((33, Hk, D), device=dev, dtype=torch.bfloat16) * 0.25 - 0.8
+    q_l0 = torch.randn((1, Hq, D), device=dev, dtype=torch.bfloat16) * 0.25
+    k_l1 = torch.randn((33, Hk, D), device=dev, dtype=torch.bfloat16) * 0.25 - 1.5
+    v_l1 = torch.randn((33, Hk, D), device=dev, dtype=torch.bfloat16) * 0.25 + 1.1
+    q_l1 = torch.randn((1, Hq, D), device=dev, dtype=torch.bfloat16) * 0.25
+    m_p16_pre = vab.ManifoldMetadata(
+        seq_lens=torch.tensor([32], device=dev, dtype=torch.int32),
+        slot_mapping=torch.arange(32, device=dev, dtype=torch.int64),
+        block_table=torch.tensor([[0, 1, 2]], device=dev, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 32], device=dev, dtype=torch.int32),
+        query_start_loc_cpu=torch.tensor([0, 32], dtype=torch.int32),
+        seq_lens_cpu=torch.tensor([32], dtype=torch.int32),
+        num_actual_tokens=32, max_query_len=32, max_seq_len=32, is_prefill=True,
+        use_anchor_page_16=True,
+    )
+    m_p16_dec = vab.ManifoldMetadata(
+        seq_lens=torch.tensor([33], device=dev, dtype=torch.int32),
+        slot_mapping=torch.tensor([32], device=dev, dtype=torch.int64),
+        block_table=torch.tensor([[0, 1, 2]], device=dev, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 1], device=dev, dtype=torch.int32),
+        num_actual_tokens=1, max_query_len=1, max_seq_len=33, is_prefill=False,
+        num_decodes=1, num_decode_tokens=1, use_anchor_page_16=True,
+    )
+    for lay_i, kv_i, k_i, v_i in ((lay_slp, v_slp[0], k_l0, v_l0), (lay_slp1, v_slp[1], k_l1, v_l1)):
+        fwd_ctx.attn_metadata = m_p16_pre
+        impl_p16.do_kv_cache_update(lay_i, k_i[:32].reshape(32, -1), v_i[:32].reshape(32, -1), kv_i, m_p16_pre.slot_mapping)
+        fwd_ctx.attn_metadata = m_p16_dec
+        impl_p16.do_kv_cache_update(lay_i, k_i[32:33].reshape(1, -1), v_i[32:33].reshape(1, -1), kv_i, m_p16_dec.slot_mapping)
+    for lay_i, kv_i, q_i, k_i, v_i in (
+        (lay_slp, v_slp[0], q_l0, k_l0, v_l0),
+        (lay_slp1, v_slp[1], q_l1, k_l1, v_l1),
+    ):
+        fwd_ctx.attn_metadata = m_p16_dec
+        out_i = impl_p16.forward(lay_i, q_i.reshape(1, -1), None, None, kv_i, m_p16_dec)
+        assert _cos_sim(out_i.view(1, Hq, D), _fp64_attn(q_i, k_i, v_i, scale=scale)) > 0.99
+    fwd_ctx.attn_metadata = None
+    # Also verify _resolve_p16_spec_pad normalizes scaled block_size=32 (ratio=2) to per-kernel-block pad!
+    s32_scaled = types.SimpleNamespace(block_size=32, page_size_padded=2 * pad_hyb)
+    assert vab._resolve_p16_spec_pad(s32_scaled) == pad_hyb
+    monkeypatch.delenv("VLLM_MANIFOLD_ANCHOR_PAGE_16", raising=False)
+
+    # (b) #396 P1-2 + #400 P0-1: Heterogeneous multi-stride CoW & KVBlockZeroer MUST apply
+    #     each layer's & builder's OWN stride (stride=2 on lay_s2, stride=1 on lay_s1),
+    #     never corrupting live unrelated block 2/3 on stride=1 layers or builders!
+    impl_cow = vab.ManifoldAttentionImpl(Hq, D, scale, num_kv_heads=Hk, kv_cache_dtype="giga_4b4b")
+    lay_s2 = nn.Module()
+    lay_s1 = nn.Module()
+    lay_s2.layer_name = "l_swa"
+    lay_s1.layer_name = "l_glb"
+    lay_s2.impl = impl_cow
+    lay_s1.impl = impl_cow
+    lay_s2.kv_cache = _alloc_vllm_kv(16, Hk, bs, ss4, dev)  # stride = 16 // 8 = 2
+    lay_s1.kv_cache = _alloc_vllm_kv(8, Hk, bs, ss4, dev)   # stride = 8 // 8 = 1
+    impl_cow._ensure_on_device(lay_s2, dev, num_blocks=16, use_anchor_page_16=True, active_dtype=torch.bfloat16)
+    impl_cow._ensure_on_device(lay_s1, dev, num_blocks=8, use_anchor_page_16=True, active_dtype=torch.bfloat16)
+    lay_s2._mkv_anchor_dc_slab[0].fill_(2.0)
+    lay_s2._mkv_anchor_dc_slab[1].fill_(3.0)
+    lay_s1._mkv_anchor_dc_slab[0].fill_(5.0)
+    lay_s1._mkv_anchor_dc_slab[1].fill_(0.0)
+    lay_s1._mkv_anchor_dc_slab[2].fill_(9.0)  # Live Tenant X block 2 on stride=1 layer!
+    lay_s1._mkv_anchor_dc_slab[3].fill_(8.0)  # Live Tenant Y block 3 on stride=1 layer!
+    vab.sync_sidecars_on_block_copy(
+        [(0, 1)],
+        layers=[lay_s2, lay_s1],
+        block_stride=2,
+        layer_strides={"l_swa": 2, "l_glb": 1},
+    )
+    assert float((lay_s2._mkv_anchor_dc_slab[2] - 2.0).abs().max().item()) < 1e-3
+    assert float((lay_s2._mkv_anchor_dc_slab[3] - 3.0).abs().max().item()) < 1e-3
+    assert float((lay_s1._mkv_anchor_dc_slab[1] - 5.0).abs().max().item()) < 1e-3
+    assert float((lay_s1._mkv_anchor_dc_slab[2] - 9.0).abs().max().item()) == 0.0, (
+        "Stride=2 leaked onto stride=1 layer and corrupted live Tenant X block 2!"
+    )
+    assert float((lay_s1._mkv_anchor_dc_slab[3] - 8.0).abs().max().item()) == 0.0
+    # Verify per-builder stride resolution directly on heterogeneous builders!
+    b_s2 = types.SimpleNamespace(
+        layer_names=["l_swa"],
+        kv_cache_spec=types.SimpleNamespace(block_size=128),
+        kernel_block_size=64,
+        vllm_config=types.SimpleNamespace(
+            compilation_config=types.SimpleNamespace(static_forward_context={"l_swa": lay_s2})
+        ),
+    )
+    b_s1 = types.SimpleNamespace(
+        layer_names=["l_glb"],
+        kv_cache_spec=types.SimpleNamespace(block_size=64),
+        kernel_block_size=64,
+        vllm_config=types.SimpleNamespace(
+            compilation_config=types.SimpleNamespace(static_forward_context={"l_glb": lay_s1})
+        ),
+    )
+    assert vab._resolve_builder_block_stride(b_s2, {"l_swa": 2, "l_glb": 1}, None, 2) == 2
+    assert vab._resolve_builder_block_stride(b_s1, {"l_swa": 2, "l_glb": 1}, None, 2) == 1
+    assert vab._resolve_builder_block_stride(b_s2, None, 8, 2) == 2
+    assert vab._resolve_builder_block_stride(b_s1, None, 8, 2) == 1
+    # Also verify automatic derivation from num_blocks=8 without layer_strides!
+    lay_s2._mkv_anchor_dc_slab[4].fill_(4.0)
+    lay_s2._mkv_anchor_dc_slab[5].fill_(6.0)
+    lay_s1._mkv_anchor_dc_slab[4].fill_(7.0)  # Live block 4 on stride=1 layer!
+    vab.invalidate_sidecars_on_block_zero(
+        [2], layers=[lay_s2, lay_s1], block_stride=2, num_blocks=8
+    )
+    assert float(lay_s2._mkv_anchor_dc_slab[4].abs().max().item()) == 0.0
+    assert float(lay_s2._mkv_anchor_dc_slab[5].abs().max().item()) == 0.0
+    assert float(lay_s1._mkv_anchor_dc_slab[2].abs().max().item()) == 0.0
+    assert float((lay_s1._mkv_anchor_dc_slab[4] - 7.0).abs().max().item()) == 0.0, (
+        "Zeroing mgr block 2 corrupted live block 4 on stride=1 layer!"
+    )
+
+    # (c) #400 P0-4: Multi-tenant Dual-Band angle cancellation when Tenant A sets
+    #     _mkv_stored_stripped=True and Tenant B arrives with non-contiguous positions
+    #     ([0, 1, 2, 100, 101, ...]) on a strong c_fast (||c_fast|| ~ 50)!
+    torch.manual_seed(703)
+    impl_db = vab.ManifoldAttentionImpl(Hq, D, scale, num_kv_heads=Hk, kv_cache_dtype="giga_4b4b")
+    lay_db = nn.Module()
+    kv_db = _alloc_vllm_kv(6, Hk, bs, ss4, dev)
+    impl_db._ensure_on_device(lay_db, dev, num_blocks=6, active_dtype=torch.bfloat16)
+    strong_bias = torch.randn((Hk, D), device=dev, dtype=torch.float32) * 5.0
+    from gigakv.codec import estimate_fast_carrier_from_bias
+
+    carrier_strong = estimate_fast_carrier_from_bias(
+        strong_bias, rotary_dim=D, block_size=bs, base=10000.0, is_neox_style=True
+    )
+    lay_db._mkv_dual_band_carrier = carrier_strong
+    lay_db._mkv_dual_band_explicit = True
+    lay_db._mkv_stored_stripped = True  # Tenant A already stored stripped KV!
+    # Tenant B arrives with 16 tokens & non-contiguous positions [0,1,2,100..112]
+    # (prefill continuation cached=12, q_len=16 -> kv_len=28, or first-chunk + decode!)
+    k_b = torch.randn((17, Hk, D), device=dev, dtype=torch.bfloat16) * 0.25
+    v_b = torch.randn((17, Hk, D), device=dev, dtype=torch.bfloat16) * 0.25
+    q_b = torch.randn((17, Hq, D), device=dev, dtype=torch.bfloat16) * 0.25
+    pos_nc = torch.tensor(
+        [0, 1, 2, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112],
+        device=dev,
+        dtype=torch.int64,
+    )
+    m_b1 = vab.ManifoldMetadata(
+        seq_lens=torch.tensor([16], device=dev, dtype=torch.int32),
+        slot_mapping=torch.arange(16, device=dev, dtype=torch.int64),
+        block_table=torch.tensor([[0]], device=dev, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 16], device=dev, dtype=torch.int32),
+        query_start_loc_cpu=torch.tensor([0, 16], dtype=torch.int32),
+        seq_lens_cpu=torch.tensor([16], dtype=torch.int32),
+        num_actual_tokens=16, max_query_len=16, max_seq_len=16, is_prefill=True,
+        positions=pos_nc,
+    )
+    fwd_ctx.attn_metadata = m_b1
+    impl_db.do_kv_cache_update(lay_db, k_b[:16].reshape(16, -1), v_b[:16].reshape(16, -1), kv_db, m_b1.slot_mapping)
+    # Decode step 17 reads Tenant B's stored KV [0..16] via Triton attention with logical add-back!
+    m_b2 = vab.ManifoldMetadata(
+        seq_lens=torch.tensor([17], device=dev, dtype=torch.int32),
+        slot_mapping=torch.tensor([16], device=dev, dtype=torch.int64),
+        block_table=torch.tensor([[0]], device=dev, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 1], device=dev, dtype=torch.int32),
+        num_actual_tokens=1, max_query_len=1, max_seq_len=17, is_prefill=False,
+        num_decodes=1, num_decode_tokens=1,
+        positions=torch.tensor([113], device=dev, dtype=torch.int64),
+    )
+    fwd_ctx.attn_metadata = m_b2
+    impl_db.do_kv_cache_update(lay_db, k_b[16:17].reshape(1, -1), v_b[16:17].reshape(1, -1), kv_db, m_b2.slot_mapping)
+    out_b2 = impl_db.forward(lay_db, q_b[16:17].reshape(1, -1), None, None, kv_db, m_b2)
+    fwd_ctx.attn_metadata = None
+    ref_b2 = _fp64_attn(q_b[16:17], k_b[:17], v_b[:17], scale=scale)
+    assert _cos_sim(out_b2.view(1, Hq, D), ref_b2) > 0.99, (
+        "Dual-Band subtraction/add-back angle mismatch corrupted non-contiguous Tenant B!"
+    )
+
+    # (d) #396 P1-1: _ensure_on_device cold-init under cg_locked=True MUST reset preserved
+    #     sink tensors & host allocator state in-place without leaking slots or changing ptrs!
+    impl_sk = vab.ManifoldAttentionImpl(Hq, D, scale, num_kv_heads=Hk, kv_cache_dtype="giga_4b4b")
+    lay_sk = nn.Module()
+    impl_sk._ensure_on_device(lay_sk, dev, tail_slots=4, num_blocks=8, active_dtype=torch.bfloat16)
+    n_slots = int(lay_sk._mkv_sink_slots)
+    for b_i in range(n_slots):
+        sl_i = impl_sk._alloc_sink_slot(lay_sk, b_i)
+        assert sl_i >= 0
+        lay_sk._mkv_sink_k[sl_i].fill_(9.0)
+    assert lay_sk._mkv_sink_free == []
+    sk_ptrs = (lay_sk._mkv_sink_k.data_ptr(), lay_sk._mkv_sink_v.data_ptr(), lay_sk._mkv_blk_to_sink.data_ptr())
+    lay_sk._mkv_cg_locked = True
+    lay_sk._tq_cached = False
+    lay_sk._mkv_ready_sig = None
+    impl_sk._ensure_on_device(lay_sk, dev, tail_slots=4, num_blocks=8, active_dtype=torch.bfloat16)
+    assert (lay_sk._mkv_sink_k.data_ptr(), lay_sk._mkv_sink_v.data_ptr(), lay_sk._mkv_blk_to_sink.data_ptr()) == sk_ptrs
+    assert int((lay_sk._mkv_blk_to_sink != -1).sum().item()) == 0
+    assert float(lay_sk._mkv_sink_k.abs().max().item()) == 0.0
+    assert len(lay_sk._mkv_sink_free) == n_slots
+    assert impl_sk._alloc_sink_slot(lay_sk, 0) >= 0, "Cold-init under cg_locked=True leaked all sink slots!"
+
+    # (e) #396 P1-3: Split-write uniform continuation crossing 64-tok boundary (cached=62, q_len=4 -> kv_len=66)
+    #     with explicit tail_ring_pages=2, has_spec_decode=False MUST pass tail_ring_pages=1 to verify reader!
+    torch.manual_seed(705)
+    k_rg = torch.randn((66, Hk, D), device=dev, dtype=torch.bfloat16) * 0.25
+    v_rg = torch.randn((66, Hk, D), device=dev, dtype=torch.bfloat16) * 0.25
+    q_rg = torch.randn((66, Hq, D), device=dev, dtype=torch.bfloat16) * 0.25
+    impl_rg = vab.ManifoldAttentionImpl(Hq, D, scale, num_kv_heads=Hk, kv_cache_dtype="giga_4b4b")
+    lay_rg = nn.Module()
+    kv_rg = _alloc_vllm_kv(4, Hk, bs, ss4, dev)
+    impl_rg._ensure_on_device(
+        lay_rg, dev, num_blocks=4, use_local_tail=True, local_tail_cap=4,
+        tail_ring_pages=2, active_dtype=torch.bfloat16,
+    )
+    # First 62 tokens cached in kv_rg (and written to tail slot 1)
+    m_rg1 = vab.ManifoldMetadata(
+        seq_lens=torch.tensor([62], device=dev, dtype=torch.int32),
+        slot_mapping=torch.arange(62, device=dev, dtype=torch.int64),
+        block_table=torch.tensor([[0, 1]], device=dev, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 62], device=dev, dtype=torch.int32),
+        query_start_loc_cpu=torch.tensor([0, 62], dtype=torch.int32),
+        seq_lens_cpu=torch.tensor([62], dtype=torch.int32),
+        num_actual_tokens=62, max_query_len=62, max_seq_len=62, is_prefill=True,
+        tail_blk_table=torch.tensor([[1, 0]], device=dev, dtype=torch.int32),
+        use_local_tail=True, local_tail_cap=4, tail_ring_pages=2,
+    )
+    fwd_ctx.attn_metadata = m_rg1
+    impl_rg.do_kv_cache_update(lay_rg, k_rg[:62].reshape(62, -1), v_rg[:62].reshape(62, -1), kv_rg, m_rg1.slot_mapping)
+    # Split-write uniform continuation q_len=4 crossing 64-tok boundary (62 -> 66) with tail_ring_pages=2!
+    m_rg2 = vab.ManifoldMetadata(
+        seq_lens=torch.tensor([66], device=dev, dtype=torch.int32),
+        slot_mapping=torch.arange(62, 66, device=dev, dtype=torch.int64),
+        block_table=torch.tensor([[0, 1]], device=dev, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 4], device=dev, dtype=torch.int32),
+        query_start_loc_cpu=torch.tensor([0, 4], dtype=torch.int32),
+        seq_lens_cpu=torch.tensor([66], dtype=torch.int32),
+        num_actual_tokens=4, max_query_len=4, max_seq_len=66, is_prefill=True,
+        uniform_query_len=4, has_spec_decode=False,
+        tail_blk_table=torch.tensor([[2, 1]], device=dev, dtype=torch.int32),
+        use_local_tail=True, local_tail_cap=4, tail_ring_pages=2,
+    )
+    fwd_ctx.attn_metadata = m_rg2
+    impl_rg.do_kv_cache_update(lay_rg, k_rg[62:66].reshape(4, -1), v_rg[62:66].reshape(4, -1), kv_rg, m_rg2.slot_mapping)
+    out_rg2 = impl_rg.forward(lay_rg, q_rg[62:66].reshape(4, -1), None, None, kv_rg, m_rg2)
+    # Also test non-fast-path Site 2 (uniform_query_len=0 -> inferred u_qlen=4 from qsl)!
+    m_rg2.uniform_query_len = 0
+    out_rg2_s2 = impl_rg.forward(lay_rg, q_rg[62:66].reshape(4, -1), None, None, kv_rg, m_rg2)
+    fwd_ctx.attn_metadata = None
+    ref_rg2 = _fp64_attn(q_rg[62:66], k_rg[:66], v_rg[:66], scale=scale)
+    assert _cos_sim(out_rg2.view(4, Hq, D), ref_rg2) > 0.99, (
+        "Split-write uniform continuation (fast-path) with tail_ring_pages=2 misread across boundary!"
+    )
+    assert _cos_sim(out_rg2_s2.view(4, Hq, D), ref_rg2) > 0.99, (
+        "Split-write uniform continuation (Site 2) with tail_ring_pages=2 misread across boundary!"
+    )
+
+    # (f) #398 P1-3: PIECEWISE dynamic batch padding in use_bp_tail=True pure-decode
+    #     (N=8 padded key/value/slot_mapping, meta.seq_lens.shape[0]==2, active DualBandCarrier)
+    #     MUST clamp N to 2 with ZERO RuntimeError!
+    impl_bp2 = vab.ManifoldAttentionImpl(Hq, D, scale, num_kv_heads=Hk, kv_cache_dtype="giga_4b4b")
+    lay_bp2 = nn.Module()
+    kv_bp2 = _alloc_vllm_kv(12, Hk, bs, ss4, dev)
+    impl_bp2._ensure_on_device(lay_bp2, dev, num_blocks=12, active_dtype=torch.bfloat16)
+    lay_bp2._mkv_dual_band_carrier = carrier_strong
+    lay_bp2._mkv_dual_band_explicit = True
+    k_pad8 = torch.randn((8, Hk * D), device=dev, dtype=torch.bfloat16) * 0.25
+    v_pad8 = torch.randn((8, Hk * D), device=dev, dtype=torch.bfloat16) * 0.25
+    sm_pad8 = torch.tensor([10, 74, -1, -1, -1, -1, -1, -1], device=dev, dtype=torch.int64)
+    m_bp_pad = vab.ManifoldMetadata(
+        seq_lens=torch.tensor([11, 11], device=dev, dtype=torch.int32),
+        slot_mapping=sm_pad8,
+        block_table=torch.tensor([[0], [1]], device=dev, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 1, 2], device=dev, dtype=torch.int32),
+        num_actual_tokens=2, max_query_len=1, max_seq_len=11, is_prefill=False,
+        num_decodes=2, num_decode_tokens=2,
+        tail_blk_table=torch.tensor([[4, 5, 6, 7], [8, 9, 10, 11]], device=dev, dtype=torch.int32),
+        use_local_tail=False,
+    )
+    fwd_ctx.attn_metadata = m_bp_pad
+    impl_bp2.do_kv_cache_update(lay_bp2, k_pad8, v_pad8, kv_bp2, sm_pad8)
+    fwd_ctx.attn_metadata = None
+    assert id(lay_bp2) in getattr(m_bp_pad, "_mkv_bp_tail_done_layers", set())

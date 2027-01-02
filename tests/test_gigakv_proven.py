@@ -996,7 +996,22 @@ def test_p1_1_d512_decode_fp64_parity_ptxas_smem_and_zero_prefill_scratch_leak(m
             ]
             assert matches or len(dc) > 0, f"No compiled Triton kernel found for D=512 {preset_name}"
             ck = matches[-1] if matches else list(dc.values())[-1]
-        assert ck.metadata.num_stages == 2, f"Expected num_stages=2 for D=512 {preset_name}"
+        smem_optin = int(
+            getattr(
+                torch.cuda.get_device_properties(dev),
+                "shared_memory_per_block_optin",
+                0,
+            )
+            or 0
+        )
+        exp_stages = (
+            1
+            if ((preset.k_bits == 2 or preset.v_bits == 2) and smem_optin < 163840)
+            else 2
+        )
+        assert ck.metadata.num_stages == exp_stages, (
+            f"Expected num_stages={exp_stages} for D=512 {preset_name}, got {ck.metadata.num_stages}"
+        )
         assert ck.metadata.shared < 100 * 1024, f"SMEM {ck.metadata.shared} >= 100 KiB"
         if check_zero_spills and "ptx" in ck.asm and os.path.isfile(ptxas_std):
             ptx_src = ck.asm["ptx"]
