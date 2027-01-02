@@ -1256,7 +1256,7 @@ def test_p1_3_dual_band_decode_and_sink_map_zero_sync(monkeypatch):
         positions=torch.arange(32, device=dev, dtype=torch.int64),
     )
 
-    # Decode step with 1D CUDA meta.positions
+    # Decode step with 1D CUDA meta.positions + CPU mirrors (verifiable with 0 syncs!)
     q_d = torch.randn((1, Hq * D), device=dev, dtype=torch.bfloat16) * 0.2
     k_d = torch.randn((1, Hk * D), device=dev, dtype=torch.bfloat16) * 0.2
     v_d = torch.randn((1, Hk * D), device=dev, dtype=torch.bfloat16) * 0.2
@@ -1277,6 +1277,21 @@ def test_p1_3_dual_band_decode_and_sink_map_zero_sync(monkeypatch):
         num_decodes=1,
         num_decode_tokens=1,
         positions=pos_d,
+        positions_cpu=torch.tensor([32], dtype=torch.int64),
+        seq_lens_cpu=torch.tensor([33], dtype=torch.int32),
+    )
+    meta_gpu_only_pos = vab.ManifoldMetadata(
+        seq_lens=sl_d,
+        slot_mapping=sm_d,
+        block_table=bt_d,
+        query_start_loc=qsl_d,
+        num_actual_tokens=1,
+        max_query_len=1,
+        max_seq_len=64,
+        is_prefill=False,
+        num_decodes=1,
+        num_decode_tokens=1,
+        positions=torch.tensor([999], device=dev, dtype=torch.int64),
     )
     # Warm kernels once
     fwd_ctx.attn_metadata = meta_d
@@ -1291,6 +1306,8 @@ def test_p1_3_dual_band_decode_and_sink_map_zero_sync(monkeypatch):
     torch.cuda.set_sync_debug_mode("error")
     try:
         assert impl._positions_contiguous_for_dual_band(meta_d, dev) is True
+        # GPU-only non-verifiable meta.positions fails closed with ZERO host-device syncs!
+        assert impl._positions_contiguous_for_dual_band(meta_gpu_only_pos, dev) is False
         if hasattr(meta_d, "_mkv_pos_contiguous"):
             delattr(meta_d, "_mkv_pos_contiguous")
         impl.do_kv_cache_update(layer, k_d, v_d, kv_cache, sm_d)

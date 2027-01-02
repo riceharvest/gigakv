@@ -466,16 +466,23 @@ def _try_alias_p16_anchor_dc_slab(
 
     # Case 1: Real vLLM V1 per-block `page_size_padded` layout (`LBNHC`/`BLNHC`, `L >= 1`).
     # Each block `b` owns `[off_b + b * stride0_b, off_b + b * stride0_b + eff_page_pad)`,
-    # where `stride0_b == eff_page_pad` (`LBNHC`) or `L * eff_page_pad` (`BLNHC`).
+    # where `stride0_b == eff_page_pad` (`LBNHC`), `L * eff_page_pad` (homogeneous `BLNHC`),
+    # or `sum_i page_size_i >= eff_page_pad` (packed heterogeneous `BLNHC`/`BLHNC`).
     dc_off_b = off_b + real_page_b
-    unpadded_blnhc_ambiguous = (
-        spec_pad is None and stride0_b > eff_page_pad and (stride0_b % real_page_b) == 0
+    # Reject unpadded multi-layer `BLNHC` (`stride0_b == L * real_page_b` where `eff_page_pad`
+    # does not divide `stride0_b`), while allowing packed heterogeneous `BLNHC`/`BLHNC` when
+    # `spec_pad` is explicitly supplied from vLLM's `kv_cache_spec.page_size_padded`.
+    unpadded_blnhc = (
+        stride0_b > eff_page_pad
+        and (stride0_b % real_page_b) == 0
+        and (stride0_b % eff_page_pad) != 0
     )
+    stride_mod_ok = (spec_pad is not None) or ((stride0_b % eff_page_pad) == 0)
     if (
         eff_page_pad >= (real_page_b + dc_bytes)
         and stride0_b >= eff_page_pad
-        and (stride0_b % eff_page_pad) == 0
-        and not unpadded_blnhc_ambiguous
+        and stride_mod_ok
+        and not unpadded_blnhc
         and (dc_off_b % 2) == 0
         and (stride0_b % 2) == 0
         and (off_b + (n_blks - 1) * stride0_b + eff_page_pad) <= stor_b
@@ -604,6 +611,7 @@ def reset_sidecars_for_cache_reset(
             layer._mkv_anchor_dc_slab = None
             layer._mkv_anchor_dc_is_alias = False
             layer._mkv_cg_locked = False
+            layer._mkv_has_served_live_step = False
         elif zero_gpu_tensors:
             adc = getattr(layer, "_mkv_anchor_dc_slab", None)
             if isinstance(adc, torch.Tensor):
@@ -709,7 +717,7 @@ def _resolve_layer_block_stride(
                 c_blks = int(cand.shape[0])
                 if c_blks >= nb and (c_blks % nb) == 0:
                     return max(1, c_blks // nb)
-    return max(1, int(default_stride))
+    return 0 if int(default_stride) <= 0 else int(default_stride)
 
 
 def _resolve_builder_block_stride(
@@ -803,6 +811,8 @@ def sync_sidecars_on_block_copy(
         st = getattr(layer, "_mkv_nested_staging", None)
         po = getattr(layer, "_mkv_nested_page_owner", None)
         impl_obj = getattr(layer, "impl", None)
+        if impl_obj is not None and hasattr(impl_obj, "_reconcile_sink_map"):
+            impl_obj._reconcile_sink_map(layer)
         if impl_obj is not None and hasattr(impl_obj, "_touch_active_sinks"):
             impl_obj._touch_active_sinks(layer, src_blks)
         for src_b, dst_b in pairs:
@@ -865,9 +875,10 @@ def sync_sidecars_on_block_copy(
                 if stride_b > 1
                 else raw_dst_blks
             )
-            bs = int(getattr(getattr(builder, "kv_cache_spec", None), "block_size", 64) or 64)
+            bs_spec = int(getattr(getattr(builder, "kv_cache_spec", None), "block_size", 64) or 64)
+            kernel_bs = max(1, bs_spec // max(1, stride_b))
             tsb = int(getattr(builder, "_tail_sub_blk", _TAIL_SUB_BLK) or _TAIL_SUB_BLK)
-            n_sub = max(1, bs // max(1, tsb))
+            n_sub = max(1, kernel_bs // max(1, tsb))
             for d_b in dst_blks_b:
                 for si in range(n_sub):
                     k_sub = d_b * n_sub + si
@@ -952,9 +963,10 @@ def invalidate_sidecars_on_block_zero(
                 if stride_b > 1
                 else raw_blks
             )
-            bs = int(getattr(getattr(builder, "kv_cache_spec", None), "block_size", 64) or 64)
+            bs_spec = int(getattr(getattr(builder, "kv_cache_spec", None), "block_size", 64) or 64)
+            kernel_bs = max(1, bs_spec // max(1, stride_b))
             tsb = int(getattr(builder, "_tail_sub_blk", _TAIL_SUB_BLK) or _TAIL_SUB_BLK)
-            n_sub = max(1, bs // max(1, tsb))
+            n_sub = max(1, kernel_bs // max(1, tsb))
             for b in blks_b:
                 for si in range(n_sub):
                     k_sub = b * n_sub + si
@@ -971,6 +983,7 @@ def unlock_cudagraph_workspaces(layers: Any = None) -> None:
     target_layers = list(layers) if layers is not None else list(_ACTIVE_LAYERS)
     for layer in target_layers:
         layer._mkv_cg_locked = False
+        layer._mkv_has_served_live_step = False
     if layers is None:
         for builder in list(_ACTIVE_BUILDERS):
             builder._cg_locked = False
@@ -1635,6 +1648,47 @@ class ManifoldAttentionBackend(TurboQuantAttentionBackend):
 
     @staticmethod
     def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int | MultipleOf]:
+        if kv_cache_spec is not None:
+            scb = getattr(kv_cache_spec, "state_content_bytes", None)
+            hs = getattr(kv_cache_spec, "head_size", None)
+            if scb is not None and hs is not None and int(scb) > 0 and int(hs) > 0:
+                scb_i = int(scb)
+                hs_i = int(hs)
+                qmode = getattr(kv_cache_spec, "kv_quant_mode", None)
+                preset_cand = (
+                    qmode.name.lower()
+                    if (qmode is not None and getattr(qmode, "is_manifold", False))
+                    else None
+                )
+                if preset_cand not in MANIFOLD_PRESETS:
+                    try:
+                        from vllm.config import get_current_vllm_config
+
+                        c_dt = getattr(
+                            getattr(get_current_vllm_config(), "cache_config", None),
+                            "cache_dtype",
+                            None,
+                        )
+                        if isinstance(c_dt, str) and c_dt in MANIFOLD_PRESETS:
+                            preset_cand = c_dt
+                    except Exception:
+                        pass
+                if preset_cand in MANIFOLD_PRESETS:
+                    if scb_i == int(
+                        anchor_page_slot_size(hs_i, preset_cand, page_size=_ANCHOR_PAGE_SIZE)
+                    ):
+                        return [_ANCHOR_PAGE_SIZE]
+                else:
+                    inline_ss = {
+                        int(slot_size(hs_i, p_n, block_size=64))
+                        for p_n in MANIFOLD_PRESETS
+                    }
+                    if scb_i not in inline_ss and any(
+                        scb_i
+                        == int(anchor_page_slot_size(hs_i, p_n, page_size=_ANCHOR_PAGE_SIZE))
+                        for p_n in MANIFOLD_PRESETS
+                    ):
+                        return [_ANCHOR_PAGE_SIZE]
         return [MultipleOf(16)]
 
     @staticmethod
@@ -2496,6 +2550,7 @@ class ManifoldAttentionMetadataBuilder(TurboQuantMetadataBuilder):
             layer._mkv_ready_sig = None
             layer._mkv_b2s_dirty = False
             layer._mkv_cg_locked = True
+            layer._mkv_has_served_live_step = False
             ctrl = getattr(layer, "_mkv_nested_controller", None)
             if ctrl is not None:
                 if real_num_blocks > 0:
@@ -2595,10 +2650,29 @@ class ManifoldAttentionMetadataBuilder(TurboQuantMetadataBuilder):
         self, common_attn_metadata: CommonAttentionMetadata
     ) -> ManifoldMetadata:
         # Reset mutable warmup dirt during initial capture while keeping allocations
-        # pointer-stable; once real serving has started (`_cg_locked and _has_served_live_step`),
-        # runtime DP idle dummy FULL-CG replays MUST NOT wipe live P=16 DC, exact sinks,
-        # Dual-Band carriers, local tails, or nested pages!
+        # pointer-stable; once real serving has started (either on this builder OR on any
+        # shared group layer, e.g. DP + DBO `num_ubatches > 1` where `builder_0` served
+        # live traffic and `builder_1` runs an idle FULL-CG replay), MUST NOT wipe live
+        # P=16 DC, exact sinks, Dual-Band carriers, local tails, or nested pages!
+        any_layer_live_cg = False
         if not (self._cg_locked and self._has_served_live_step):
+            comp_cfg_cg = getattr(self.vllm_config, "compilation_config", None)
+            sfc_cg = (
+                getattr(comp_cfg_cg, "static_forward_context", None)
+                if comp_cfg_cg is not None
+                else None
+            )
+            if isinstance(sfc_cg, dict) and self.layer_names:
+                any_layer_live_cg = any(
+                    (
+                        (self._cg_locked or bool(getattr(lo, "_mkv_cg_locked", False)))
+                        and bool(getattr(lo, "_mkv_has_served_live_step", False))
+                    )
+                    for ln in self.layer_names
+                    for lo in (sfc_cg.get(ln),)
+                    if lo is not None
+                )
+        if not ((self._cg_locked and self._has_served_live_step) or any_layer_live_cg):
             self._reset_warmup_state_for_capture()
             self._has_served_live_step = False
         self._in_cg_capture = True
@@ -2672,6 +2746,17 @@ class ManifoldAttentionMetadataBuilder(TurboQuantMetadataBuilder):
     def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
         self._in_cg_capture = False
         self._has_served_live_step = True
+        comp_cfg_live = getattr(self.vllm_config, "compilation_config", None)
+        sfc_live = (
+            getattr(comp_cfg_live, "static_forward_context", None)
+            if comp_cfg_live is not None
+            else None
+        )
+        if isinstance(sfc_live, dict) and self.layer_names:
+            for ln in self.layer_names:
+                lo_live = sfc_live.get(ln)
+                if lo_live is not None:
+                    lo_live._mkv_has_served_live_step = True
         cam = common_attn_metadata
         assert self.reorder_batch_threshold is not None
         num_decodes, _, num_decode_tokens, _ = split_decodes_and_prefills(
@@ -4013,7 +4098,7 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                         )
                     )
                     layer._mkv_anchor_dc_is_alias = aliased is not None
-            else:
+            elif not cg_locked:
                 layer._mkv_anchor_dc_slab = None
                 layer._mkv_anchor_dc_is_alias = False
 
@@ -4034,7 +4119,7 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                         device=dev,
                         dtype=eff_dtype,
                     )
-            else:
+            elif not cg_locked:
                 layer._mkv_local_tail_kv = None
 
             if want_exact_sinks:
@@ -4087,7 +4172,7 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                     layer._mkv_sink_cursor = 0
                     if num_blocks > 0:
                         self._ensure_sink_map(layer, num_blocks, dev)
-            else:
+            elif not cg_locked:
                 layer._mkv_sink_slots = 0
                 layer._mkv_sink_k = None
                 layer._mkv_sink_v = None
@@ -4193,18 +4278,22 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                 sl_cpu = getattr(meta, "seq_lens_cpu", None)
                 if sl_cpu is None and meta.seq_lens.device.type == "cpu":
                     sl_cpu = meta.seq_lens
-                if not meta.is_prefill:
-                    if pos_cpu is not None and sl_cpu is not None:
-                        n_chk = min(int(pos_cpu.shape[0]), int(sl_cpu.shape[0]))
-                        if n_chk > 0:
-                            sl_v = sl_cpu[:n_chk].to(dtype=torch.int64)
-                            nz = sl_v > 0
-                            if bool(nz.any()):
-                                exp = (sl_v[nz] - 1 + pos_off).clamp_min(0)
-                                ok = bool(torch.equal(pos_cpu[:n_chk].to(dtype=torch.int64)[nz], exp))
+                if pos_cpu is None or sl_cpu is None:
+                    # Cannot verify GPU-only `meta.positions` without a forbidden host-device
+                    # sync on hot decode/verify: fail closed (`ok = False`) so non-contiguous
+                    # GPU positions (e.g. M-RoPE / jumps) never fail open!
+                    ok = False
+                elif not meta.is_prefill:
+                    n_chk = min(int(pos_cpu.shape[0]), int(sl_cpu.shape[0]))
+                    if n_chk > 0:
+                        sl_v = sl_cpu[:n_chk].to(dtype=torch.int64)
+                        nz = sl_v > 0
+                        if bool(nz.any()):
+                            exp = (sl_v[nz] - 1 + pos_off).clamp_min(0)
+                            ok = bool(torch.equal(pos_cpu[:n_chk].to(dtype=torch.int64)[nz], exp))
                 else:
                     u_q = int(getattr(meta, "uniform_query_len", 0))
-                    if pos_cpu is not None and sl_cpu is not None and u_q > 0:
+                    if u_q > 0:
                         B_u = min(int(sl_cpu.shape[0]), int(pos_cpu.shape[0]) // max(1, u_q))
                         if B_u > 0:
                             sl_v = sl_cpu[:B_u].to(dtype=torch.int64)
@@ -8038,6 +8127,8 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             if layer is not None:
                 layer._mkv_prefill_rot = None
             return output.fill_(0)
+        if layer is not None and not _is_graph_capturing(query.device):
+            layer._mkv_has_served_live_step = True
 
         try:
             q = query[:N].reshape(N, self.num_heads, self.head_size)
@@ -9815,15 +9906,19 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             getattr(kv_layer, "_mkv_blk_to_sink_map", None) if kv_layer is not None else None
         )
         t_bpt_pre = t_bpt_pre_check
+        use_local_pre = bool(getattr(attn_metadata, "use_local_tail", False))
         tail_kv_buf = (
             getattr(kv_layer, "_mkv_local_tail_kv", None)
-            if (
-                kv_layer is not None
-                and getattr(attn_metadata, "use_local_tail", False)
-                and t_bpt_pre is not None
-            )
+            if (kv_layer is not None and use_local_pre and t_bpt_pre is not None)
             else None
         )
+        if (
+            (use_local_pre and tail_kv_buf is None)
+            or not on_gpu
+            or not _HAVE_MANIFOLD_TRITON
+        ):
+            t_bpt_pre = None
+            tail_kv_buf = None
 
         # v4 Unified MTP / Speculative Verify Fast Path:
         # Single batched (B, q_len) _launch_splitk under AttentionCGSupport.UNIFORM_BATCH.
@@ -10059,6 +10154,7 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                 out_r = sdpa_out.squeeze(0).transpose(0, 1).to(query.dtype)
             elif can_triton and q_len <= max_u_qlen_pre and (q_len < kv_len or not has_kv or not is_causal):
                 r_tbt = None
+                eff_het_ring = tail_ring_pages
                 if (
                     t_bpt_pre is not None
                     and r < t_bpt_pre.shape[0]
@@ -10077,7 +10173,27 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                             req_indices=[r],
                         )
                         tail_updated.add(r)
-                    r_tbt = t_bpt_pre[r : r + 1]
+                        r_tbt = t_bpt_pre[r : r + 1]
+                        eff_het_ring = 1
+                    else:
+                        is_true_kv_sharing_h = self._kv_sharing_target_name(layer) is not None
+                        pt_done_h = getattr(attn_metadata, "_mkv_prefill_tail_done_layers", None)
+                        bp_done_h = getattr(attn_metadata, "_mkv_bp_tail_done_layers", None)
+                        tail_from_pt_h = isinstance(pt_done_h, set) and (
+                            (layer is not None and id(layer) in pt_done_h)
+                            or (kv_layer is not None and id(kv_layer) in pt_done_h)
+                        )
+                        tail_written_h = tail_from_pt_h or (
+                            isinstance(bp_done_h, set)
+                            and (
+                                (layer is not None and id(layer) in bp_done_h)
+                                or (kv_layer is not None and id(kv_layer) in bp_done_h)
+                            )
+                        )
+                        if is_true_kv_sharing_h or tail_written_h:
+                            r_tbt = t_bpt_pre[r : r + 1]
+                            if tail_from_pt_h:
+                                eff_het_ring = 1
                 out_r = manifold_paged_verify_attention(
                     query=query[s:e],
                     kv_cache=kv_cache,
@@ -10094,9 +10210,9 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                     exact_sink_v=sink_v,
                     blk_to_sink=blk_to_sink,
                     tail_blk_table=r_tbt,
-                    tail_kv_buf=tail_kv_buf,
+                    tail_kv_buf=tail_kv_buf if r_tbt is not None else None,
                     tail_sub_blk=tail_sub_blk,
-                    tail_ring_pages=tail_ring_pages,
+                    tail_ring_pages=eff_het_ring,
                     anchor_dc_slab=eff_adc,
                     anchor_macro_period=owner_mp,
                     dual_band_carrier=carrier,
