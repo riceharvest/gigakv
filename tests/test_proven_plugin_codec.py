@@ -93,7 +93,7 @@ def test_codec_xpu_no_fp64_simulation_zero_device_fp64_allocs(monkeypatch):
     carrier = codec.estimate_fast_carrier_from_block0(
         k0, rotary_dim=64, block_size=64, norm_guard_ratio=0.0
     )
-    assert carrier.omega_fast.device.type == dev.type
+    assert carrier.omega_fast.device.type == "cpu" and carrier.omega_fast.dtype == torch.float64
     assert torch.isfinite(carrier.c_fast).all()
 
     pos = torch.arange(64, device=dev, dtype=torch.long)
@@ -3862,3 +3862,71 @@ def test_wave12_make_kv_cache_specs_vllm036_unified_attention_spec(monkeypatch):
         assert p_u.state_content_bytes is not None and p_u.state_content_bytes < 256
         assert p_u.page_size_bytes >= p_u.unpadded_page_size_bytes
         assert t_u.page_size_bytes > 0
+
+
+def test_wave14_codec_nonfp64_omega_and_plugin_draft_weight_update_proofs(monkeypatch):
+    """Wave-14 mechanistic proofs (#544-#547):
+    1. #544 P1 (`gigakv/codec.py`): When `_device_supports_fp64(dev)` is False (non-FP64 XPU/MPS),
+       `estimate_fast_carrier_from_bias` & `estimate_fast_carrier_from_block0` preserve
+       `carrier.omega_fast` in full 53-bit CPU `torch.float64` (zero 900K+ phase drift),
+       and `DualBandCarrier.get_device_tensors` returns `(omega_dev=float32, omega_cpu_f64=float64)`.
+    2. #545 P1 (`gigakv/plugin.py`): `Worker.finish_weight_update` detects `_weight_update_is_draft=True`
+       before calling `_orig` and refreshes the draft model (scoped via `get_language_model()` when VLM)
+       via `vllm_ops.refresh_weight_derived_state`, while skipping draft refresh when `_weight_update_is_draft=False`.
+    """
+    from gigakv import codec, plugin, vllm_ops
+
+    # 1. #544 P1: Non-FP64 device keeps full 53-bit CPU float64 omega_fast (0 phase drift at pos=900_000!)
+    dev_t = torch.device("cuda:0") if torch.cuda.is_available() else torch.device("cpu")
+    k_bias = torch.randn((2, 128), device=dev_t, dtype=torch.float32) * 3.0
+    k_blk0 = torch.randn((16, 2, 128), device=dev_t, dtype=torch.float32) * 3.0
+    # Reference true FP64 omega_fast
+    c_ref = codec.estimate_fast_carrier_from_bias(k_bias.cpu(), rotary_dim=128)
+    assert c_ref.omega_fast.dtype == torch.float64
+
+    # Simulate non-FP64 accelerator (only CPU supports FP64!)
+    monkeypatch.setattr(codec, "_device_supports_fp64", lambda d: torch.device(d).type == "cpu")
+    # Even if dev_t is CPU, explicitly also test `_device_supports_fp64 -> False` for dev_t
+    if dev_t.type == "cpu":
+        monkeypatch.setattr(codec, "_device_supports_fp64", lambda d: False)
+    c_bias_nofp64 = codec.estimate_fast_carrier_from_bias(k_bias, rotary_dim=128)
+    c_blk0_nofp64 = codec.estimate_fast_carrier_from_block0(k_blk0, rotary_dim=128)
+    assert c_bias_nofp64.omega_fast.device.type == "cpu" and c_bias_nofp64.omega_fast.dtype == torch.float64
+    assert c_blk0_nofp64.omega_fast.device.type == "cpu" and c_blk0_nofp64.omega_fast.dtype == torch.float64
+    # Bit-exact 53-bit match with reference FP64 omega_fast -> 0.0 rad drift even at pos=900_000!
+    phase_err_900k = (900_000.0 * (c_bias_nofp64.omega_fast - c_ref.omega_fast)).abs().max().item()
+    assert phase_err_900k == 0.0, f"expected 0.0 phase drift at 900K, got {phase_err_900k}"
+    # get_device_tensors stages float32 on non-FP64 dev and full float64 on CPU
+    cf_m, om_dev, idx_d, om_cpu = c_bias_nofp64.get_device_tensors(dev_t)
+    assert om_dev.device == dev_t and om_dev.dtype == torch.float32
+    assert om_cpu.device.type == "cpu" and om_cpu.dtype == torch.float64
+    assert torch.equal(om_cpu, c_ref.omega_fast)
+
+    # 2. #545 P1: Worker.finish_weight_update refreshes draft model when _weight_update_is_draft=True
+    refreshed: list = []
+    monkeypatch.setattr(vllm_ops, "refresh_weight_derived_state", lambda m: refreshed.append(m))
+    draft_lm = torch.nn.Linear(4, 4)
+    draft_vlm = types.SimpleNamespace(get_language_model=lambda: draft_lm)
+    gw_mod = types.ModuleType("vllm.v1.worker.gpu_worker")
+    class _FakeWorkerW14:
+        def __init__(self):
+            self._weight_update_is_draft = False
+            self.model = torch.nn.Linear(4, 4)
+        def get_draft_model(self):
+            return draft_vlm
+        def finish_weight_update(self):
+            # Real vLLM resets _weight_update_is_draft inside finish_weight_update!
+            self._weight_update_is_draft = False
+            return "ok"
+    gw_mod.Worker = _FakeWorkerW14
+    monkeypatch.setitem(sys.modules, "vllm.v1.worker.gpu_worker", gw_mod)
+    plugin._install_worker_lifecycle_hooks()
+
+    wk = _FakeWorkerW14()
+    # Target update (_weight_update_is_draft=False) must NOT trigger draft refresh
+    assert wk.finish_weight_update() == "ok"
+    assert refreshed == []
+    # Draft update (_weight_update_is_draft=True, cleared inside orig) MUST refresh draft_lm!
+    wk._weight_update_is_draft = True
+    assert wk.finish_weight_update() == "ok"
+    assert refreshed == [draft_lm]

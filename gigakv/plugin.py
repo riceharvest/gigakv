@@ -3533,6 +3533,60 @@ def _install_worker_lifecycle_hooks() -> None:
             except Exception:  # noqa: BLE001
                 pass
 
+        # Hook RLHF in-place draft weight updates: start_draft_weight_update -> finish_weight_update (#545 P1)
+        orig_fwu = getattr(cls_obj, "finish_weight_update", None)
+        if callable(orig_fwu):
+            def _make_fwu_wrap(_orig_fwu):
+                def _wrapped_fwu(self, *args, **kwargs):
+                    was_draft = bool(getattr(self, "_weight_update_is_draft", False))
+                    res = _orig_fwu(self, *args, **kwargs)
+                    if was_draft:
+                        draft_mdl = None
+                        get_dm = getattr(self, "get_draft_model", None)
+                        if callable(get_dm):
+                            try:
+                                draft_mdl = get_dm()
+                            except Exception:  # noqa: BLE001
+                                draft_mdl = None
+                        if draft_mdl is None:
+                            runner = getattr(self, "model_runner", None)
+                            get_dm_r = (
+                                getattr(runner, "get_draft_model", None)
+                                if runner is not None
+                                else None
+                            )
+                            if callable(get_dm_r):
+                                try:
+                                    draft_mdl = get_dm_r()
+                                except Exception:  # noqa: BLE001
+                                    draft_mdl = None
+                            if draft_mdl is None and runner is not None:
+                                draft_mdl = getattr(runner, "draft_model", None)
+                        if draft_mdl is not None:
+                            try:
+                                from gigakv import vllm_ops as _vops
+
+                                get_lm = getattr(draft_mdl, "get_language_model", None)
+                                target_dm = get_lm() if callable(get_lm) else draft_mdl
+                                if target_dm is None:
+                                    target_dm = draft_mdl
+                                refresher = getattr(_vops, "refresh_weight_derived_state", None)
+                                if callable(refresher):
+                                    refresher(target_dm)
+                            except Exception as exc:  # noqa: BLE001
+                                _LOG.warning(
+                                    "GigaKV: RLHF draft weight-derived state refresh failed: %s",
+                                    exc,
+                                )
+                    return res
+
+                return _wrapped_fwu
+
+            try:
+                setattr(cls_obj, "finish_weight_update", _make_fwu_wrap(orig_fwu))
+            except Exception:  # noqa: BLE001
+                pass
+
         try:
             cls_obj._mkv_lifecycle_patched = True
         except Exception:  # noqa: BLE001

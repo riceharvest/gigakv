@@ -1674,8 +1674,14 @@ def _non_inference_copy(
     device: Optional[torch.device] = None,
     dtype: Optional[torch.dtype] = None,
 ) -> torch.Tensor:
-    """Move/cast tensor under ``inference_mode(False)``, cloning if still an inference tensor."""
+    """Move/cast tensor under ``inference_mode(False)``, cloning if still an inference tensor.
+
+    Casts dtype before device transfer when downsizing (e.g. CPU float64 -> XPU/MPS float32)
+    so non-FP64 accelerators never allocate intermediate FP64 buffers (#544 P1).
+    """
     out = t.detach()
+    if dtype is not None and out.dtype != dtype and (device is None or out.device != device):
+        out = out.to(dtype=dtype)
     if device is not None or dtype is not None:
         out = out.to(
             device=device if device is not None else out.device,
@@ -1760,8 +1766,17 @@ def estimate_fast_carrier_from_bias(
             rotary_dim, block_size=block_size, base=base,
             max_fast_pairs=max_fast_pairs, threshold=threshold, device=kb.device,
         )
-        omega_all = rope_inv_freq(rotary_dim, base=base, device=kb.device, dtype=torch.float64)
-        omega_fast = omega_all[idx] if idx.numel() > 0 else torch.empty((0,), dtype=omega_all.dtype, device=kb.device)
+        fp64_on_dev = _device_supports_fp64(kb.device)
+        omega_calc_dev = kb.device if fp64_on_dev else torch.device("cpu")
+        omega_all = rope_inv_freq(
+            rotary_dim, base=base, device=(kb.device if fp64_on_dev else None), dtype=torch.float64
+        )
+        idx_omega = idx.to(device=omega_calc_dev) if idx.device != omega_calc_dev else idx
+        omega_fast = (
+            omega_all[idx_omega]
+            if idx.numel() > 0
+            else torch.empty((0,), dtype=torch.float64, device=omega_calc_dev)
+        )
         if idx.numel() == 0:
             c_fast = torch.zeros((H, 0, 2), dtype=torch.float16, device=kb.device)
             active = torch.zeros((H,), dtype=torch.bool, device=kb.device)
@@ -1817,8 +1832,17 @@ def estimate_fast_carrier_from_block0(
             rd, block_size=block_size, base=base,
             max_fast_pairs=max_fast_pairs, threshold=threshold, device=dev,
         )
-        omega_all = rope_inv_freq(rd, base=base, device=dev, dtype=torch.float64)
-        omega_fast = omega_all[idx] if idx.numel() > 0 else torch.empty((0,), dtype=omega_all.dtype, device=dev)
+        fp64_on_dev = _device_supports_fp64(dev)
+        omega_calc_dev = dev if fp64_on_dev else torch.device("cpu")
+        omega_all = rope_inv_freq(
+            rd, base=base, device=(dev if fp64_on_dev else None), dtype=torch.float64
+        )
+        idx_omega = idx.to(device=omega_calc_dev) if idx.device != omega_calc_dev else idx
+        omega_fast = (
+            omega_all[idx_omega]
+            if idx.numel() > 0
+            else torch.empty((0,), dtype=torch.float64, device=omega_calc_dev)
+        )
         sc_n = max(int(sink_count), 0)
         if idx.numel() == 0 or B0 <= sc_n:
             return DualBandCarrier(
