@@ -1212,3 +1212,369 @@ def test_324_zero_block_kv_cache_no_null_deref(preset_name: str):
     chk = torch.matmul(q.float(), R)
     torch.cuda.synchronize()
     assert torch.isfinite(chk).all()
+
+
+# =============================================================================
+# Wave-5 Mechanistic Proofs (#341: all 8 ops-fixer items)
+# =============================================================================
+
+
+def test_w5_1_fp8mma_single_m_tile_defined_and_no_dup_ptrs():
+    """#334/#336/#337/#339 P0: _manifold_paged_decode_fp8mma_kernel must define
+    SINGLE_M_TILE before use and must not duplicate bt_row_ptr / kv_h_ptr."""
+    import inspect
+
+    assert hasattr(vo, "_manifold_paged_decode_fp8mma_kernel")
+    src = inspect.getsource(vo._manifold_paged_decode_fp8mma_kernel.fn)
+    def_idx = src.find("SINGLE_M_TILE: tl.constexpr")
+    use_idx = src.find("if SINGLE_M_TILE:")
+    assert def_idx != -1, "SINGLE_M_TILE constexpr definition missing"
+    assert use_idx != -1 and def_idx < use_idx, "SINGLE_M_TILE used before definition"
+    assert src.count("bt_row_ptr = ") == 1, f"duplicate bt_row_ptr ({src.count('bt_row_ptr = ')})"
+    assert src.count("kv_h_ptr = ") == 1, f"duplicate kv_h_ptr ({src.count('kv_h_ptr = ')})"
+    if HAS_TRITON_CUDA and torch.cuda.get_device_capability() >= (8, 9):
+        dev = torch.device("cuda")
+        p = vo.get_manifold_preset("giga_4b4b")
+        D, Hq, Hk, bs = 128, 32, 1, 64
+        kv = torch.zeros((2, bs, Hk, vo.slot_size(D, p, block_size=bs)), device=dev, dtype=torch.uint8)
+        R = torch.eye(D, device=dev, dtype=torch.float32)
+        k = torch.randn((bs, Hk, D), device=dev, dtype=torch.bfloat16)
+        v = torch.randn((bs, Hk, D), device=dev, dtype=torch.bfloat16)
+        vo.manifold_store(k, v, kv, torch.arange(bs, device=dev, dtype=torch.int64), R, p)
+        q = torch.randn((1, Hq, D), device=dev, dtype=torch.bfloat16)
+        bt = torch.tensor([[0]], device=dev, dtype=torch.int32)
+        sl = torch.tensor([bs], device=dev, dtype=torch.int32)
+        out = vo.manifold_paged_decode_attention(q, kv, bt, sl, R, p, scale=D**-0.5)
+        assert torch.isfinite(out).all()
+
+
+@pytest.mark.skipif(not HAS_TRITON_CUDA, reason="requires CUDA + Triton")
+def test_w5_2_prewarm_dual_band_5tuple_cache_hit_and_cg_capture():
+    """#334/#336/#339 P0: prewarm_dual_band_carrier must store under the exact 5-tuple
+    versioned key expected by _prepare_dual_band_q_ab, prune stale versions, validate GQA,
+    and capture cleanly under torch.cuda.graph with zero H2D syncs."""
+    from gigakv.codec import DualBandCarrier
+
+    dev = torch.device("cuda")
+    Hq, Hk, D, M = 8, 2, 128, 4
+    c_fast = torch.randn((Hk, M, 2), dtype=torch.float32)
+    omega = torch.tensor([1.0, 0.5, 0.25, 0.125], dtype=torch.float64)
+    pair_idx = torch.arange(M, dtype=torch.int64)
+    active = torch.ones((Hk,), dtype=torch.bool)
+    carrier = DualBandCarrier(
+        c_fast=c_fast,
+        omega_fast=omega,
+        fast_pair_indices=pair_idx,
+        active_mask=active,
+        is_neox_style=True,
+        rotary_dim=D,
+    )
+    vo.clear_device_caches()
+    with pytest.raises(ValueError):
+        vo.prewarm_dual_band_carrier(carrier, dev, Hq + 1)
+
+    vo.prewarm_dual_band_carrier(carrier, dev, Hq)
+    expected_key = (id(carrier), str(vo._canon_device(dev)), Hq, c_fast._version, active._version)
+    assert expected_key in vo._DUAL_BAND_QAB_CACHE
+    assert len(vo._DUAL_BAND_QAB_CACHE) == 1
+
+    # _prepare_dual_band_q_ab must hit the exact prewarmed entry (no 2nd entry, zero H2D sync)
+    q = torch.randn((1, Hq, D), device=dev, dtype=torch.bfloat16)
+    res = vo._prepare_dual_band_q_ab(q, carrier, D**-0.5)
+    assert res is not None and len(vo._DUAL_BAND_QAB_CACHE) == 1
+
+    # Capture under torch.cuda.graph with sync debug mode = error
+    prev_sync = torch.cuda.get_sync_debug_mode()
+    torch.cuda.synchronize()
+    g = torch.cuda.CUDAGraph()
+    try:
+        torch.cuda.set_sync_debug_mode("error")
+        with torch.cuda.graph(g):
+            out_ab = vo._prepare_dual_band_q_ab(q, carrier, D**-0.5)
+            assert out_ab is not None
+        g.replay()
+    finally:
+        torch.cuda.set_sync_debug_mode(prev_sync)
+    torch.cuda.synchronize()
+    assert len(vo._DUAL_BAND_QAB_CACHE) == 1
+
+    # Mutate c_fast in-place -> re-prewarm stores new version and prunes stale entry
+    c_fast.mul_(1.5)
+    vo.prewarm_dual_band_carrier(carrier, dev, Hq)
+    new_key = (id(carrier), str(vo._canon_device(dev)), Hq, c_fast._version, active._version)
+    assert new_key in vo._DUAL_BAND_QAB_CACHE
+    assert expected_key not in vo._DUAL_BAND_QAB_CACHE
+    assert len(vo._DUAL_BAND_QAB_CACHE) == 1
+
+
+def test_w5_3_refresh_weight_derived_state_and_no_weights_pool_rht_cache():
+    """#337/#340/#334 P0:
+    1. absorb_value_rotation_into_model must NEVER cache GPU tensors in _RHT_MATRIX_CACHE
+       (avoiding CuMemAllocator 'weights'-pool dangling pointers after sleep(2)/wake_up).
+    2. refresh_weight_derived_state must re-absorb R_v (even on partially-absorbed models
+       where model.absorbed_manifold_rv == False and after load_weights clears flags),
+       refresh QK-norm + Dual-Band carriers, and invalidate _mkv_ready_sig / _tq_cached.
+    """
+    dev = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+    D, Hq, Hk = 64, 4, 2
+    hid = Hq * D
+
+    class _FakeAttn(torch.nn.Module):
+        def __init__(self, *, has_kv: bool = True):
+            super().__init__()
+            self.head_size = D
+            self.num_heads = Hq
+            self.num_kv_heads = Hk
+            self._mkv_ready_sig = ("stale", 1)
+            self._tq_cached = True
+            if not has_kv:
+                self.kv_sharing_target_layer_name = "layer0"
+
+    class _FakeRMSNorm(torch.nn.Module):
+        def __init__(self, init_val: float):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.full((D,), init_val, device=dev, dtype=torch.bfloat16))
+
+    class _FakeLayer(torch.nn.Module):
+        def __init__(self, *, absorbable: bool, with_qk_norm: bool = False, with_k_bias: bool = False):
+            super().__init__()
+            self.head_dim = D
+            self.num_heads = Hq
+            self.num_kv_heads = Hk
+            self.attn = _FakeAttn(has_kv=absorbable)
+            if absorbable:
+                self.v_proj = torch.nn.Linear(hid, Hk * D, bias=False, device=dev, dtype=torch.bfloat16)
+                self.o_proj = torch.nn.Linear(hid, hid, bias=False, device=dev, dtype=torch.bfloat16)
+            else:
+                # Non-absorbable quantized/shared layer: no float v_proj weight
+                self.v_proj = torch.nn.Module()
+                self.o_proj = torch.nn.Linear(hid, hid, bias=False, device=dev, dtype=torch.bfloat16)
+            if with_qk_norm:
+                self.q_norm = _FakeRMSNorm(1.25)
+                self.k_norm = _FakeRMSNorm(2.0)
+            if with_k_bias:
+                self.k_proj = torch.nn.Linear(hid, Hk * D, bias=True, device=dev, dtype=torch.bfloat16)
+                with torch.no_grad():
+                    self.k_proj.bias.fill_(3.0)
+
+    class _FakeModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layer0 = _FakeLayer(absorbable=True, with_qk_norm=True, with_k_bias=False)
+            self.layer1 = _FakeLayer(absorbable=False, with_qk_norm=False, with_k_bias=True)
+            self.config = type(
+                "Cfg",
+                (),
+                {
+                    "head_dim": D,
+                    "hidden_size": hid,
+                    "num_attention_heads": Hq,
+                    "num_key_value_heads": Hk,
+                    "rope_theta": 10000.0,
+                },
+            )()
+
+    torch.manual_seed(7)
+    model = _FakeModel()
+    v0_orig = model.layer0.v_proj.weight.detach().clone()
+    o0_orig = model.layer0.o_proj.weight.detach().clone()
+
+    vo.clear_device_caches()
+    n_abs = vo.absorb_value_rotation_into_model(model, seed=4242, use_rht2=False)
+    assert n_abs == 1
+    assert model.absorbed_manifold_rv is False  # partially absorbed (1 of 2 candidates)
+    assert getattr(model, "_mkv_rv_absorbed_ever", False) is True
+    assert getattr(model, "_mkv_rv_absorb_cfg", None) == (4242, False)
+
+    # Check ZERO GPU keys leaked into _RHT_MATRIX_CACHE
+    if dev.type == "cuda":
+        gpu_keys = [k for k in vo._RHT_MATRIX_CACHE if "cuda" in str(k[1])]
+        assert not gpu_keys, f"absorb_value_rotation_into_model leaked GPU keys into _RHT_MATRIX_CACHE: {gpu_keys}"
+
+    assert vo.attach_manifold_qk_norm_weights(model) == 1
+    assert vo.attach_manifold_dual_band_carriers(model, attach_carrier=True) >= 1
+    v0_rot_ref = model.layer0.v_proj.weight.detach().clone()
+    o0_rot_ref = model.layer0.o_proj.weight.detach().clone()
+
+    # Simulate RLHF / sleep-wake in-place reload: raw unrotated weights + mutated k_norm/k_bias
+    # + load_weights clearing absorbed_manifold_rv and _mkv_absorbed_rv
+    with torch.no_grad():
+        model.layer0.v_proj.weight.copy_(v0_orig)
+        model.layer0.o_proj.weight.copy_(o0_orig)
+        model.layer0.k_norm.weight.fill_(3.5)
+        model.layer1.k_proj.bias.fill_(6.0)
+    model.absorbed_manifold_rv = False
+    model.layer0._mkv_absorbed_rv = False
+    model.layer0.attn._mkv_absorbed_rv = False
+    model.layer0.attn._mkv_ready_sig = ("stale_before_reload", 99)
+    model.layer0.attn._tq_cached = True
+
+    res = vo.refresh_weight_derived_state(model)
+    assert res["rv_reabsorbed"] == 1
+    assert res["qk_norm_refreshed"] == 1
+    assert res["dual_band_refreshed"] >= 1
+    assert res["layers_invalidated"] >= 2
+    assert model.layer0.attn._mkv_ready_sig is None
+    assert model.layer0.attn._tq_cached is False
+    # Weights must match the exact seed=4242 RHT rotation
+    rel_v = (model.layer0.v_proj.weight.float() - v0_rot_ref.float()).norm() / v0_rot_ref.float().norm().clamp_min(1e-6)
+    rel_o = (model.layer0.o_proj.weight.float() - o0_rot_ref.float()).norm() / o0_rot_ref.float().norm().clamp_min(1e-6)
+    assert rel_v.item() < 1e-4 and rel_o.item() < 1e-4
+    # QK-norm weight must reflect updated 3.5
+    kw_refreshed = model.layer0.attn._mkv_qk_norm[0]
+    assert kw_refreshed.float().mean().item() == pytest.approx(3.5, rel=1e-2)
+
+
+@pytest.mark.skipif(not HAS_TRITON_CUDA, reason="requires CUDA + Triton")
+def test_w5_4_fused_subblock_v_coherence_barrier_in_ptx(monkeypatch):
+    """#339 P1: _manifold_store_fused_subblock_kernel must emit a CTA barrier
+    (tl.debug_barrier() -> bar.sync) before _apply_online_v_coherence_subblock."""
+    dev = torch.device("cuda")
+    monkeypatch.setenv("VLLM_MANIFOLD_VALUE_COHERENCE", "1")
+    p = vo.get_manifold_preset("giga_4b4b")
+    D, Hk, bs = 128, 2, 64
+    kv = torch.zeros((2, bs, Hk, vo.slot_size(D, p, block_size=bs)), device=dev, dtype=torch.uint8)
+    R = torch.eye(D, device=dev, dtype=torch.float32)
+    k = torch.randn((bs, Hk, D), device=dev, dtype=torch.bfloat16)
+    v = torch.randn((bs, Hk, D), device=dev, dtype=torch.bfloat16)
+    vo._manifold_store_fused_subblock_kernel.device_caches.clear()
+    vo.manifold_store(k, v, kv, torch.arange(bs, device=dev, dtype=torch.int64), R, p, contig_hint=True)
+    torch.cuda.synchronize()
+    compiled = [
+        c
+        for ct in vo._manifold_store_fused_subblock_kernel.device_caches.values()
+        for c in (ct[0] if isinstance(ct, tuple) else ct).values()
+    ]
+    assert compiled, "fused subblock kernel did not run"
+    ptx = compiled[-1].asm["ptx"]
+    assert ("bar.sync" in ptx) or ("barrier.sync" in ptx), "missing CTA barrier in V_USE_COHERENCE PTX"
+
+
+@pytest.mark.skipif(not HAS_TRITON_CUDA, reason="requires CUDA + Triton")
+@pytest.mark.parametrize("preset_name", ["giga_4b4b", "giga_5b5b"])
+@pytest.mark.parametrize("mm_dtype", [torch.bfloat16, torch.float16])
+def test_w5_5_bf16_mm_tiny_v_sink_and_1e10_q_skew(monkeypatch, preset_name: str, mm_dtype: torch.dtype):
+    """#336 P1 #3 & #4: Both native BF16 MMA (sm_80+/CDNA3+) and FP16 fallback (sm_70/75)
+    must preserve tiny V=1e-5 under a +10-logit sink (no subnormal PV flush-to-zero) and
+    isolate 1e10x cross-head Q skew (zero interference on clean heads)."""
+    dev = torch.device("cuda")
+    monkeypatch.setattr(vo, "_default_16bit_dtype", lambda _d: mm_dtype)
+    p = vo.get_manifold_preset(preset_name)
+    D, Hq, Hk, bs = 128, 8, 1, 64
+    R = torch.eye(D, device=dev, dtype=torch.float32)
+    kv = torch.zeros((2, bs, Hk, vo.slot_size(D, p, block_size=bs)), device=dev, dtype=torch.uint8)
+    torch.manual_seed(42)
+    k_ctx = torch.randn((bs, Hk, D), device=dev, dtype=torch.bfloat16)
+    v_ctx = (torch.randn((bs, Hk, D), device=dev) * 1e-5).to(torch.bfloat16)
+    v_ctx -= v_ctx.mean(dim=0, keepdim=True)
+    k_ctx[0] = 3.0
+    v_ctx[0] = 0.0
+    vo.manifold_store(k_ctx, v_ctx, kv, torch.arange(bs, device=dev, dtype=torch.int64), R, p, contig_hint=True)
+
+    bt = torch.tensor([[0]], device=dev, dtype=torch.int32)
+    sl = torch.tensor([bs], device=dev, dtype=torch.int32)
+    q_sink = torch.full((1, Hq, D), 0.35, device=dev, dtype=torch.bfloat16)
+    out_v = vo.manifold_paged_decode_attention(q_sink, kv, bt, sl, R, p, scale=D**-0.5)
+    ks_dq, vs_dq = vo.manifold_dequant_kv(kv, bt, sl, D, R, p, out_dtype=torch.float32)
+    w = torch.softmax((q_sink[0].float() @ ks_dq[0][:, 0, :].T) * (D**-0.5), dim=-1)
+    ref_v = w @ vs_dq[0][:, 0, :]
+    rel_p3 = (out_v[0].float() - ref_v).norm() / ref_v.norm().clamp_min(1e-12)
+    assert out_v.float().norm().item() > 1e-10, f"tiny-V flushed to zero ({preset_name}, {mm_dtype})"
+    assert rel_p3.item() < 0.05, f"tiny-V sink rel_l2={rel_p3.item():.4f} ({preset_name}, {mm_dtype})"
+
+    q_clean = torch.randn((1, Hq, D), device=dev, dtype=torch.bfloat16)
+    q_skew = q_clean.clone()
+    q_skew[0, 0] = 1e10
+    o_c = vo.manifold_paged_decode_attention(q_clean, kv, bt, sl, R, p, scale=D**-0.5)
+    o_s = vo.manifold_paged_decode_attention(q_skew, kv, bt, sl, R, p, scale=D**-0.5)
+    rel_p4 = (o_s[0, 1:].float() - o_c[0, 1:].float()).norm() / o_c[0, 1:].float().norm().clamp_min(1e-12)
+    assert rel_p4.item() < 1e-3, f"cross-head 1e10x skew leaked: rel_l2={rel_p4.item():.6f} ({preset_name}, {mm_dtype})"
+
+
+def test_w5_6_rocm_gfx950_d512_num_stages1_and_non_dot_no_mfma(monkeypatch):
+    """#334/#336 P1: On ROCm gfx950, D>=512 must force num_stages=1 (no LDS overflow),
+    non-dot kernels (uses_dot=False) must omit matrix_instr_nonkdim, and dot kernels with
+    block_m in (32, 64) must omit matrix_instr_nonkdim=16."""
+    monkeypatch.setattr(vo, "_is_rocm_hip", lambda: True)
+    monkeypatch.setattr(vo, "_rocm_gcn_arch", lambda _d: "gfx950")
+    dev = torch.device("cuda:0")
+
+    # Dot kernel D=512 block_m=16: num_stages=1, matrix_instr_nonkdim=16
+    ext_d512 = vo._rocm_triton_extra(dev, block_m=16, head_dim=512, uses_dot=True)
+    assert ext_d512.get("num_stages") == 1
+    assert ext_d512.get("matrix_instr_nonkdim") == 16
+
+    # Dot kernel D=128 block_m=32 or 64: num_stages=2, NO matrix_instr_nonkdim
+    ext_m32 = vo._rocm_triton_extra(dev, block_m=32, head_dim=128, uses_dot=True)
+    assert ext_m32.get("num_stages") == 2
+    assert "matrix_instr_nonkdim" not in ext_m32
+
+    # Non-dot kernel (store / finalize / combine / sinks): NO matrix_instr_nonkdim
+    ext_nodot = vo._triton_launch_extra(dev, num_warps=4, head_dim=128, uses_dot=False)
+    assert "matrix_instr_nonkdim" not in ext_nodot
+    ext_nodot_512 = vo._triton_launch_extra(dev, num_warps=4, head_dim=512, uses_dot=False)
+    assert ext_nodot_512.get("num_stages") == 1
+    assert "matrix_instr_nonkdim" not in ext_nodot_512
+
+
+def test_w5_7_default_16bit_cache_multigpu_and_clear(monkeypatch):
+    """#336 P1 #6: _default_16bit_dtype('cuda') must resolve current_device() instead of
+    always keying device 0, and clear_device_caches() must purge _DEFAULT_16BIT_CACHE & _CB_BF16_CACHE."""
+    vo.clear_device_caches()
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
+    monkeypatch.setattr(
+        vo,
+        "_get_sm_major",
+        lambda d: 9 if (torch.device(d).index == 1) else 7,
+    )
+    dt_cur = vo._default_16bit_dtype(torch.device("cuda"))
+    dt_0 = vo._default_16bit_dtype(torch.device("cuda:0"))
+    assert dt_cur == torch.bfloat16, f"expected bfloat16 on cuda:1 (sm90), got {dt_cur}"
+    assert dt_0 == torch.float16, f"expected float16 on cuda:0 (sm70), got {dt_0}"
+    assert ("cuda", 1) in vo._DEFAULT_16BIT_CACHE
+    assert ("cuda", 0) in vo._DEFAULT_16BIT_CACHE
+
+    vo.clear_device_caches()
+    assert not vo._DEFAULT_16BIT_CACHE
+    assert not vo._CB_BF16_CACHE
+
+
+def test_w5_8_env_vars_and_manifold_5b5b_alias(monkeypatch):
+    """#340 P1 #3 + #338 P1 #6: Wire VLLM_MANIFOLD_SKIP_L0_KEYS, GIGAKV_RHT2,
+    VLLM_MANIFOLD_RHT2, GIGAKV_V_PROJ_EXACT, and manifold_5b5b preset alias."""
+    # 1. manifold_5b5b alias
+    assert "manifold_5b5b" in vo.MANIFOLD_PRESETS
+    p5 = vo.get_manifold_preset("manifold_5b5b")
+    assert p5.k_bits == 5 and p5.v_bits == 5
+
+    # 2. GIGAKV_RHT2 / VLLM_MANIFOLD_RHT2 fallback when VLLM_MANIFOLD_ROTATION is unset
+    monkeypatch.delenv("VLLM_MANIFOLD_ROTATION", raising=False)
+    monkeypatch.delenv("GIGAKV_RHT2", raising=False)
+    monkeypatch.delenv("VLLM_MANIFOLD_RHT2", raising=False)
+    assert vo.is_rht2_enabled() is False
+    monkeypatch.setenv("GIGAKV_RHT2", "1")
+    assert vo.is_rht2_enabled() is True
+    monkeypatch.delenv("GIGAKV_RHT2", raising=False)
+    monkeypatch.setenv("VLLM_MANIFOLD_RHT2", "1")
+    assert vo.is_rht2_enabled() is True
+    monkeypatch.setenv("VLLM_MANIFOLD_ROTATION", "rht")
+    assert vo.is_rht2_enabled() is False
+
+    # 3. VLLM_MANIFOLD_SKIP_L0_KEYS alias
+    monkeypatch.delenv("MANIFOLD_KV_SKIP_L0_KEYS", raising=False)
+    monkeypatch.delenv("VLLM_MANIFOLD_SKIP_L0_KEYS", raising=False)
+    assert vo.compute_safe_l0_skip_config(is_hybrid=False)[0] is False
+    monkeypatch.setenv("VLLM_MANIFOLD_SKIP_L0_KEYS", "1")
+    skip_l0, use_sep, reason = vo.compute_safe_l0_skip_config(is_hybrid=False)
+    assert skip_l0 is True and use_sep is True and reason == "dense_model_l0_skip"
+
+    # 4. GIGAKV_V_PROJ_EXACT alias in get_manifold_preset
+    monkeypatch.delenv("VLLM_MANIFOLD_V_MODE", raising=False)
+    monkeypatch.delenv("VLLM_MANIFOLD_V_PROJ_EXACT", raising=False)
+    monkeypatch.setenv("GIGAKV_V_PROJ_EXACT", "1")
+    p_pe = vo.get_manifold_preset("giga_4b4b")
+    assert p_pe.v_use_proj_exact is True
+    monkeypatch.setenv("GIGAKV_V_PROJ_EXACT", "0")
+    p_no = vo.get_manifold_preset("giga_4b4b")
+    assert p_no.v_use_proj_exact is False
