@@ -12,7 +12,10 @@ Implements Theorems 8b, 8c, 9b, and 10b verbatim:
 """
 from __future__ import annotations
 
+import contextlib
 import math
+import os
+import threading
 from typing import Tuple
 
 import torch
@@ -33,6 +36,7 @@ from .layout import PRESETS, SUB_BLOCK, ManifoldKVConfig, subblock_layout
 
 __all__ = [
     "HAVE_TRITON",
+    "clear_device_caches",
     "decode_manifold_hopper_fp8mma",
     "decode_manifold_e8_hopper_fp8mma",
     "decode_manifold_s4d_hopper_fp8mma",
@@ -170,7 +174,13 @@ if HAVE_TRITON:
         Breaks ties strictly toward the lowest coordinate index (0..7), matching
         ``lattice.nearest_dn`` ``argmax`` with zero perturbation bias.
         """
-        f = tl.extra.cuda.libdevice.rint(y)
+        fl = tl.floor(y)
+        frac = y - fl
+        f = tl.where(
+            (frac > 0.5) | ((frac == 0.5) & ((fl.to(tl.int32) & 1) != 0)),
+            fl + 1.0,
+            fl,
+        )
         err = y - f
         abs_err = tl.abs(err)
         max_err = tl.max(abs_err, axis=2)
@@ -272,6 +282,9 @@ if HAVE_TRITON:
         sm_scale,
         num_kv_blks,
         max_bt_cols,
+        g_size,
+        num_splits,
+        n_h_tiles,
         K_OFF: tl.constexpr,
         V_OFF: tl.constexpr,
         KSC_OFF: tl.constexpr,
@@ -287,28 +300,30 @@ if HAVE_TRITON:
         USE_DP2_K: tl.constexpr,
         USE_DP2_V: tl.constexpr,
         OUT_BF16: tl.constexpr,
-        G: tl.constexpr,
-        BLOCK_H: tl.constexpr,  # >= 16 for Hopper FP8 Tensor Cores!
+        BLOCK_H: tl.constexpr,  # 16 or 32 for Hopper FP8 Tensor Cores (tiled over G)
         D: tl.constexpr,
-        NUM_SPLITS: tl.constexpr,
+        DIRECT_OUT: tl.constexpr,
     ):
-        # 3D grid: (B, H_kv, NUM_SPLITS)
+        # 3D grid: (B, H_kv * n_h_tiles, num_splits)
         b_idx = tl.program_id(0).to(tl.int64)
-        h_idx = tl.program_id(1).to(tl.int64)
+        pid_ht = tl.program_id(1).to(tl.int64)
         s_idx = tl.program_id(2).to(tl.int64)
+        nht_i64 = tl.full((), 0, tl.int64) + n_h_tiles
+        h_idx = pid_ht // nht_i64
+        h_tile = pid_ht % nht_i64
 
         seq_len = tl.load(SeqLen_ptr + b_idx)
         num_blks = (seq_len + 63) // 64
-        blks_per_split = (num_blks + NUM_SPLITS - 1) // NUM_SPLITS
+        blks_per_split = (num_blks + num_splits - 1) // num_splits
         blk_start = s_idx.to(tl.int32) * blks_per_split
         blk_end = tl.minimum(blk_start + blks_per_split, num_blks)
 
-        offs_h = tl.arange(0, BLOCK_H).to(tl.int64)
-        mask_h = offs_h < G
+        offs_h = h_tile * BLOCK_H + tl.arange(0, BLOCK_H).to(tl.int64)
+        mask_h = offs_h < g_size
         offs_d = tl.arange(0, D).to(tl.int64)
         offs_t = tl.arange(0, 64)
 
-        # Load query tile [BLOCK_H, D] once into registers and sanitize NaN/Inf/range
+        # Load query tile [BLOCK_H, D] once into registers and sanitize NaN/Inf (dynamic q_sc preserves full FP32 range)
         q_ptrs = (
             Q_ptr
             + b_idx * stride_qb
@@ -317,8 +332,7 @@ if HAVE_TRITON:
             + offs_d[None, :] * stride_qd
         )
         q_f32 = tl.load(q_ptrs, mask=mask_h[:, None], other=0.0).to(tl.float32)
-        q_f32 = tl.where(q_f32 == q_f32, q_f32, 0.0)
-        q_f32 = tl.maximum(tl.minimum(q_f32, 65504.0), -65504.0)
+        q_f32 = tl.where((q_f32 == q_f32) & (tl.abs(q_f32) < 1e30), q_f32, 0.0)
 
         # Dynamic per-head FP8 quantization of Q (1 scalar per head, exact dynamic range!)
         q_amax = tl.max(tl.abs(q_f32), axis=1)
@@ -375,7 +389,7 @@ if HAVE_TRITON:
                 k_fp8 = _unpack_4b_lut_fp8(base_ptr + K_OFF, CB4_K_ptr, D // 2, offs_t, offs_d4, valid_t, D)
 
             # Hopper FP8 Tensor Core QK^T: [BLOCK_H, D] x [D, 64] -> [BLOCK_H, 64] FP32
-            s_raw = tl.dot(q_fp8, tl.trans(k_fp8), out_dtype=tl.float32)
+            s_raw = tl.dot(q_fp8, tl.trans(k_fp8), out_dtype=tl.float32, max_num_imprecise_acc=32)
             logits = (
                 (s_raw * q_sc[:, None]) * k_scale[None, :]
                 + tl.where(k_gate[None, :] > 0.0, dc_dot[:, None], 0.0)
@@ -427,7 +441,7 @@ if HAVE_TRITON:
             pw_amax = tl.max(pw, axis=1)
             pw_sc = tl.maximum(pw_amax / 448.0, 1e-30)
             pw_fp8 = (pw / pw_sc[:, None]).to(tl.float8e4nv)
-            acc += tl.dot(pw_fp8, v_fp8, out_dtype=tl.float32) * pw_sc[:, None]
+            acc += tl.dot(pw_fp8, v_fp8, out_dtype=tl.float32, max_num_imprecise_acc=32) * pw_sc[:, None]
 
             dc_w = tl.sum(p * v_gate[None, :], axis=1)  # [BLOCK_H]
             acc += tl.where(dc_w[:, None] > 0.0, dc_w[:, None] * v_mu[None, :], 0.0)
@@ -435,10 +449,10 @@ if HAVE_TRITON:
             l_i = l_i * alpha + tl.sum(p, axis=1)
             m_i = m_new
 
-        # Store output directly in target dtype if NUM_SPLITS==1 (zero extra kernel!), else partial FP32 + LSE
+        # Store output directly in target dtype if DIRECT_OUT==1 (zero extra kernel!), else partial FP32 + LSE
         l_safe = tl.where(l_i > 0.0, l_i, 1.0)
         o_out = acc / l_safe[:, None]
-        if NUM_SPLITS == 1:
+        if DIRECT_OUT == 1:
             out_ptrs = (
                 PartO_ptr
                 + b_idx * stride_pob
@@ -537,25 +551,30 @@ if HAVE_TRITON:
         sm_scale,
         num_kv_blks,
         max_bt_cols,
-        G: tl.constexpr,
+        g_size,
+        num_splits,
+        n_h_tiles,
         BLOCK_H: tl.constexpr,
         D: tl.constexpr,
-        NUM_SPLITS: tl.constexpr,
+        DIRECT_OUT: tl.constexpr,
         OUT_BF16: tl.constexpr,
     ):
         """Matched-architecture FP8 E4M3 Hopper Tensor Core KV decode baseline (256 B/h/t)."""
         b_idx = tl.program_id(0).to(tl.int64)
-        h_idx = tl.program_id(1).to(tl.int64)
+        pid_ht = tl.program_id(1).to(tl.int64)
         s_idx = tl.program_id(2).to(tl.int64)
+        nht_i64 = tl.full((), 0, tl.int64) + n_h_tiles
+        h_idx = pid_ht // nht_i64
+        h_tile = pid_ht % nht_i64
 
         seq_len = tl.load(SeqLen_ptr + b_idx)
         num_blks = (seq_len + 63) // 64
-        blks_per_split = (num_blks + NUM_SPLITS - 1) // NUM_SPLITS
+        blks_per_split = (num_blks + num_splits - 1) // num_splits
         blk_start = s_idx.to(tl.int32) * blks_per_split
         blk_end = tl.minimum(blk_start + blks_per_split, num_blks)
 
-        offs_h = tl.arange(0, BLOCK_H).to(tl.int64)
-        mask_h = offs_h < G
+        offs_h = h_tile * BLOCK_H + tl.arange(0, BLOCK_H).to(tl.int64)
+        mask_h = offs_h < g_size
         offs_d = tl.arange(0, D).to(tl.int64)
         offs_t = tl.arange(0, 64)
 
@@ -564,8 +583,7 @@ if HAVE_TRITON:
             mask=mask_h[:, None],
             other=0.0,
         ).to(tl.float32)
-        q_f32 = tl.where(q_f32 == q_f32, q_f32, 0.0)
-        q_f32 = tl.maximum(tl.minimum(q_f32, 65504.0), -65504.0)
+        q_f32 = tl.where((q_f32 == q_f32) & (tl.abs(q_f32) < 1e30), q_f32, 0.0)
         q_sc = tl.maximum(tl.max(tl.abs(q_f32), axis=1) / 448.0, 1e-30)
         q_fp8 = (q_f32 / q_sc[:, None]).to(tl.float8e4nv)
 
@@ -596,7 +614,7 @@ if HAVE_TRITON:
                 other=0.0,
             ).to(tl.float32)
 
-            s_raw = tl.dot(q_fp8, tl.trans(k_fp8), out_dtype=tl.float32)
+            s_raw = tl.dot(q_fp8, tl.trans(k_fp8), out_dtype=tl.float32, max_num_imprecise_acc=32)
             logits = (s_raw * q_sc[:, None]) * k_sc[None, :] * sm_scale
             logits = tl.where(logits == logits, logits, -1e30)
             logits = tl.maximum(tl.minimum(logits, 1e20), -1e30)
@@ -625,14 +643,14 @@ if HAVE_TRITON:
             acc = acc * alpha[:, None]
             pw = p * v_sc[None, :]
             pw_sc = tl.maximum(tl.max(pw, axis=1) / 448.0, 1e-30)
-            acc += tl.dot((pw / pw_sc[:, None]).to(tl.float8e4nv), v_fp8, out_dtype=tl.float32) * pw_sc[:, None]
+            acc += tl.dot((pw / pw_sc[:, None]).to(tl.float8e4nv), v_fp8, out_dtype=tl.float32, max_num_imprecise_acc=32) * pw_sc[:, None]
 
             l_i = l_i * alpha + tl.sum(p, axis=1)
             m_i = m_new
 
         l_safe = tl.where(l_i > 0.0, l_i, 1.0)
         o_out = acc / l_safe[:, None]
-        if NUM_SPLITS == 1:
+        if DIRECT_OUT == 1:
             out_ptrs = (
                 PartO_ptr
                 + b_idx * stride_pob
@@ -679,25 +697,31 @@ if HAVE_TRITON:
         sm_scale,
         num_kv_blks,
         max_bt_cols,
-        G: tl.constexpr,
+        g_size,
+        num_splits,
+        n_h_tiles,
         BLOCK_H: tl.constexpr,
         D: tl.constexpr,
-        NUM_SPLITS: tl.constexpr,
+        DIRECT_OUT: tl.constexpr,
         OUT_BF16: tl.constexpr,
+        USE_FP16_MMA: tl.constexpr,
     ):
-        """TurboQuant 4-bit dequant-to-BF16 baseline (reproducing Red Hat AI Fig. 8)."""
+        """TurboQuant 4-bit dequant-to-BF16/FP16 baseline (reproducing Red Hat AI Fig. 8)."""
         b_idx = tl.program_id(0).to(tl.int64)
-        h_idx = tl.program_id(1).to(tl.int64)
+        pid_ht = tl.program_id(1).to(tl.int64)
         s_idx = tl.program_id(2).to(tl.int64)
+        nht_i64 = tl.full((), 0, tl.int64) + n_h_tiles
+        h_idx = pid_ht // nht_i64
+        h_tile = pid_ht % nht_i64
 
         seq_len = tl.load(SeqLen_ptr + b_idx)
         num_blks = (seq_len + 63) // 64
-        blks_per_split = (num_blks + NUM_SPLITS - 1) // NUM_SPLITS
+        blks_per_split = (num_blks + num_splits - 1) // num_splits
         blk_start = s_idx.to(tl.int32) * blks_per_split
         blk_end = tl.minimum(blk_start + blks_per_split, num_blks)
 
-        offs_h = tl.arange(0, BLOCK_H).to(tl.int64)
-        mask_h = offs_h < G
+        offs_h = h_tile * BLOCK_H + tl.arange(0, BLOCK_H).to(tl.int64)
+        mask_h = offs_h < g_size
         offs_d = tl.arange(0, D).to(tl.int64)
         offs_t = tl.arange(0, 64)
         offs_d4 = tl.arange(0, D // 2).to(tl.int64)
@@ -708,7 +732,8 @@ if HAVE_TRITON:
             other=0.0,
         ).to(tl.float32)
         q_f32 = tl.where(q_f32 == q_f32, q_f32, 0.0)
-        q_bf16 = tl.maximum(tl.minimum(q_f32, 65504.0), -65504.0).to(tl.bfloat16)
+        q_clamped = tl.maximum(tl.minimum(q_f32, 65504.0), -65504.0)
+        q_mma = q_clamped.to(tl.float16) if USE_FP16_MMA == 1 else q_clamped.to(tl.bfloat16)
 
         m_i = tl.full([BLOCK_H], -1e30, dtype=tl.float32)
         l_i = tl.zeros([BLOCK_H], dtype=tl.float32)
@@ -739,7 +764,7 @@ if HAVE_TRITON:
                 other=0.0,
             ).to(tl.float32)
 
-            logits = tl.dot(q_bf16, tl.trans(k_bf16), out_dtype=tl.float32) * k_sc[None, :] * sm_scale
+            logits = tl.dot(q_mma, tl.trans(k_bf16), out_dtype=tl.float32) * k_sc[None, :] * sm_scale
             logits = tl.where(logits == logits, logits, -1e30)
             logits = tl.maximum(tl.minimum(logits, 1e20), -1e30)
             logits = tl.where(valid_t[None, :], logits, -1e30)
@@ -767,7 +792,8 @@ if HAVE_TRITON:
             ).to(tl.float32)
 
             acc = acc * alpha[:, None]
-            pw = (p * v_sc[None, :]).to(tl.bfloat16)
+            pw_f = p * v_sc[None, :]
+            pw = pw_f.to(tl.float16) if USE_FP16_MMA == 1 else pw_f.to(tl.bfloat16)
             acc += tl.dot(pw, v_bf16, out_dtype=tl.float32)
 
             l_i = l_i * alpha + tl.sum(p, axis=1)
@@ -775,7 +801,7 @@ if HAVE_TRITON:
 
         l_safe = tl.where(l_i > 0.0, l_i, 1.0)
         o_out = acc / l_safe[:, None]
-        if NUM_SPLITS == 1:
+        if DIRECT_OUT == 1:
             out_ptrs = (
                 PartO_ptr
                 + b_idx * stride_pob
@@ -800,21 +826,111 @@ if HAVE_TRITON:
             )
 
 
-_SM_COUNT_CACHE: dict[torch.device, int] = {}
+_CACHE_LOCK = threading.RLock()
+_SM_COUNT_CACHE: dict[str, int] = {}
+_CB4_FP8_CACHE: dict[tuple[str, str], torch.Tensor] = {}
+_CB4_BF16_CACHE: dict[tuple[str, str, str], torch.Tensor] = {}
+_E8_OFF_CACHE: dict[str, torch.Tensor] = {}
+_S4D_LUT_CACHE: dict[str, torch.Tensor] = {}
+_S4D_SHAPES16_U32_CACHE: dict[str, torch.Tensor] = {}
+_SMEM_OPTIN_CACHE: dict[str, int] = {}
+
+
+def _canon_dev_key(device: torch.device | None) -> str:
+    if device is None:
+        return "cpu"
+    dev = torch.device(device)
+    if dev.type == "cuda":
+        idx = dev.index
+        if idx is None and torch.cuda.is_available():
+            idx = int(torch.cuda.current_device())
+        return f"cuda:{0 if idx is None else idx}"
+    if dev.type == "xpu":
+        idx = dev.index
+        if idx is None and hasattr(torch, "xpu") and torch.xpu.is_available():
+            idx = int(torch.xpu.current_device())
+        return f"xpu:{0 if idx is None else idx}"
+    return str(dev)
+
+
+def _device_ctx(device: torch.device):
+    if device.type == "cuda" and device.index is not None:
+        try:
+            if int(torch.cuda.current_device()) != int(device.index):
+                return torch.cuda.device(device)
+        except Exception:
+            return torch.cuda.device(device)
+    return contextlib.nullcontext()
+
+
+def _is_rocm_hip() -> bool:
+    return bool(getattr(torch.version, "hip", None))
+
+
+def _check_fp8_mma_supported(device: torch.device, fn_name: str) -> None:
+    if _is_rocm_hip():
+        raise RuntimeError(f"{fn_name} uses NVIDIA E4M3FN FP8-MMA and is unsupported on ROCm/HIP")
+    if device.type == "cuda":
+        idx = device.index if device.index is not None else int(torch.cuda.current_device())
+        cap = torch.cuda.get_device_capability(idx)
+        if cap < (8, 9):
+            raise RuntimeError(
+                f"{fn_name} requires CUDA sm_89+ (Ada/Hopper/Blackwell) for native FP8-MMA, got sm_{cap[0]}{cap[1]}"
+            )
+
+
+def clear_device_caches(device: torch.device | None = None) -> None:
+    """Clear all module-level GPU/metadata caches in ``gigakv.kernels_hopper``."""
+    dk = None if device is None else _canon_dev_key(device)
+    with _CACHE_LOCK:
+        if dk is None:
+            _SM_COUNT_CACHE.clear()
+            _CB4_FP8_CACHE.clear()
+            _CB4_BF16_CACHE.clear()
+            _E8_OFF_CACHE.clear()
+            _S4D_LUT_CACHE.clear()
+            _S4D_SHAPES16_U32_CACHE.clear()
+            _SMEM_OPTIN_CACHE.clear()
+        else:
+            _SM_COUNT_CACHE.pop(dk, None)
+            _E8_OFF_CACHE.pop(dk, None)
+            _S4D_LUT_CACHE.pop(dk, None)
+            _S4D_SHAPES16_U32_CACHE.pop(dk, None)
+            _SMEM_OPTIN_CACHE.pop(dk, None)
+            for k in [k for k in _CB4_FP8_CACHE if k[0] == dk]:
+                _CB4_FP8_CACHE.pop(k, None)
+            for k in [k for k in _CB4_BF16_CACHE if k[0] == dk]:
+                _CB4_BF16_CACHE.pop(k, None)
+
+
+if hasattr(os, "register_at_fork"):
+    try:
+        os.register_at_fork(after_in_child=clear_device_caches)
+    except Exception:
+        pass
 
 
 def _get_sm_count(device: torch.device | None = None) -> int:
     if device is None or device.type != "cuda":
         return 64
-    sm = _SM_COUNT_CACHE.get(device)
+    dk = _canon_dev_key(device)
+    with _CACHE_LOCK:
+        sm = _SM_COUNT_CACHE.get(dk)
     if sm is None:
         sm = int(torch.cuda.get_device_properties(device).multi_processor_count)
-        _SM_COUNT_CACHE[device] = sm
+        with _CACHE_LOCK:
+            _SM_COUNT_CACHE[dk] = sm
     return sm
 
 
 def _is_cuda_capturing(device: torch.device) -> bool:
-    return device.type == "cuda" and torch.cuda.is_current_stream_capturing()
+    if device.type != "cuda":
+        return False
+    try:
+        with _device_ctx(device):
+            return bool(torch.cuda.is_current_stream_capturing())
+    except Exception:
+        return False
 
 
 def _normalize_num_splits(num_splits: int, max_cap: int = 128) -> int:
@@ -857,18 +973,10 @@ def _choose_splits(
     return p
 
 
-_CB4_FP8_CACHE: dict[tuple[torch.device, str], torch.Tensor] = {}
-_CB4_BF16_CACHE: dict[torch.device, torch.Tensor] = {}
-_E8_OFF_CACHE: dict[torch.device, torch.Tensor] = {}
-_S4D_LUT_CACHE: dict[torch.device, torch.Tensor] = {}
-_S4D_SHAPES16_U32_CACHE: dict[torch.device, torch.Tensor] = {}
-
-
-_SMEM_OPTIN_CACHE: dict[torch.device, int] = {}
-
-
 def _get_smem_optin_bytes(device: torch.device) -> int:
-    cached = _SMEM_OPTIN_CACHE.get(device)
+    dk = _canon_dev_key(device)
+    with _CACHE_LOCK:
+        cached = _SMEM_OPTIN_CACHE.get(dk)
     if cached is not None:
         return cached
     smem = 49152
@@ -896,17 +1004,27 @@ def _get_smem_optin_bytes(device: torch.device) -> int:
                 pass
         if smem <= 49152:
             try:
-                major, minor = torch.cuda.get_device_capability(idx)
-                if (major, minor) in ((9, 0), (10, 0), (10, 3)) or major >= 9:
-                    smem = 232448 if (major, minor) != (12, 0) else 101376
-                elif (major, minor) == (8, 0):
-                    smem = 166912
-                elif (major, minor) in ((8, 6), (8, 7), (8, 9), (12, 0)):
-                    smem = 101376
+                if _is_rocm_hip():
+                    props = torch.cuda.get_device_properties(idx)
+                    arch = str(getattr(props, "gcnArchName", "") or "").lower()
+                    smem = 163840 if "gfx95" in arch else 65536
+                else:
+                    major, minor = torch.cuda.get_device_capability(idx)
+                    if major in (9, 10):
+                        smem = 232448
+                    elif (major, minor) in ((8, 0), (8, 7)):
+                        smem = 166912
+                    elif major >= 11 or (major, minor) in ((8, 6), (8, 9)):
+                        smem = 101376
+                    elif (major, minor) == (7, 0):
+                        smem = 98304
+                    elif (major, minor) == (7, 5):
+                        smem = 65536
             except Exception:  # noqa: BLE001
                 pass
     if not _is_cuda_capturing(device):
-        _SMEM_OPTIN_CACHE[device] = smem
+        with _CACHE_LOCK:
+            _SMEM_OPTIN_CACHE[dk] = smem
     return smem
 
 
@@ -914,50 +1032,80 @@ def _get_cb4_fp8(device: torch.device, codebook: str = "lm") -> torch.Tensor:
     ck = str(codebook).strip().lower()
     if ck in ("vllm", "auto"):
         ck = resolve_vllm_codebook_kind(4)
-    key = (device, ck)
-    t = _CB4_FP8_CACHE.get(key)
+    key = (_canon_dev_key(device), ck)
+    with _CACHE_LOCK:
+        t = _CB4_FP8_CACHE.get(key)
     if t is None:
         vals = get_codebook_centroids(4, ck)
         t = torch.tensor(vals, device=device, dtype=torch.float32).to(torch.float8_e4m3fn)
         if not _is_cuda_capturing(device):
-            _CB4_FP8_CACHE[key] = t
+            with _CACHE_LOCK:
+                _CB4_FP8_CACHE[key] = t
     return t
 
 
-def _get_cb4_bf16(device: torch.device) -> torch.Tensor:
-    t = _CB4_BF16_CACHE.get(device)
+def _get_cb4_bf16(
+    device: torch.device,
+    *,
+    codebook: str = "lm",
+    dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    ck = str(codebook).strip().lower()
+    if ck in ("vllm", "auto"):
+        ck = resolve_vllm_codebook_kind(4)
+    key = (_canon_dev_key(device), ck, str(dtype))
+    with _CACHE_LOCK:
+        t = _CB4_BF16_CACHE.get(key)
     if t is None:
-        t = torch.tensor(LLOYD_MAX_CENTROIDS[4], device=device, dtype=torch.bfloat16)
+        vals = get_codebook_centroids(4, ck)
+        t = torch.tensor(vals, device=device, dtype=dtype)
         if not _is_cuda_capturing(device):
-            _CB4_BF16_CACHE[device] = t
+            with _CACHE_LOCK:
+                _CB4_BF16_CACHE[key] = t
     return t
 
 
 def _get_e8_off(device: torch.device) -> torch.Tensor:
-    t = _E8_OFF_CACHE.get(device)
+    dk = _canon_dev_key(device)
+    with _CACHE_LOCK:
+        t = _E8_OFF_CACHE.get(dk)
     if t is None:
         t = torch.tensor([0.11, 0.07, 0.05, 0.03, 0.02, 0.013, 0.007, 0.003], device=device, dtype=torch.float32)
         if not _is_cuda_capturing(device):
-            _E8_OFF_CACHE[device] = t
+            with _CACHE_LOCK:
+                _E8_OFF_CACHE[dk] = t
     return t
 
 
 def _get_s4d_lut_fp8(device: torch.device) -> torch.Tensor:
-    t = _S4D_LUT_CACHE.get(device)
+    dk = _canon_dev_key(device)
+    with _CACHE_LOCK:
+        t = _S4D_LUT_CACHE.get(dk)
     if t is None:
         t = s4d_2b_lut_fp8(device=device)
         if not _is_cuda_capturing(device):
-            _S4D_LUT_CACHE[device] = t
+            with _CACHE_LOCK:
+                _S4D_LUT_CACHE[dk] = t
     return t
 
 
 def _get_s4d_shapes16_u32(device: torch.device) -> torch.Tensor:
-    t = _S4D_SHAPES16_U32_CACHE.get(device)
+    dk = _canon_dev_key(device)
+    with _CACHE_LOCK:
+        t = _S4D_SHAPES16_U32_CACHE.get(dk)
     if t is None:
         t = s4d_shapes16_u32(device=device)
         if not _is_cuda_capturing(device):
-            _S4D_SHAPES16_U32_CACHE[device] = t
+            with _CACHE_LOCK:
+                _S4D_SHAPES16_U32_CACHE[dk] = t
     return t
+
+
+def _block_h_and_tiles(G: int) -> Tuple[int, int]:
+    """Tile GQA group size ``G`` with ``BLOCK_H in {16, 32}`` so MQA ``G >= 64`` never blows registers."""
+    block_h = min(32, max(16, 1 << (G - 1).bit_length()))
+    n_h_tiles = (G + block_h - 1) // block_h
+    return block_h, n_h_tiles
 
 
 def _decode_manifold_hopper_impl(
@@ -973,7 +1121,7 @@ def _decode_manifold_hopper_impl(
     scale: float | None = None,
     num_splits: int | None = None,
     max_seq_len: int | None = None,
-    codebook: str = "lm",
+    codebook: str = "dp_e4m3",
 ) -> torch.Tensor:
     if not HAVE_TRITON:
         raise RuntimeError("Triton is required for Hopper FP8-MMA decode")
@@ -985,8 +1133,11 @@ def _decode_manifold_hopper_impl(
         raise ValueError("Fused 1-KB S4D LUT unpack targets 2-bit K/V")
 
     B, H_kv, G, D = q_rot.shape
-    if D < 8 or (D & (D - 1)) != 0:
-        raise ValueError(f"Hopper FP8-MMA decode requires power-of-two head_dim >= 8, got {D}")
+    if H_kv <= 0 or G <= 0:
+        raise ValueError(f"Hopper FP8-MMA decode requires H_kv > 0 and G > 0, got H_kv={H_kv}, G={G}")
+    if D < 32 or (D & (D - 1)) != 0:
+        raise ValueError(f"Hopper FP8-MMA decode requires power-of-two head_dim >= 32, got {D}")
+    _check_fp8_mma_supported(q_rot.device, "decode_manifold_hopper_fp8mma")
     out_dtype = torch.bfloat16 if q_rot.dtype == torch.bfloat16 else torch.float16
     out_bf16 = 1 if out_dtype == torch.bfloat16 else 0
     if B == 0:
@@ -1011,7 +1162,7 @@ def _decode_manifold_hopper_impl(
         splits = _choose_splits(B, H_kv, max_seq, device=q_rot.device, G=G, D=D)
     else:
         splits = _normalize_num_splits(num_splits)
-    block_h = max(16, 1 << (G - 1).bit_length())
+    block_h, n_h_tiles = _block_h_and_tiles(G)
 
     cb_kind = str(codebook).strip().lower()
     use_dp2_k = 1 if (cb_kind in ("dp_e4m3", "dp", "e4m3", "dp2") or (cb_kind in ("vllm", "auto") and resolve_vllm_codebook_kind(2) == "dp_e4m3")) else 0
@@ -1022,19 +1173,63 @@ def _decode_manifold_hopper_impl(
     # FP8-MMA / <160 KiB SMEM GPUs always use num_stages=2 for >=2 CTA/SM occupancy
     stages = 2
 
-    if splits == 1:
-        out = torch.empty((B, H_kv, G, D), device=q_rot.device, dtype=out_dtype)
-        dummy_lse = torch.empty((1,), device=q_rot.device, dtype=torch.float32)
-        _manifold_hopper_fp8mma_splitk_kernel[(B, H_kv, 1)](
-            q_rot, kv_cache, bt, sl, cb4, cb4, e8_off, s4d_shapes16, out, dummy_lse,
+    with _device_ctx(q_rot.device):
+        if splits == 1:
+            out = torch.empty((B, H_kv, G, D), device=q_rot.device, dtype=out_dtype)
+            dummy_lse = torch.empty((1,), device=q_rot.device, dtype=torch.float32)
+            _manifold_hopper_fp8mma_splitk_kernel[(B, H_kv * n_h_tiles, 1)](
+                q_rot, kv_cache, bt, sl, cb4, cb4, e8_off, s4d_shapes16, out, dummy_lse,
+                q_rot.stride(0), q_rot.stride(1), q_rot.stride(2), q_rot.stride(3),
+                kv_cache.stride(0), kv_cache.stride(1),
+                bt.stride(0),
+                out.stride(0), out.stride(1), out.stride(2), 0, out.stride(3),
+                0, 0, 0, 0,
+                sm_scale,
+                num_kv_blks,
+                max_bt_cols,
+                G,
+                1,
+                n_h_tiles,
+                K_OFF=layout["k_codes"][0],
+                V_OFF=layout["v_codes"][0],
+                KSC_OFF=layout["k_sc"][0],
+                VSC_OFF=layout["v_sc"][0],
+                KMU_OFF=layout["k_mu"][0],
+                VMU_OFF=layout["v_mu"][0],
+                K_BITS=config.k_bits,
+                V_BITS=config.v_bits,
+                IS_E8_K=is_e8_k,
+                IS_E8_V=is_e8_v,
+                IS_S4D_K=is_s4d_k,
+                IS_S4D_V=is_s4d_v,
+                USE_DP2_K=use_dp2_k,
+                USE_DP2_V=use_dp2_v,
+                OUT_BF16=out_bf16,
+                BLOCK_H=block_h,
+                D=D,
+                DIRECT_OUT=1,
+                num_warps=4,
+                num_stages=stages,
+            )
+            return out
+
+        part_o = torch.empty((B, H_kv, G, splits, D), device=q_rot.device, dtype=torch.float32)
+        part_lse = torch.empty((B, H_kv, G, splits), device=q_rot.device, dtype=torch.float32)
+
+        grid = (B, H_kv * n_h_tiles, splits)
+        _manifold_hopper_fp8mma_splitk_kernel[grid](
+            q_rot, kv_cache, bt, sl, cb4, cb4, e8_off, s4d_shapes16, part_o, part_lse,
             q_rot.stride(0), q_rot.stride(1), q_rot.stride(2), q_rot.stride(3),
             kv_cache.stride(0), kv_cache.stride(1),
             bt.stride(0),
-            out.stride(0), out.stride(1), out.stride(2), 0, out.stride(3),
-            0, 0, 0, 0,
+            part_o.stride(0), part_o.stride(1), part_o.stride(2), part_o.stride(3), part_o.stride(4),
+            part_lse.stride(0), part_lse.stride(1), part_lse.stride(2), part_lse.stride(3),
             sm_scale,
             num_kv_blks,
             max_bt_cols,
+            G,
+            splits,
+            n_h_tiles,
             K_OFF=layout["k_codes"][0],
             V_OFF=layout["v_codes"][0],
             KSC_OFF=layout["k_sc"][0],
@@ -1050,63 +1245,24 @@ def _decode_manifold_hopper_impl(
             USE_DP2_K=use_dp2_k,
             USE_DP2_V=use_dp2_v,
             OUT_BF16=out_bf16,
-            G=G,
             BLOCK_H=block_h,
             D=D,
-            NUM_SPLITS=1,
+            DIRECT_OUT=0,
             num_warps=4,
             num_stages=stages,
         )
-        return out
 
-    part_o = torch.empty((B, H_kv, G, splits, D), device=q_rot.device, dtype=torch.float32)
-    part_lse = torch.empty((B, H_kv, G, splits), device=q_rot.device, dtype=torch.float32)
-
-    grid = (B, H_kv, splits)
-    _manifold_hopper_fp8mma_splitk_kernel[grid](
-        q_rot, kv_cache, bt, sl, cb4, cb4, e8_off, s4d_shapes16, part_o, part_lse,
-        q_rot.stride(0), q_rot.stride(1), q_rot.stride(2), q_rot.stride(3),
-        kv_cache.stride(0), kv_cache.stride(1),
-        bt.stride(0),
-        part_o.stride(0), part_o.stride(1), part_o.stride(2), part_o.stride(3), part_o.stride(4),
-        part_lse.stride(0), part_lse.stride(1), part_lse.stride(2), part_lse.stride(3),
-        sm_scale,
-        num_kv_blks,
-        max_bt_cols,
-        K_OFF=layout["k_codes"][0],
-        V_OFF=layout["v_codes"][0],
-        KSC_OFF=layout["k_sc"][0],
-        VSC_OFF=layout["v_sc"][0],
-        KMU_OFF=layout["k_mu"][0],
-        VMU_OFF=layout["v_mu"][0],
-        K_BITS=config.k_bits,
-        V_BITS=config.v_bits,
-        IS_E8_K=is_e8_k,
-        IS_E8_V=is_e8_v,
-        IS_S4D_K=is_s4d_k,
-        IS_S4D_V=is_s4d_v,
-        USE_DP2_K=use_dp2_k,
-        USE_DP2_V=use_dp2_v,
-        OUT_BF16=out_bf16,
-        G=G,
-        BLOCK_H=block_h,
-        D=D,
-        NUM_SPLITS=splits,
-        num_warps=4,
-        num_stages=stages,
-    )
-
-    out = torch.empty((B, H_kv, G, D), device=q_rot.device, dtype=out_dtype)
-    _splitk_combine_kernel[(B, H_kv, G)](
-        part_o, part_lse, out,
-        part_o.stride(0), part_o.stride(1), part_o.stride(2), part_o.stride(3), part_o.stride(4),
-        part_lse.stride(0), part_lse.stride(1), part_lse.stride(2), part_lse.stride(3),
-        out.stride(0), out.stride(1), out.stride(2), out.stride(3),
-        NUM_SPLITS=splits,
-        D=D,
-        OUT_BF16=out_bf16,
-        num_warps=2,
-    )
+        out = torch.empty((B, H_kv, G, D), device=q_rot.device, dtype=out_dtype)
+        _splitk_combine_kernel[(B, H_kv, G)](
+            part_o, part_lse, out,
+            part_o.stride(0), part_o.stride(1), part_o.stride(2), part_o.stride(3), part_o.stride(4),
+            part_lse.stride(0), part_lse.stride(1), part_lse.stride(2), part_lse.stride(3),
+            out.stride(0), out.stride(1), out.stride(2), out.stride(3),
+            NUM_SPLITS=splits,
+            D=D,
+            OUT_BF16=out_bf16,
+            num_warps=2,
+        )
     return out
 
 
@@ -1120,7 +1276,7 @@ def decode_manifold_hopper_fp8mma(
     num_splits: int | None = None,
     *,
     max_seq_len: int | None = None,
-    codebook: str = "lm",
+    codebook: str = "dp_e4m3",
 ) -> torch.Tensor:
     """Hopper sm90 / Ada sm89 / Blackwell sm120 FP8-MMA fused ManifoldKV decode (`2b2b`, `4b2b`, `4b_s4d2b`, `4b4b`)."""
     return _decode_manifold_hopper_impl(
@@ -1162,7 +1318,7 @@ def decode_manifold_s4d_hopper_fp8mma(
     num_splits: int | None = None,
     *,
     max_seq_len: int | None = None,
-    codebook: str = "lm",
+    codebook: str = "dp_e4m3",
 ) -> torch.Tensor:
     """FP8-MMA fused ManifoldKV v4 16-shape SWAR S4D-2b decode (`s4d_2b2b`, `manifold_4b_s4d2b`)."""
     return _decode_manifold_hopper_impl(
@@ -1188,8 +1344,11 @@ def decode_fp8_kv_hopper(
 ) -> torch.Tensor:
     """Matched Hopper FP8 Tensor Core KV decode baseline (256 B/h/t)."""
     B, H_kv, G, D = q.shape
-    if D < 8 or (D & (D - 1)) != 0:
-        raise ValueError(f"decode_fp8_kv_hopper requires power-of-two head_dim >= 8, got {D}")
+    if H_kv <= 0 or G <= 0:
+        raise ValueError(f"decode_fp8_kv_hopper requires H_kv > 0 and G > 0, got H_kv={H_kv}, G={G}")
+    if D < 32 or (D & (D - 1)) != 0:
+        raise ValueError(f"decode_fp8_kv_hopper requires power-of-two head_dim >= 32, got {D}")
+    _check_fp8_mma_supported(q.device, "decode_fp8_kv_hopper")
     out_dtype = torch.bfloat16 if q.dtype == torch.bfloat16 else torch.float16
     out_bf16 = 1 if out_dtype == torch.bfloat16 else 0
     if B == 0:
@@ -1209,51 +1368,52 @@ def decode_fp8_kv_hopper(
         splits = _choose_splits(B, H_kv, max_seq, device=q.device, G=G, D=D)
     else:
         splits = _normalize_num_splits(num_splits)
-    block_h = max(16, 1 << (G - 1).bit_length())
+    block_h, n_h_tiles = _block_h_and_tiles(G)
 
-    if splits == 1:
-        out = torch.empty((B, H_kv, G, D), device=q.device, dtype=out_dtype)
-        dummy_lse = torch.empty((1,), device=q.device, dtype=torch.float32)
-        _fp8_kv_hopper_splitk_kernel[(B, H_kv, 1)](
-            q, k_fp8, v_fp8, k_sc, v_sc, bt, sl, out, dummy_lse,
+    with _device_ctx(q.device):
+        if splits == 1:
+            out = torch.empty((B, H_kv, G, D), device=q.device, dtype=out_dtype)
+            dummy_lse = torch.empty((1,), device=q.device, dtype=torch.float32)
+            _fp8_kv_hopper_splitk_kernel[(B, H_kv * n_h_tiles, 1)](
+                q, k_fp8, v_fp8, k_sc, v_sc, bt, sl, out, dummy_lse,
+                q.stride(0), q.stride(1), q.stride(2), q.stride(3),
+                k_fp8.stride(0), k_fp8.stride(1), k_fp8.stride(2), k_fp8.stride(3),
+                v_fp8.stride(0), v_fp8.stride(1), v_fp8.stride(2), v_fp8.stride(3),
+                k_sc.stride(0), k_sc.stride(1), k_sc.stride(2),
+                v_sc.stride(0), v_sc.stride(1), v_sc.stride(2),
+                bt.stride(0),
+                out.stride(0), out.stride(1), out.stride(2), 0, out.stride(3),
+                0, 0, 0, 0,
+                sm_scale, num_kv_blks, max_bt_cols, G, 1, n_h_tiles,
+                BLOCK_H=block_h, D=D, DIRECT_OUT=1, OUT_BF16=out_bf16,
+                num_warps=4, num_stages=2,
+            )
+            return out
+
+        part_o = torch.empty((B, H_kv, G, splits, D), device=q.device, dtype=torch.float32)
+        part_lse = torch.empty((B, H_kv, G, splits), device=q.device, dtype=torch.float32)
+        _fp8_kv_hopper_splitk_kernel[(B, H_kv * n_h_tiles, splits)](
+            q, k_fp8, v_fp8, k_sc, v_sc, bt, sl, part_o, part_lse,
             q.stride(0), q.stride(1), q.stride(2), q.stride(3),
             k_fp8.stride(0), k_fp8.stride(1), k_fp8.stride(2), k_fp8.stride(3),
             v_fp8.stride(0), v_fp8.stride(1), v_fp8.stride(2), v_fp8.stride(3),
             k_sc.stride(0), k_sc.stride(1), k_sc.stride(2),
             v_sc.stride(0), v_sc.stride(1), v_sc.stride(2),
             bt.stride(0),
-            out.stride(0), out.stride(1), out.stride(2), 0, out.stride(3),
-            0, 0, 0, 0,
-            sm_scale, num_kv_blks, max_bt_cols,
-            G=G, BLOCK_H=block_h, D=D, NUM_SPLITS=1, OUT_BF16=out_bf16,
+            part_o.stride(0), part_o.stride(1), part_o.stride(2), part_o.stride(3), part_o.stride(4),
+            part_lse.stride(0), part_lse.stride(1), part_lse.stride(2), part_lse.stride(3),
+            sm_scale, num_kv_blks, max_bt_cols, G, splits, n_h_tiles,
+            BLOCK_H=block_h, D=D, DIRECT_OUT=0, OUT_BF16=out_bf16,
             num_warps=4, num_stages=2,
         )
-        return out
-
-    part_o = torch.empty((B, H_kv, G, splits, D), device=q.device, dtype=torch.float32)
-    part_lse = torch.empty((B, H_kv, G, splits), device=q.device, dtype=torch.float32)
-    _fp8_kv_hopper_splitk_kernel[(B, H_kv, splits)](
-        q, k_fp8, v_fp8, k_sc, v_sc, bt, sl, part_o, part_lse,
-        q.stride(0), q.stride(1), q.stride(2), q.stride(3),
-        k_fp8.stride(0), k_fp8.stride(1), k_fp8.stride(2), k_fp8.stride(3),
-        v_fp8.stride(0), v_fp8.stride(1), v_fp8.stride(2), v_fp8.stride(3),
-        k_sc.stride(0), k_sc.stride(1), k_sc.stride(2),
-        v_sc.stride(0), v_sc.stride(1), v_sc.stride(2),
-        bt.stride(0),
-        part_o.stride(0), part_o.stride(1), part_o.stride(2), part_o.stride(3), part_o.stride(4),
-        part_lse.stride(0), part_lse.stride(1), part_lse.stride(2), part_lse.stride(3),
-        sm_scale, num_kv_blks, max_bt_cols,
-        G=G, BLOCK_H=block_h, D=D, NUM_SPLITS=splits, OUT_BF16=out_bf16,
-        num_warps=4, num_stages=2,
-    )
-    out = torch.empty((B, H_kv, G, D), device=q.device, dtype=out_dtype)
-    _splitk_combine_kernel[(B, H_kv, G)](
-        part_o, part_lse, out,
-        part_o.stride(0), part_o.stride(1), part_o.stride(2), part_o.stride(3), part_o.stride(4),
-        part_lse.stride(0), part_lse.stride(1), part_lse.stride(2), part_lse.stride(3),
-        out.stride(0), out.stride(1), out.stride(2), out.stride(3),
-        NUM_SPLITS=splits, D=D, OUT_BF16=out_bf16, num_warps=2,
-    )
+        out = torch.empty((B, H_kv, G, D), device=q.device, dtype=out_dtype)
+        _splitk_combine_kernel[(B, H_kv, G)](
+            part_o, part_lse, out,
+            part_o.stride(0), part_o.stride(1), part_o.stride(2), part_o.stride(3), part_o.stride(4),
+            part_lse.stride(0), part_lse.stride(1), part_lse.stride(2), part_lse.stride(3),
+            out.stride(0), out.stride(1), out.stride(2), out.stride(3),
+            NUM_SPLITS=splits, D=D, OUT_BF16=out_bf16, num_warps=2,
+        )
     return out
 
 
@@ -1290,12 +1450,27 @@ def decode_tq4_bf16_hopper(
     num_splits: int | None = None,
     *,
     max_seq_len: int | None = None,
+    codebook: str = "lm",
 ) -> torch.Tensor:
-    """TurboQuant 4-bit dequant-to-BF16 baseline (132 B/h/t, BF16 Tensor Cores)."""
+    """TurboQuant 4-bit dequant-to-BF16/FP16 baseline (132 B/h/t, BF16/FP16 Tensor Cores)."""
     B, H_kv, G, D = q.shape
+    if H_kv <= 0 or G <= 0:
+        raise ValueError(f"decode_tq4_bf16_hopper requires H_kv > 0 and G > 0, got H_kv={H_kv}, G={G}")
     if D < 8 or (D & (D - 1)) != 0:
         raise ValueError(f"decode_tq4_bf16_hopper requires power-of-two head_dim >= 8, got {D}")
-    out_dtype = torch.bfloat16 if q.dtype == torch.bfloat16 else torch.float16
+    use_fp16_mma = 0
+    if q.device.type == "cuda" and not _is_rocm_hip():
+        try:
+            idx = q.device.index if q.device.index is not None else int(torch.cuda.current_device())
+            if torch.cuda.get_device_capability(idx)[0] < 8:
+                use_fp16_mma = 1
+        except Exception:
+            pass
+    out_dtype = (
+        torch.bfloat16
+        if (q.dtype == torch.bfloat16 and not use_fp16_mma)
+        else torch.float16
+    )
     out_bf16 = 1 if out_dtype == torch.bfloat16 else 0
     if B == 0:
         return torch.empty((0, H_kv, G, D), device=q.device, dtype=out_dtype)
@@ -1314,51 +1489,56 @@ def decode_tq4_bf16_hopper(
         splits = _choose_splits(B, H_kv, max_seq, device=q.device, G=G, D=D)
     else:
         splits = _normalize_num_splits(num_splits)
-    block_h = max(16, 1 << (G - 1).bit_length())
-    cb4_bf16 = _get_cb4_bf16(q.device)
-    stages = 2 if (D > 128 or _get_smem_optin_bytes(q.device) < 163840) else 3
+    block_h, n_h_tiles = _block_h_and_tiles(G)
+    cb_dt = torch.float16 if use_fp16_mma else torch.bfloat16
+    cb4_bf16 = _get_cb4_bf16(q.device, codebook=codebook, dtype=cb_dt)
+    if use_fp16_mma or _is_rocm_hip():
+        stages = 1
+    else:
+        stages = 2 if (D > 128 or _get_smem_optin_bytes(q.device) < 163840) else 3
 
-    if splits == 1:
-        out = torch.empty((B, H_kv, G, D), device=q.device, dtype=out_dtype)
-        dummy_lse = torch.empty((1,), device=q.device, dtype=torch.float32)
-        _tq4_bf16_splitk_kernel[(B, H_kv, 1)](
-            q, k_codes, v_codes, k_sc, v_sc, cb4_bf16, bt, sl, out, dummy_lse,
+    with _device_ctx(q.device):
+        if splits == 1:
+            out = torch.empty((B, H_kv, G, D), device=q.device, dtype=out_dtype)
+            dummy_lse = torch.empty((1,), device=q.device, dtype=torch.float32)
+            _tq4_bf16_splitk_kernel[(B, H_kv * n_h_tiles, 1)](
+                q, k_codes, v_codes, k_sc, v_sc, cb4_bf16, bt, sl, out, dummy_lse,
+                q.stride(0), q.stride(1), q.stride(2), q.stride(3),
+                k_codes.stride(0), k_codes.stride(1), k_codes.stride(2), k_codes.stride(3),
+                v_codes.stride(0), v_codes.stride(1), v_codes.stride(2), v_codes.stride(3),
+                k_sc.stride(0), k_sc.stride(1), k_sc.stride(2),
+                v_sc.stride(0), v_sc.stride(1), v_sc.stride(2),
+                bt.stride(0),
+                out.stride(0), out.stride(1), out.stride(2), 0, out.stride(3),
+                0, 0, 0, 0,
+                sm_scale, num_kv_blks, max_bt_cols, G, 1, n_h_tiles,
+                BLOCK_H=block_h, D=D, DIRECT_OUT=1, OUT_BF16=out_bf16, USE_FP16_MMA=use_fp16_mma,
+                num_warps=4, num_stages=stages,
+            )
+            return out
+
+        part_o = torch.empty((B, H_kv, G, splits, D), device=q.device, dtype=torch.float32)
+        part_lse = torch.empty((B, H_kv, G, splits), device=q.device, dtype=torch.float32)
+        _tq4_bf16_splitk_kernel[(B, H_kv * n_h_tiles, splits)](
+            q, k_codes, v_codes, k_sc, v_sc, cb4_bf16, bt, sl, part_o, part_lse,
             q.stride(0), q.stride(1), q.stride(2), q.stride(3),
             k_codes.stride(0), k_codes.stride(1), k_codes.stride(2), k_codes.stride(3),
             v_codes.stride(0), v_codes.stride(1), v_codes.stride(2), v_codes.stride(3),
             k_sc.stride(0), k_sc.stride(1), k_sc.stride(2),
             v_sc.stride(0), v_sc.stride(1), v_sc.stride(2),
             bt.stride(0),
-            out.stride(0), out.stride(1), out.stride(2), 0, out.stride(3),
-            0, 0, 0, 0,
-            sm_scale, num_kv_blks, max_bt_cols,
-            G=G, BLOCK_H=block_h, D=D, NUM_SPLITS=1, OUT_BF16=out_bf16,
+            part_o.stride(0), part_o.stride(1), part_o.stride(2), part_o.stride(3), part_o.stride(4),
+            part_lse.stride(0), part_lse.stride(1), part_lse.stride(2), part_lse.stride(3),
+            sm_scale, num_kv_blks, max_bt_cols, G, splits, n_h_tiles,
+            BLOCK_H=block_h, D=D, DIRECT_OUT=0, OUT_BF16=out_bf16, USE_FP16_MMA=use_fp16_mma,
             num_warps=4, num_stages=stages,
         )
-        return out
-
-    part_o = torch.empty((B, H_kv, G, splits, D), device=q.device, dtype=torch.float32)
-    part_lse = torch.empty((B, H_kv, G, splits), device=q.device, dtype=torch.float32)
-    _tq4_bf16_splitk_kernel[(B, H_kv, splits)](
-        q, k_codes, v_codes, k_sc, v_sc, cb4_bf16, bt, sl, part_o, part_lse,
-        q.stride(0), q.stride(1), q.stride(2), q.stride(3),
-        k_codes.stride(0), k_codes.stride(1), k_codes.stride(2), k_codes.stride(3),
-        v_codes.stride(0), v_codes.stride(1), v_codes.stride(2), v_codes.stride(3),
-        k_sc.stride(0), k_sc.stride(1), k_sc.stride(2),
-        v_sc.stride(0), v_sc.stride(1), v_sc.stride(2),
-        bt.stride(0),
-        part_o.stride(0), part_o.stride(1), part_o.stride(2), part_o.stride(3), part_o.stride(4),
-        part_lse.stride(0), part_lse.stride(1), part_lse.stride(2), part_lse.stride(3),
-        sm_scale, num_kv_blks, max_bt_cols,
-        G=G, BLOCK_H=block_h, D=D, NUM_SPLITS=splits, OUT_BF16=out_bf16,
-        num_warps=4, num_stages=stages,
-    )
-    out = torch.empty((B, H_kv, G, D), device=q.device, dtype=out_dtype)
-    _splitk_combine_kernel[(B, H_kv, G)](
-        part_o, part_lse, out,
-        part_o.stride(0), part_o.stride(1), part_o.stride(2), part_o.stride(3), part_o.stride(4),
-        part_lse.stride(0), part_lse.stride(1), part_lse.stride(2), part_lse.stride(3),
-        out.stride(0), out.stride(1), out.stride(2), out.stride(3),
-        NUM_SPLITS=splits, D=D, OUT_BF16=out_bf16, num_warps=2,
-    )
+        out = torch.empty((B, H_kv, G, D), device=q.device, dtype=out_dtype)
+        _splitk_combine_kernel[(B, H_kv, G)](
+            part_o, part_lse, out,
+            part_o.stride(0), part_o.stride(1), part_o.stride(2), part_o.stride(3), part_o.stride(4),
+            part_lse.stride(0), part_lse.stride(1), part_lse.stride(2), part_lse.stride(3),
+            out.stride(0), out.stride(1), out.stride(2), out.stride(3),
+            NUM_SPLITS=splits, D=D, OUT_BF16=out_bf16, num_warps=2,
+        )
     return out

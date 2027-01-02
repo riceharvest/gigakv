@@ -123,10 +123,13 @@ def radial_compand(
     slightly at low rates (``b = 2, 3``) to minimize finite-rate overload vs granular MSE.
     """
     n = x.shape[-1]
-    r2 = x.square().sum(dim=-1, keepdim=True)
-    r = r2.clamp_min(1e-12).sqrt()
+    xf = torch.nan_to_num(x.float(), nan=0.0, posinf=1e18, neginf=-1e18)
+    r = torch.linalg.vector_norm(xf, dim=-1, keepdim=True)
+    r_safe = r.clamp_min(1e-12)
     c = gamma * float(n) / (2.0 * float(n + 2))
-    z = c * r2
+    # Cap z <= 80 so exp(-z) never multiplies +Inf into NaN on large finite |x| >= 1e19
+    z = (c * (r * r)).clamp_max(80.0)
+    z = torch.nan_to_num(z, nan=80.0, posinf=80.0, neginf=0.0)
     if n == 4:
         # P(2, z) = 1 - (1 + z) * exp(-z)
         cdf = (1.0 - (1.0 + z) * torch.exp(-z)).clamp(0.0, 1.0 - 1e-7)
@@ -137,18 +140,22 @@ def radial_compand(
     else:
         raise ValueError(f"closed-form radial companding supports n in {{4, 8}}, got {n}")
     rho = r_max * torch.pow(cdf.clamp_min(1e-24), 1.0 / float(n))
-    scale = torch.where(r2 > 1e-12, rho / r, torch.zeros_like(r))
-    return x * scale
+    unit = torch.where(r > 1e-12, xf / r_safe, torch.zeros_like(xf))
+    return (unit * rho).to(x.dtype)
 
 
 def radial_uncompand(
     y: torch.Tensor, r_max: float, gamma: float = 1.0, newton_iters: int = 8
 ) -> torch.Tensor:
     """Exact inverse of :func:`radial_compand` via safeguarded Newton iteration on ``P(n/2, z) = u``."""
+    r_max_f = float(r_max)
+    if not math.isfinite(r_max_f) or r_max_f <= 0.0:
+        raise ValueError(f"r_max must be finite and > 0, got {r_max!r}")
     n = y.shape[-1]
-    rho2 = y.square().sum(dim=-1, keepdim=True)
-    rho = rho2.clamp_min(1e-12).sqrt()
-    u = torch.pow((rho / r_max).clamp(0.0, 0.9995), float(n))
+    yf = torch.nan_to_num(y.float(), nan=0.0, posinf=r_max_f, neginf=-r_max_f)
+    rho = torch.linalg.vector_norm(yf, dim=-1, keepdim=True)
+    rho_safe = rho.clamp_min(1e-12)
+    u = torch.pow((rho / r_max_f).clamp(0.0, 0.9995), float(n))
     c = gamma * float(n) / (2.0 * float(n + 2))
     k = n // 2  # 2 for D4, 4 for E8
 
@@ -170,8 +177,8 @@ def radial_uncompand(
         z = (z - step.clamp(-2.0, 2.0)).clamp(1e-12, 40.0)
 
     r = (z / c).sqrt()
-    scale = torch.where(rho2 > 1e-12, r / rho, torch.zeros_like(rho))
-    return y * scale
+    unit = torch.where(rho > 1e-12, yf / rho_safe, torch.zeros_like(yf))
+    return (unit * r).to(y.dtype)
 
 
 def voronoi_encode(
@@ -497,8 +504,12 @@ def s4d_encode_cosine_optimal(
     yf = torch.nan_to_num(y.float(), nan=0.0, posinf=0.0, neginf=0.0)
     lead = yf.shape[:-1]
     flat = yf.reshape(-1, D)  # [N, D]
-    rms = flat.square().mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-12)  # [N, 1]
-    y_norm = flat / rms  # [N, D]
+    # Overflow-free RMS normalization for all finite FP32/BF16 magnitudes (incl. |y| >= 1e19)
+    amax = flat.abs().amax(dim=-1, keepdim=True)
+    amax_safe = amax.clamp_min(1e-12)
+    u = flat / amax_safe
+    u_rms = u.square().mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-12)
+    y_norm = torch.where(amax > 0.0, u / u_rms, torch.zeros_like(u))  # [N, D]
 
     best_codes = torch.zeros((flat.shape[0], D // 4), dtype=torch.uint8, device=yf.device)
     best_score = torch.full((flat.shape[0],), -1.0, dtype=torch.float32, device=yf.device)
@@ -562,28 +573,33 @@ def quantize_s4d_2b_rows(
     if D % 4 != 0:
         raise ValueError(f"head_dim {D} must be divisible by 4")
     yf = torch.nan_to_num(y.float(), nan=0.0, posinf=0.0, neginf=0.0)
+    amax = yf.abs().amax(dim=-1, keepdim=True)
+    amax_safe = amax.clamp_min(1e-12)
+    u = yf / amax_safe
     if cosine_search:
-        byte_codes = s4d_encode_cosine_optimal(yf)
+        byte_codes = s4d_encode_cosine_optimal(u)
     else:
-        rms = yf.square().mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-12)
-        y_norm = (yf / rms).reshape(*yf.shape[:-1], D // 4, 4)
+        u_rms = u.square().mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-12)
+        y_norm = torch.where(amax > 0.0, u / u_rms, torch.zeros_like(u)).reshape(*yf.shape[:-1], D // 4, 4)
         byte_codes = s4d_encode(y_norm)  # [..., D//4] uint8
     q = s4d_decode(byte_codes).reshape_as(yf)
 
-    y_norm2 = yf.square().sum(dim=-1)
+    # Overflow-free scale estimation in normalized unit domain u = yf / amax_safe
+    u_norm2 = u.square().sum(dim=-1)
     q_norm2 = q.square().sum(dim=-1)
-    qy = (q * yf).sum(dim=-1)
+    qu = (q * u).sum(dim=-1)
+    amax_s = amax.squeeze(-1)
     if proj_exact:
         raw_sc = torch.where(
-            (y_norm2 > 1e-12) & (qy > 1e-12),
-            (y_norm2 / qy.clamp_min(1e-12)).clamp(0.0, 65504.0),
-            torch.zeros_like(y_norm2),
+            (u_norm2 > 1e-12) & (qu > 1e-12) & (amax_s > 0.0),
+            (amax_s * (u_norm2 / qu.clamp_min(1e-12))).clamp(0.0, 65504.0),
+            torch.zeros_like(u_norm2),
         )
     else:
         raw_sc = torch.where(
-            (y_norm2 > 1e-12) & (q_norm2 > 1e-12) & (qy > 0.0),
-            (qy / q_norm2.clamp_min(1e-12)).clamp(0.0, 65504.0),
-            torch.zeros_like(y_norm2),
+            (u_norm2 > 1e-12) & (q_norm2 > 1e-12) & (qu > 0.0) & (amax_s > 0.0),
+            (amax_s * (qu / q_norm2.clamp_min(1e-12))).clamp(0.0, 65504.0),
+            torch.zeros_like(u_norm2),
         )
     sc_fp16 = raw_sc.to(torch.float16)
     y_hat = q * sc_fp16.float().unsqueeze(-1)
@@ -605,24 +621,28 @@ def quantize_s4d_2b_pp_rows(
     if D % 4 != 0:
         raise ValueError(f"head_dim {D} must be divisible by 4")
     yf = torch.nan_to_num(y.float(), nan=0.0, posinf=0.0, neginf=0.0)
+    amax = yf.abs().amax(dim=-1, keepdim=True)
+    amax_safe = amax.clamp_min(1e-12)
+    u = yf / amax_safe
     byte_codes = s4d_encode_cosine_optimal(
-        yf, gain_grid=gain_grid, coord_descent_steps=coord_descent_steps
+        u, gain_grid=gain_grid, coord_descent_steps=coord_descent_steps
     )
     q = s4d_decode(byte_codes).reshape_as(yf)
-    y_norm2 = yf.square().sum(dim=-1)
+    u_norm2 = u.square().sum(dim=-1)
     q_norm2 = q.square().sum(dim=-1)
-    qy = (q * yf).sum(dim=-1)
+    qu = (q * u).sum(dim=-1)
+    amax_s = amax.squeeze(-1)
     if proj_exact:
         raw_sc = torch.where(
-            (y_norm2 > 1e-12) & (qy > 1e-12),
-            (y_norm2 / qy.clamp_min(1e-12)),
-            torch.zeros_like(y_norm2),
+            (u_norm2 > 1e-12) & (qu > 1e-12) & (amax_s > 0.0),
+            amax_s * (u_norm2 / qu.clamp_min(1e-12)),
+            torch.zeros_like(u_norm2),
         )
     else:
         raw_sc = torch.where(
-            (y_norm2 > 1e-12) & (q_norm2 > 1e-12) & (qy > 0.0),
-            (qy / q_norm2.clamp_min(1e-12)),
-            torch.zeros_like(y_norm2),
+            (u_norm2 > 1e-12) & (q_norm2 > 1e-12) & (qu > 0.0) & (amax_s > 0.0),
+            amax_s * (qu / q_norm2.clamp_min(1e-12)),
+            torch.zeros_like(u_norm2),
         )
     if isinstance(coherence_scale, torch.Tensor):
         raw_sc = raw_sc * coherence_scale.to(raw_sc.device, dtype=torch.float32)

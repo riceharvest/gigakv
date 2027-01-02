@@ -43,10 +43,15 @@ try:  # pragma: no cover - exercised only where vLLM is installed
         AttentionMetadataBuilder,
         MultipleOf,
     )
-    from vllm.v1.kv_cache_interface import (  # type: ignore
-        FullAttentionSpec,
-        SlidingWindowSpec,
-    )
+    from vllm.v1.kv_cache_interface import AttentionSpec  # type: ignore
+    try:
+        from vllm.v1.kv_cache_interface import (  # type: ignore
+            FullAttentionSpec,
+            SlidingWindowSpec,
+        )
+    except ImportError:  # vLLM 0.36+ unified AttentionSpec
+        FullAttentionSpec = AttentionSpec  # type: ignore[assignment,misc]
+        SlidingWindowSpec = AttentionSpec  # type: ignore[assignment,misc]
 
     HAVE_VLLM = True
     VLLM_IMPORT_ERROR: Optional[BaseException] = None
@@ -917,7 +922,7 @@ def page_geometry(
         "packed_bytes": packed_bytes,
         "sink_bytes": float(sink_bytes),
         "page_bytes": total,
-        "page_bytes_padded": float(padded),
+        "page_bytes_padded": int(padded),
         "effective_bytes_per_token": padded / tokens_per_page,
     }
 
@@ -973,7 +978,7 @@ if HAVE_VLLM:  # pragma: no cover - requires a vLLM install
 
         @classmethod
         def get_supported_head_sizes(cls) -> List[int]:
-            return [128, 256, 512]
+            return [64, 128, 256, 512]
 
         @staticmethod
         def get_builder_cls() -> Any:

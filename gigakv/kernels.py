@@ -68,7 +68,10 @@ pure-PyTorch reference in this file.
 """
 from __future__ import annotations
 
+import contextlib
 import math
+import os
+import threading
 import types
 from dataclasses import dataclass
 from typing import Dict, Optional, Sequence, Tuple
@@ -209,6 +212,8 @@ class RecordSpec:
     # -- construction -----------------------------------------------------------------
     def validate(self) -> "RecordSpec":
         D = self.head_dim
+        if D <= 0:
+            raise ValueError(f"head_dim must be > 0, got {D}")
         if D % 8:
             raise ValueError(f"head_dim must be a multiple of 8, got {D}")
         if D % LANES:
@@ -224,8 +229,12 @@ class RecordSpec:
             raise ValueError(f"k_use_s4d requires k_bits=2, got {self.k_bits}")
         if self.v_use_s4d and self.v_bits != 2:
             raise ValueError(f"v_use_s4d requires v_bits=2, got {self.v_bits}")
-        if self.sub_blk % 8:
-            raise ValueError(f"sub_blk must be a multiple of 8, got {self.sub_blk}")
+        if self.sub_blk <= 0 or self.sub_blk % 8:
+            raise ValueError(f"sub_blk must be a positive multiple of 8, got {self.sub_blk}")
+        if self.block_size <= 0 or (self.block_size % self.sub_blk) != 0:
+            raise ValueError(
+                f"block_size={self.block_size} must be a positive multiple of sub_blk={self.sub_blk}"
+            )
         return self
 
     @classmethod
@@ -383,7 +392,7 @@ def _crosscheck_layout(spec: RecordSpec, ours: Optional[Dict[str, Tuple[int, int
     ):
         try:
             theirs = call()
-        except Exception:
+        except TypeError:
             continue
         theirs_clean = {k: v for k, v in dict(theirs).items() if k != "total"}
         if theirs_clean != ours:
@@ -470,8 +479,6 @@ def default_codebook(
                 cb = getter(bits, torch.device(device))
             except TypeError:
                 cb = getter(bits)
-        except Exception:
-            cb = None
         if cb is not None:
             cb = cb[0] if isinstance(cb, (tuple, list)) else cb
             return cb.to(device=device, dtype=dtype).contiguous().reshape(-1)
@@ -621,6 +628,29 @@ def _deq_s4d_2b_torch(raw_bytes: torch.Tensor, head_dim: int) -> torch.Tensor:
 
 
 _S4D_SHAPES_CACHE: Dict[Tuple[str, Optional[int]], torch.Tensor] = {}
+_S4D_SHAPES_LOCK = threading.RLock()
+
+
+def clear_device_caches(device: Optional[torch.device] = None) -> None:
+    """Clear cached GPU/CPU S4D tables in ``gigakv.kernels``."""
+    with _S4D_SHAPES_LOCK:
+        if device is None:
+            _S4D_SHAPES_CACHE.clear()
+        else:
+            dev = torch.device(device)
+            idx = (
+                dev.index
+                if dev.index is not None
+                else (int(torch.cuda.current_device()) if dev.type == "cuda" and torch.cuda.is_available() else None)
+            )
+            _S4D_SHAPES_CACHE.pop((dev.type, idx), None)
+
+
+if hasattr(os, "register_at_fork"):
+    try:
+        os.register_at_fork(after_in_child=clear_device_caches)
+    except Exception:
+        pass
 
 
 def _get_s4d_shapes_f32_u32(device: torch.device) -> torch.Tensor:
@@ -628,19 +658,21 @@ def _get_s4d_shapes_f32_u32(device: torch.device) -> torch.Tensor:
     idx = (
         dev.index
         if dev.index is not None
-        else (int(torch.cuda.current_device()) if dev.type == "cuda" else None)
+        else (int(torch.cuda.current_device()) if dev.type == "cuda" and torch.cuda.is_available() else None)
     )
     key = (dev.type, idx)
-    cached = _S4D_SHAPES_CACHE.get(key)
+    with _S4D_SHAPES_LOCK:
+        cached = _S4D_SHAPES_CACHE.get(key)
     if cached is not None:
         return cached
     if _lattice is not None:
         t = _lattice.s4d_shapes16_f32_u32(device=dev)
     else:
         t = torch.zeros((16, 4), dtype=torch.int32, device=dev)
-    capturing = bool(dev.type == "cuda" and torch.cuda.is_current_stream_capturing())
+    capturing = _is_graph_capturing(dev)
     if not capturing:
-        _S4D_SHAPES_CACHE[key] = t
+        with _S4D_SHAPES_LOCK:
+            _S4D_SHAPES_CACHE[key] = t
     return t
 
 
@@ -722,8 +754,8 @@ def dequant_subblocks_torch(
 
 
 def _gqa_group(Hq: int, Hkv: int) -> int:
-    if Hkv <= 0 or Hq % Hkv:
-        raise ValueError(f"Hq={Hq} must be a multiple of Hkv={Hkv}")
+    if Hq <= 0 or Hkv <= 0 or Hq % Hkv:
+        raise ValueError(f"Hq={Hq} must be a positive multiple of Hkv={Hkv} > 0")
     return Hq // Hkv
 
 
@@ -744,11 +776,26 @@ def _tokens_from_blocks(
     """Gather ``[T, H, D]`` dequantised tokens for one sequence from its block table.
 
     ``per_sub`` is the ``[nsub_total, n_heads, sub_blk, D]`` dequantised record slab.
+    Negative or OOB physical block IDs are masked cleanly to zeros (no negative-index wrap).
     """
+    Hkv, sub_blk, D = per_sub.shape[-3], per_sub.shape[-2], per_sub.shape[-1]
+    if seq_len <= 0:
+        return torch.empty((0, Hkv, D), device=per_sub.device, dtype=per_sub.dtype)
     n_blocks = (seq_len + spec.block_size - 1) // spec.block_size
-    phys = block_table[:n_blocks].to(torch.int64)
-    subs = (phys[:, None] * spec.n_sub + torch.arange(spec.n_sub, device=phys.device)).reshape(-1)
+    num_sub_tot = int(per_sub.shape[0])
+    num_phys_blks = num_sub_tot // max(1, spec.n_sub)
+    bt_avail = int(block_table.shape[0]) if block_table.dim() >= 1 else 0
+    if bt_avail <= 0 or num_phys_blks <= 0:
+        return torch.zeros((seq_len, Hkv, D), device=per_sub.device, dtype=per_sub.dtype)
+    take = min(n_blocks, bt_avail)
+    phys = torch.full((n_blocks,), -1, device=per_sub.device, dtype=torch.int64)
+    phys[:take] = block_table[:take].to(device=per_sub.device, dtype=torch.int64)
+    valid_blk = (phys >= 0) & (phys < num_phys_blks)
+    phys_safe = torch.where(valid_blk, phys, torch.zeros_like(phys))
+    subs = (phys_safe[:, None] * spec.n_sub + torch.arange(spec.n_sub, device=per_sub.device)).reshape(-1)
     gathered = per_sub.index_select(0, subs)
+    valid_sub = valid_blk.repeat_interleave(spec.n_sub).view(-1, 1, 1, 1)
+    gathered = torch.where(valid_sub, gathered, torch.zeros_like(gathered))
     toks = _subs_to_tokens(gathered)
     return toks[:seq_len]
 
@@ -783,6 +830,9 @@ def decode_manifold_v2_torch(
         raise ValueError(f"q_rot head_dim={D} does not match spec {spec.head_dim}")
     Hkv = kv_sub.shape[-2]
     g = _gqa_group(Hq, Hkv)
+    if B == 0:
+        out_empty = torch.empty((0, Hq, D), device=q_rot.device, dtype=torch.float32)
+        return out_empty if out_dtype is None else out_empty.to(out_dtype)
     sc = (1.0 / math.sqrt(D)) if scale is None else float(scale)
     # The kernel has one ALG_2B switch covering both planes, so it only fires when K
     # and V are both 2-bit; mirror that here so the two paths stay comparable.
@@ -795,7 +845,7 @@ def decode_manifold_v2_torch(
     outs = []
     for b in range(B):
         L = int(seq_lens.reshape(-1)[b].item())
-        if L == 0:
+        if L <= 0:
             outs.append(torch.zeros(Hq, D, device=q_rot.device, dtype=torch.float32))
             continue
         k = _tokens_from_blocks(k_all, block_table[b], L, spec)
@@ -1122,6 +1172,7 @@ if HAVE_TRITON:
         stride_lb, stride_lh,
         num_kv_blks,
         max_bt_cols,
+        num_splits,
         K_OFF: tl.constexpr,
         V_OFF: tl.constexpr,
         KSC_OFF: tl.constexpr,
@@ -1131,7 +1182,6 @@ if HAVE_TRITON:
         BLOCK_SIZE: tl.constexpr,
         SUB_BLK: tl.constexpr,
         HEAD_DIM: tl.constexpr,
-        NUM_SPLITS: tl.constexpr,
         TILE_T: tl.constexpr,
         GPB: tl.constexpr,
         G_PER_KV: tl.constexpr,
@@ -1160,7 +1210,7 @@ if HAVE_TRITON:
 
         seq_len = tl.load(seq_lens_ptr + pid_b)
         n_tiles_tot = (seq_len + TILE_T - 1) // TILE_T
-        tiles_per_split = (n_tiles_tot + NUM_SPLITS - 1) // NUM_SPLITS
+        tiles_per_split = (n_tiles_tot + num_splits - 1) // num_splits
         tile_lo = pid_s.to(tl.int32) * tiles_per_split
         tile_hi = tl.minimum(tile_lo + tiles_per_split, n_tiles_tot)
 
@@ -1450,16 +1500,59 @@ def _is_gpu_tensor(t: torch.Tensor) -> bool:
     return bool(t.is_cuda or getattr(t, "is_xpu", False))
 
 
+def _is_rocm_hip() -> bool:
+    return bool(getattr(torch.version, "hip", None))
+
+
+def _device_ctx(device: torch.device):
+    """Switch active CUDA/XPU device context only when ``device.index`` differs."""
+    if device.type == "cuda" and device.index is not None:
+        try:
+            if int(torch.cuda.current_device()) != int(device.index):
+                return torch.cuda.device(device)
+        except Exception:
+            return torch.cuda.device(device)
+    elif device.type == "xpu" and device.index is not None and hasattr(torch, "xpu"):
+        try:
+            if int(torch.xpu.current_device()) != int(device.index):
+                return torch.xpu.device(device)
+        except Exception:
+            if hasattr(torch.xpu, "device"):
+                return torch.xpu.device(device)
+    return contextlib.nullcontext()
+
+
+def _safe_num_stages(device: torch.device, requested: int) -> Optional[int]:
+    """Return safe ``num_stages`` for ``device`` (None on XPU; 1 on Volta/Turing/ROCm)."""
+    if _is_xpu_device(device):
+        return None
+    if _is_rocm_hip():
+        return 1
+    if device.type == "cuda":
+        try:
+            idx = device.index if device.index is not None else int(torch.cuda.current_device())
+            major, _ = torch.cuda.get_device_capability(idx)
+            if major < 8:
+                return 1
+        except Exception:
+            pass
+    return int(requested)
+
+
 def _is_graph_capturing(device: torch.device) -> bool:
     if device.type == "cuda":
         try:
-            return bool(torch.cuda.is_current_stream_capturing())
+            with _device_ctx(device):
+                return bool(torch.cuda.is_current_stream_capturing())
         except Exception:
             return False
     if device.type == "xpu":
         try:
             fn = getattr(torch.xpu, "is_current_stream_capturing", None)
-            return bool(fn()) if callable(fn) else False
+            if not callable(fn):
+                return False
+            with _device_ctx(device):
+                return bool(fn())
         except Exception:
             return False
     return False
@@ -1513,55 +1606,60 @@ def _run_combine_and_unrot(
     *,
     combine_warps: int = 4,
 ) -> torch.Tensor:
-    """Combine split-K partial outputs and apply ``out_rot @ rv_t`` without ``[D, D]`` reg blowup at ``D >= 256``."""
+    """Combine split-K partial outputs and apply ``out_rot @ rv_t`` without ``[D, D]`` reg blowup at ``D >= 256``.
+
+    Keeps ``rv_t`` in ``torch.float32`` (#219 P2-1) so orthogonal unrotation preserves
+    ``~1e-7`` precision instead of FP16's ``~5e-4`` orthogonality degradation.
+    """
     B, Hq, ns, D = mid_o.shape
     dev = mid_o.device
     target_dt, out_mode = _resolve_out_dtype(out_dtype)
     fuse_rv = (rv_t is not None) and (D <= 128)
-    if fuse_rv:
-        rv = _as_fp16(rv_t.reshape(D, D))
-        out = torch.empty((B, Hq, D), device=dev, dtype=target_dt)
-        _mkv_v2_combine_unrot_kernel[(B, Hq)](
-            mid_o, mid_lse, rv, out,
-            mid_o.stride(0), mid_o.stride(1), mid_o.stride(2),
-            mid_lse.stride(0), mid_lse.stride(1),
-            out.stride(0), out.stride(1),
-            NUM_SPLITS=ns,
-            HEAD_DIM=D,
-            OUT_MODE=out_mode,
-            APPLY_RV=1,
-            num_warps=combine_warps,
-        )
-        return out if (out_dtype is None or out.dtype == out_dtype) else out.to(out_dtype)
+    with _device_ctx(dev):
+        if fuse_rv:
+            rv = rv_t.reshape(D, D).to(device=dev, dtype=torch.float32).contiguous()
+            out = torch.empty((B, Hq, D), device=dev, dtype=target_dt)
+            _mkv_v2_combine_unrot_kernel[(B, Hq)](
+                mid_o, mid_lse, rv, out,
+                mid_o.stride(0), mid_o.stride(1), mid_o.stride(2),
+                mid_lse.stride(0), mid_lse.stride(1),
+                out.stride(0), out.stride(1),
+                NUM_SPLITS=ns,
+                HEAD_DIM=D,
+                OUT_MODE=out_mode,
+                APPLY_RV=1,
+                num_warps=combine_warps,
+            )
+            return out if (out_dtype is None or out.dtype == out_dtype) else out.to(out_dtype)
 
-    dummy_rv = mid_o
-    if rv_t is None:
-        out = torch.empty((B, Hq, D), device=dev, dtype=target_dt)
+        dummy_rv = mid_o
+        if rv_t is None:
+            out = torch.empty((B, Hq, D), device=dev, dtype=target_dt)
+            _mkv_v2_combine_unrot_kernel[(B, Hq)](
+                mid_o, mid_lse, dummy_rv, out,
+                mid_o.stride(0), mid_o.stride(1), mid_o.stride(2),
+                mid_lse.stride(0), mid_lse.stride(1),
+                out.stride(0), out.stride(1),
+                NUM_SPLITS=ns,
+                HEAD_DIM=D,
+                OUT_MODE=out_mode,
+                APPLY_RV=0,
+                num_warps=combine_warps,
+            )
+            return out if (out_dtype is None or out.dtype == out_dtype) else out.to(out_dtype)
+
+        out_rot = torch.empty((B, Hq, D), device=dev, dtype=torch.float32)
         _mkv_v2_combine_unrot_kernel[(B, Hq)](
-            mid_o, mid_lse, dummy_rv, out,
+            mid_o, mid_lse, dummy_rv, out_rot,
             mid_o.stride(0), mid_o.stride(1), mid_o.stride(2),
             mid_lse.stride(0), mid_lse.stride(1),
-            out.stride(0), out.stride(1),
+            out_rot.stride(0), out_rot.stride(1),
             NUM_SPLITS=ns,
             HEAD_DIM=D,
-            OUT_MODE=out_mode,
+            OUT_MODE=1,
             APPLY_RV=0,
             num_warps=combine_warps,
         )
-        return out if (out_dtype is None or out.dtype == out_dtype) else out.to(out_dtype)
-
-    out_rot = torch.empty((B, Hq, D), device=dev, dtype=torch.float32)
-    _mkv_v2_combine_unrot_kernel[(B, Hq)](
-        mid_o, mid_lse, dummy_rv, out_rot,
-        mid_o.stride(0), mid_o.stride(1), mid_o.stride(2),
-        mid_lse.stride(0), mid_lse.stride(1),
-        out_rot.stride(0), out_rot.stride(1),
-        NUM_SPLITS=ns,
-        HEAD_DIM=D,
-        OUT_MODE=1,
-        APPLY_RV=0,
-        num_warps=combine_warps,
-    )
     out = torch.matmul(out_rot, rv_t.reshape(D, D).to(device=dev, dtype=torch.float32))
     if out_dtype is None:
         return out
@@ -1737,45 +1835,47 @@ def decode_manifold_v2(
 
     s4d_shapes = _get_s4d_shapes_f32_u32(dev)
     launch_kw: Dict[str, object] = {"num_warps": num_warps}
-    if not is_xpu:
-        launch_kw["num_stages"] = num_stages
+    stg = _safe_num_stages(dev, num_stages)
+    if stg is not None:
+        launch_kw["num_stages"] = stg
 
-    _mkv_v2_decode_kernel[(B, Hkv * nq_groups, ns)](
-        qf, kv8, bt, sl, cbk, cbv, s4d_shapes, mid_o, mid_lse,
-        sc * LOG2E,
-        qf.stride(0), qf.stride(1),
-        stride_cb, stride_cs, stride_ch,
-        bt.stride(0),
-        mid_o.stride(0), mid_o.stride(1), mid_o.stride(2),
-        mid_lse.stride(0), mid_lse.stride(1),
-        num_kv_blks,
-        max_bt_cols,
-        K_OFF=off["k_codes"][0],
-        V_OFF=off["v_codes"][0],
-        KSC_OFF=off["k_sc"][0],
-        VSC_OFF=off["v_sc"][0],
-        KMU_OFF=off["k_mu"][0],
-        VMU_OFF=off["v_mu"][0],
-        BLOCK_SIZE=rspec.block_size,
-        SUB_BLK=rspec.sub_blk,
-        HEAD_DIM=D,
-        NUM_SPLITS=ns,
-        TILE_T=tile_t,
-        GPB=gpb,
-        G_PER_KV=g,
-        NQ_GROUPS=nq_groups,
-        K_BITS=rspec.k_bits,
-        V_BITS=rspec.v_bits,
-        K_MODE=k_mode,
-        V_MODE=v_mode,
-        K_HAS_HI=1 if _needs_hi(rspec.k_bits) and k_mode == 0 else 0,
-        V_HAS_HI=1 if _needs_hi(rspec.v_bits) and v_mode == 0 else 0,
-        ALG_2B=1 if (alg_2b and not custom_cb and rspec.k_bits == 2 and rspec.v_bits == 2 and not rspec.k_use_s4d and not rspec.v_use_s4d) else 0,
-        K_IS_S4D=1 if rspec.k_use_s4d else 0,
-        V_IS_S4D=1 if rspec.v_use_s4d else 0,
-        EVICT_FIRST=1 if (evict_first and not is_xpu) else 0,
-        **launch_kw,
-    )
+    with _device_ctx(dev):
+        _mkv_v2_decode_kernel[(B, Hkv * nq_groups, ns)](
+            qf, kv8, bt, sl, cbk, cbv, s4d_shapes, mid_o, mid_lse,
+            sc * LOG2E,
+            qf.stride(0), qf.stride(1),
+            stride_cb, stride_cs, stride_ch,
+            bt.stride(0),
+            mid_o.stride(0), mid_o.stride(1), mid_o.stride(2),
+            mid_lse.stride(0), mid_lse.stride(1),
+            num_kv_blks,
+            max_bt_cols,
+            ns,
+            K_OFF=off["k_codes"][0],
+            V_OFF=off["v_codes"][0],
+            KSC_OFF=off["k_sc"][0],
+            VSC_OFF=off["v_sc"][0],
+            KMU_OFF=off["k_mu"][0],
+            VMU_OFF=off["v_mu"][0],
+            BLOCK_SIZE=rspec.block_size,
+            SUB_BLK=rspec.sub_blk,
+            HEAD_DIM=D,
+            TILE_T=tile_t,
+            GPB=gpb,
+            G_PER_KV=g,
+            NQ_GROUPS=nq_groups,
+            K_BITS=rspec.k_bits,
+            V_BITS=rspec.v_bits,
+            K_MODE=k_mode,
+            V_MODE=v_mode,
+            K_HAS_HI=1 if _needs_hi(rspec.k_bits) and k_mode == 0 else 0,
+            V_HAS_HI=1 if _needs_hi(rspec.v_bits) and v_mode == 0 else 0,
+            ALG_2B=1 if (alg_2b and not custom_cb and rspec.k_bits == 2 and rspec.v_bits == 2 and not rspec.k_use_s4d and not rspec.v_use_s4d) else 0,
+            K_IS_S4D=1 if rspec.k_use_s4d else 0,
+            V_IS_S4D=1 if rspec.v_use_s4d else 0,
+            EVICT_FIRST=1 if (evict_first and not is_xpu) else 0,
+            **launch_kw,
+        )
     return _run_combine_and_unrot(mid_o, mid_lse, rv_t, out_dtype, combine_warps=combine_warps)
 
 
@@ -1867,24 +1967,26 @@ def scatter_exact_tokens(
     num_blocks = min(int(dst_k.shape[0]), int(dst_v.shape[0]))
     if n == 0 or Hkv == 0 or num_blocks == 0:
         return
-    _mkv_v2_scatter_exact_kernel[(n, Hkv)](
-        sk_c, sv_c,
-        dst_k, dst_v,
-        pos.to(device=dev, dtype=torch.int32).contiguous(),
-        b.to(device=dev, dtype=torch.int32).contiguous(),
-        bt,
-        sk_c.stride(0), sk_c.stride(1),
-        sv_c.stride(0), sv_c.stride(1),
-        dst_k.stride(0), dst_k.stride(1), dst_k.stride(2),
-        dst_v.stride(0), dst_v.stride(1), dst_v.stride(2),
-        bt.stride(0),
-        batch_size,
-        max_bt_cols,
-        num_blocks,
-        BLOCK_SIZE=bs,
-        HEAD_DIM=D,
-        num_warps=1,
-    )
+    with _device_ctx(dev):
+        _mkv_v2_scatter_exact_kernel[(n, Hkv)](
+            sk_c, sv_c,
+            dst_k, dst_v,
+            pos.to(device=dev, dtype=torch.int32).contiguous(),
+            b.to(device=dev, dtype=torch.int32).contiguous(),
+            bt,
+            sk_c.stride(0), sk_c.stride(1),
+            sv_c.stride(0), sv_c.stride(1),
+            dst_k.stride(0), dst_k.stride(1), dst_k.stride(2),
+            dst_v.stride(0), dst_v.stride(1), dst_v.stride(2),
+            bt.stride(0),
+            batch_size,
+            max_bt_cols,
+            num_blocks,
+            BLOCK_SIZE=bs,
+            HEAD_DIM=D,
+            num_warps=1,
+            num_stages=1,
+        )
 
 
 # --------------------------------------------------------------------------------------
@@ -1945,11 +2047,14 @@ def triton_unpack_2bit(
     if triton_usable() and _is_gpu_tensor(kc_raw):
         out = torch.empty((m_tot, D), dtype=torch.float32, device=kc_raw.device)
         is_xpu = _is_xpu_device(kc_raw.device)
-        _mkv_legacy_unpack_2bit_row[(m_tot,)](
-            kc, mu, sc, cb_f, out, m_tot,
-            D=D, STRIDE_P=d_pack, GATED=1 if use_gate else 0,
-            EVICT_FIRST=1 if (evict_first and not is_xpu) else 0,
-        )
+        lkw: Dict[str, object] = {} if is_xpu else {"num_stages": 1}
+        with _device_ctx(kc_raw.device):
+            _mkv_legacy_unpack_2bit_row[(m_tot,)](
+                kc, mu, sc, cb_f, out, m_tot,
+                D=D, STRIDE_P=d_pack, GATED=1 if use_gate else 0,
+                EVICT_FIRST=1 if (evict_first and not is_xpu) else 0,
+                **lkw,
+            )
     else:  # pure-PyTorch fallback: same bit-plane layout as the kernel
         p = kc.to(torch.int32)
         j = torch.arange(4, device=kc.device, dtype=torch.int32)
@@ -2007,6 +2112,7 @@ if HAVE_TRITON:
         stride_lb, stride_lh,
         num_kv_blks,
         max_bt_cols,
+        num_splits,
         K_OFF: tl.constexpr,
         V_OFF: tl.constexpr,
         KSC_OFF: tl.constexpr,
@@ -2016,7 +2122,6 @@ if HAVE_TRITON:
         BLOCK_SIZE: tl.constexpr,
         SUB_BLK: tl.constexpr,
         HEAD_DIM: tl.constexpr,
-        NUM_SPLITS: tl.constexpr,
         TILE_T: tl.constexpr,  # 16, 32, or 64
         M_PAD: tl.constexpr,   # power-of-two padded fast pairs (<= 16)
         GPB: tl.constexpr,
@@ -2048,7 +2153,7 @@ if HAVE_TRITON:
         seq_len = tl.load(seq_lens_ptr + pid_b)
         pos_offset = tl.load(pos_offsets_ptr + pid_b).to(tl.int64)
         n_tiles_tot = (seq_len + TILE_T - 1) // TILE_T
-        tiles_per_split = (n_tiles_tot + NUM_SPLITS - 1) // NUM_SPLITS
+        tiles_per_split = (n_tiles_tot + num_splits - 1) // num_splits
         tile_lo = pid_s.to(tl.int32) * tiles_per_split
         tile_hi = tl.minimum(tile_lo + tiles_per_split, n_tiles_tot)
 
@@ -2221,6 +2326,7 @@ if HAVE_TRITON:
         num_pages,
         num_dc_pages,
         max_bt_cols,
+        num_splits,
         K_OFF: tl.constexpr,
         V_OFF: tl.constexpr,
         KSC_OFF: tl.constexpr,
@@ -2228,7 +2334,6 @@ if HAVE_TRITON:
         PAGE_SIZE: tl.constexpr,
         MACRO_PERIOD: tl.constexpr,
         HEAD_DIM: tl.constexpr,
-        NUM_SPLITS: tl.constexpr,
         GPB: tl.constexpr,
         G_PER_KV: tl.constexpr,
         NQ_GROUPS: tl.constexpr,
@@ -2255,7 +2360,7 @@ if HAVE_TRITON:
 
         seq_len = tl.load(seq_lens_ptr + pid_b)
         n_pages = (seq_len + PAGE_SIZE - 1) // PAGE_SIZE
-        pages_per_split = (n_pages + NUM_SPLITS - 1) // NUM_SPLITS
+        pages_per_split = (n_pages + num_splits - 1) // num_splits
         p_lo = pid_s.to(tl.int32) * pages_per_split
         p_hi = tl.minimum(p_lo + pages_per_split, n_pages)
 
@@ -2562,46 +2667,48 @@ def decode_manifold_dual_band(
     off = record_layout(rspec)
     k_mode, v_mode = _mode_code(rspec.k_mode), _mode_code(rspec.v_mode)
     launch_kw: Dict[str, object] = {"num_warps": 4}
-    if not is_xpu:
-        launch_kw["num_stages"] = 2
+    stg = _safe_num_stages(dev, 2)
+    if stg is not None:
+        launch_kw["num_stages"] = stg
 
-    _mkv_v4_dual_band_decode_kernel[(B, Hkv * nq_groups, ns)](
-        qf, a_m, b_m, omega_f64, cos_pow, sin_pow, kv8, bt, sl, poff, cbk, cbv, s4d_shapes, mid_o, mid_lse,
-        scale_log2,
-        qf.stride(0), qf.stride(1),
-        a_m.stride(0), a_m.stride(1),
-        stride_cb, stride_cs, stride_ch,
-        bt.stride(0),
-        mid_o.stride(0), mid_o.stride(1), mid_o.stride(2),
-        mid_lse.stride(0), mid_lse.stride(1),
-        num_kv_blks,
-        max_bt_cols,
-        K_OFF=off["k_codes"][0],
-        V_OFF=off["v_codes"][0],
-        KSC_OFF=off["k_sc"][0],
-        VSC_OFF=off["v_sc"][0],
-        KMU_OFF=off["k_mu"][0],
-        VMU_OFF=off["v_mu"][0],
-        BLOCK_SIZE=rspec.block_size,
-        SUB_BLK=rspec.sub_blk,
-        HEAD_DIM=D,
-        NUM_SPLITS=ns,
-        TILE_T=tile_t,
-        M_PAD=M_pad,
-        GPB=gpb,
-        G_PER_KV=g,
-        NQ_GROUPS=nq_groups,
-        K_BITS=rspec.k_bits,
-        V_BITS=rspec.v_bits,
-        K_MODE=k_mode,
-        V_MODE=v_mode,
-        K_HAS_HI=1 if _needs_hi(rspec.k_bits) and k_mode == 0 else 0,
-        V_HAS_HI=1 if _needs_hi(rspec.v_bits) and v_mode == 0 else 0,
-        ALG_2B=1 if (not custom_cb and rspec.k_bits == 2 and rspec.v_bits == 2 and not rspec.k_use_s4d and not rspec.v_use_s4d) else 0,
-        K_IS_S4D=1 if rspec.k_use_s4d else 0,
-        V_IS_S4D=1 if rspec.v_use_s4d else 0,
-        **launch_kw,
-    )
+    with _device_ctx(dev):
+        _mkv_v4_dual_band_decode_kernel[(B, Hkv * nq_groups, ns)](
+            qf, a_m, b_m, omega_f64, cos_pow, sin_pow, kv8, bt, sl, poff, cbk, cbv, s4d_shapes, mid_o, mid_lse,
+            scale_log2,
+            qf.stride(0), qf.stride(1),
+            a_m.stride(0), a_m.stride(1),
+            stride_cb, stride_cs, stride_ch,
+            bt.stride(0),
+            mid_o.stride(0), mid_o.stride(1), mid_o.stride(2),
+            mid_lse.stride(0), mid_lse.stride(1),
+            num_kv_blks,
+            max_bt_cols,
+            ns,
+            K_OFF=off["k_codes"][0],
+            V_OFF=off["v_codes"][0],
+            KSC_OFF=off["k_sc"][0],
+            VSC_OFF=off["v_sc"][0],
+            KMU_OFF=off["k_mu"][0],
+            VMU_OFF=off["v_mu"][0],
+            BLOCK_SIZE=rspec.block_size,
+            SUB_BLK=rspec.sub_blk,
+            HEAD_DIM=D,
+            TILE_T=tile_t,
+            M_PAD=M_pad,
+            GPB=gpb,
+            G_PER_KV=g,
+            NQ_GROUPS=nq_groups,
+            K_BITS=rspec.k_bits,
+            V_BITS=rspec.v_bits,
+            K_MODE=k_mode,
+            V_MODE=v_mode,
+            K_HAS_HI=1 if _needs_hi(rspec.k_bits) and k_mode == 0 else 0,
+            V_HAS_HI=1 if _needs_hi(rspec.v_bits) and v_mode == 0 else 0,
+            ALG_2B=1 if (not custom_cb and rspec.k_bits == 2 and rspec.v_bits == 2 and not rspec.k_use_s4d and not rspec.v_use_s4d) else 0,
+            K_IS_S4D=1 if rspec.k_use_s4d else 0,
+            V_IS_S4D=1 if rspec.v_use_s4d else 0,
+            **launch_kw,
+        )
     return _run_combine_and_unrot(mid_o, mid_lse, rv_t, out_dtype, combine_warps=4)
 
 
@@ -2624,10 +2731,16 @@ def decode_manifold_causal_anchor_torch(
     B, Hq, D = q_rot.shape
     Hkv = kv_pages.shape[-2]
     g = _gqa_group(Hq, Hkv)
+    if B == 0:
+        out_e = torch.empty((0, Hq, D), device=q_rot.device, dtype=torch.float32)
+        return out_e if out_dtype is None else out_e.to(out_dtype)
     P = int(anchor_cfg.page_size)
     M = int(anchor_cfg.macro_period)
     offs = anchor_cfg.page_payload_layout()
     sc = (1.0 / math.sqrt(D)) if scale is None else float(scale)
+    num_phys_pages = int(kv_pages.shape[0])
+    num_dc_pages = int(dc_slab.shape[0])
+    max_bt_cols = int(block_table.shape[1]) if block_table.dim() >= 2 else 0
 
     cbk, cbv = codebooks if codebooks is not None else (None, None)
     if cbk is None:
@@ -2641,15 +2754,19 @@ def decode_manifold_causal_anchor_torch(
     outs = []
     for b in range(B):
         L = int(seq_lens.reshape(-1)[b].item())
-        if L == 0:
+        if L <= 0:
             outs.append(torch.zeros(Hq, D, device=q_rot.device, dtype=torch.float32))
             continue
         n_pages = (L + P - 1) // P
         ks, vs = [], []
         for p_idx in range(n_pages):
-            phys_p = int(block_table[b, p_idx].item())
+            phys_p = int(block_table[b, p_idx].item()) if p_idx < max_bt_cols else -1
+            if phys_p < 0 or phys_p >= num_phys_pages:
+                ks.append(torch.zeros((P, Hkv, D), device=q_rot.device, dtype=torch.float32))
+                vs.append(torch.zeros((P, Hkv, D), device=q_rot.device, dtype=torch.float32))
+                continue
             anc_idx = (p_idx // M) * M
-            phys_a = int(block_table[b, anc_idx].item())
+            phys_a = int(block_table[b, anc_idx].item()) if anc_idx < max_bt_cols else -1
             raw_p = kv_pages[phys_p]  # [Hkv, page_bytes]
             k_raw = raw_p[:, offs["k_codes"][0] : offs["k_codes"][1]].reshape(Hkv, P, anchor_cfg.k_pack_bytes)
             v_raw = raw_p[:, offs["v_codes"][0] : offs["v_codes"][1]].reshape(Hkv, P, anchor_cfg.v_pack_bytes)
@@ -2659,8 +2776,12 @@ def decode_manifold_causal_anchor_torch(
             v_sc, v_g = unpack_scale_gate_torch(
                 raw_p[:, offs["v_sc"][0] : offs["v_sc"][1]].contiguous().view(torch.uint16).reshape(Hkv, P)
             )
-            k_mu = dc_slab[phys_a, :, 0, :].float()  # [Hkv, D]
-            v_mu = dc_slab[phys_a, :, 1, :].float()
+            if 0 <= phys_a < num_dc_pages:
+                k_mu = dc_slab[phys_a, :, 0, :].float()  # [Hkv, D]
+                v_mu = dc_slab[phys_a, :, 1, :].float()
+            else:
+                k_mu = torch.zeros((Hkv, D), device=q_rot.device, dtype=torch.float32)
+                v_mu = torch.zeros((Hkv, D), device=q_rot.device, dtype=torch.float32)
             if anchor_cfg.k_use_s4d:
                 kq = _deq_s4d_2b_torch(k_raw, D)
             else:
@@ -2761,43 +2882,45 @@ def decode_manifold_causal_anchor(
     k_mode = _mode_code(_default_pack_mode(anchor_cfg.k_bits))
     v_mode = _mode_code(_default_pack_mode(anchor_cfg.v_bits))
     launch_kw: Dict[str, object] = {"num_warps": 4}
-    if not is_xpu:
-        launch_kw["num_stages"] = 2
+    stg = _safe_num_stages(dev, 2)
+    if stg is not None:
+        launch_kw["num_stages"] = stg
 
-    _mkv_v4_causal_anchor_decode_kernel[(B, Hkv * nq_groups, ns)](
-        qf, kv8, dc16, bt, sl, cbk, cbv, s4d_shapes, mid_o, mid_lse,
-        sc * LOG2E,
-        qf.stride(0), qf.stride(1),
-        kv8.stride(0), kv8.stride(1),
-        dc16.stride(0), dc16.stride(1), dc16.stride(2),
-        bt.stride(0),
-        mid_o.stride(0), mid_o.stride(1), mid_o.stride(2),
-        mid_lse.stride(0), mid_lse.stride(1),
-        num_pages,
-        num_dc_pages,
-        max_bt_cols,
-        K_OFF=offs["k_codes"][0],
-        V_OFF=offs["v_codes"][0],
-        KSC_OFF=offs["k_sc"][0],
-        VSC_OFF=offs["v_sc"][0],
-        PAGE_SIZE=P,
-        MACRO_PERIOD=M,
-        HEAD_DIM=D,
-        NUM_SPLITS=ns,
-        GPB=gpb,
-        G_PER_KV=g,
-        NQ_GROUPS=nq_groups,
-        K_BITS=anchor_cfg.k_bits,
-        V_BITS=anchor_cfg.v_bits,
-        K_MODE=k_mode,
-        V_MODE=v_mode,
-        K_HAS_HI=1 if _needs_hi(anchor_cfg.k_bits) and k_mode == 0 else 0,
-        V_HAS_HI=1 if _needs_hi(anchor_cfg.v_bits) and v_mode == 0 else 0,
-        ALG_2B=1 if (not custom_cb and anchor_cfg.k_bits == 2 and anchor_cfg.v_bits == 2 and not anchor_cfg.k_use_s4d and not anchor_cfg.v_use_s4d) else 0,
-        K_IS_S4D=1 if anchor_cfg.k_use_s4d else 0,
-        V_IS_S4D=1 if anchor_cfg.v_use_s4d else 0,
-        **launch_kw,
-    )
+    with _device_ctx(dev):
+        _mkv_v4_causal_anchor_decode_kernel[(B, Hkv * nq_groups, ns)](
+            qf, kv8, dc16, bt, sl, cbk, cbv, s4d_shapes, mid_o, mid_lse,
+            sc * LOG2E,
+            qf.stride(0), qf.stride(1),
+            kv8.stride(0), kv8.stride(1),
+            dc16.stride(0), dc16.stride(1), dc16.stride(2),
+            bt.stride(0),
+            mid_o.stride(0), mid_o.stride(1), mid_o.stride(2),
+            mid_lse.stride(0), mid_lse.stride(1),
+            num_pages,
+            num_dc_pages,
+            max_bt_cols,
+            ns,
+            K_OFF=offs["k_codes"][0],
+            V_OFF=offs["v_codes"][0],
+            KSC_OFF=offs["k_sc"][0],
+            VSC_OFF=offs["v_sc"][0],
+            PAGE_SIZE=P,
+            MACRO_PERIOD=M,
+            HEAD_DIM=D,
+            GPB=gpb,
+            G_PER_KV=g,
+            NQ_GROUPS=nq_groups,
+            K_BITS=anchor_cfg.k_bits,
+            V_BITS=anchor_cfg.v_bits,
+            K_MODE=k_mode,
+            V_MODE=v_mode,
+            K_HAS_HI=1 if _needs_hi(anchor_cfg.k_bits) and k_mode == 0 else 0,
+            V_HAS_HI=1 if _needs_hi(anchor_cfg.v_bits) and v_mode == 0 else 0,
+            ALG_2B=1 if (not custom_cb and anchor_cfg.k_bits == 2 and anchor_cfg.v_bits == 2 and not anchor_cfg.k_use_s4d and not anchor_cfg.v_use_s4d) else 0,
+            K_IS_S4D=1 if anchor_cfg.k_use_s4d else 0,
+            V_IS_S4D=1 if anchor_cfg.v_use_s4d else 0,
+            **launch_kw,
+        )
     return _run_combine_and_unrot(mid_o, mid_lse, rv_t, out_dtype, combine_warps=4)
 
 
@@ -2832,11 +2955,14 @@ def triton_unpack_5bit(
     if triton_usable() and _is_gpu_tensor(kc_raw):
         out = torch.empty((m_tot, D), dtype=torch.float32, device=kc_raw.device)
         is_xpu = _is_xpu_device(kc_raw.device)
-        _mkv_legacy_unpack_5bit_row[(m_tot,)](
-            kc, mu, sc, cb_f, out, m_tot,
-            D=D, NG=ng, GATED=1 if use_gate else 0,
-            EVICT_FIRST=1 if (evict_first and not is_xpu) else 0,
-        )
+        lkw: Dict[str, object] = {} if is_xpu else {"num_stages": 1}
+        with _device_ctx(kc_raw.device):
+            _mkv_legacy_unpack_5bit_row[(m_tot,)](
+                kc, mu, sc, cb_f, out, m_tot,
+                D=D, NG=ng, GATED=1 if use_gate else 0,
+                EVICT_FIRST=1 if (evict_first and not is_xpu) else 0,
+                **lkw,
+            )
     else:  # pure-PyTorch fallback: same little-endian 5-byte stream
         p = kc.reshape(m_tot, ng, 5).to(torch.int64)
         stream = (

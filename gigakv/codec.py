@@ -42,6 +42,8 @@ Decode is the exact inverse::
 gate decision and the residual, so encode/decode agree bit-for-bit.
 """
 from __future__ import annotations
+from collections import OrderedDict
+import threading
 
 from dataclasses import dataclass, field
 import math
@@ -290,7 +292,28 @@ LM_DELTA: Dict[int, float] = {
 }
 
 _CB_CACHE: Dict[Tuple[int, str, str], Tuple[torch.Tensor, torch.Tensor]] = {}
-_ROT_CACHE: Dict[Tuple[int, int], torch.Tensor] = {}
+_ROT_CACHE: "OrderedDict[Tuple[int, int], torch.Tensor]" = OrderedDict()
+_ROT_CACHE_MAX = 32
+_CACHE_LOCK = threading.RLock()
+
+
+def clear_device_caches(device: Optional[torch.device] = None) -> None:
+    """Clear cached GPU/CPU codebook & rotation tensors (e.g. on engine teardown / sleep / fork)."""
+    dev_key = None if device is None else _canon_device_key(device)
+    with _CACHE_LOCK:
+        if dev_key is None:
+            _CB_CACHE.clear()
+            _ROT_CACHE.clear()
+        else:
+            for k in [k for k in _CB_CACHE if k[2] == dev_key]:
+                _CB_CACHE.pop(k, None)
+
+
+if hasattr(os, "register_at_fork"):
+    try:
+        os.register_at_fork(after_in_child=clear_device_caches)
+    except Exception:
+        pass
 
 _SCALE_CLAMP = 65504.0  # max finite FP16
 _FP16_MIN_SUBNORMAL = 2.0 ** -24  # 5.960464477539063e-8, smallest non-zero FP16
@@ -319,13 +342,21 @@ def _is_graph_capturing(device: Optional[torch.device]) -> bool:
     dev = torch.device(device)
     if dev.type == "cuda":
         try:
+            if dev.index is not None:
+                with torch.cuda.device(dev):
+                    return bool(torch.cuda.is_current_stream_capturing())
             return bool(torch.cuda.is_current_stream_capturing())
         except Exception:
             return False
     if dev.type == "xpu":
         try:
             fn = getattr(torch.xpu, "is_current_stream_capturing", None)
-            return bool(fn()) if callable(fn) else False
+            if not callable(fn):
+                return False
+            if dev.index is not None and hasattr(torch.xpu, "device"):
+                with torch.xpu.device(dev):
+                    return bool(fn())
+            return bool(fn())
         except Exception:
             return False
     return False
@@ -418,7 +449,8 @@ def lloyd_max_codebook(
     kind = _normalize_codebook_kind(bits, codebook)
     dev = torch.device("cpu") if device is None else torch.device(device)
     key = (bits, kind, _canon_device_key(dev))
-    cached = _CB_CACHE.get(key)
+    with _CACHE_LOCK:
+        cached = _CB_CACHE.get(key)
     if cached is not None:
         return cached
     if kind == "dp_e4m3" and bits in DP_E4M3_CENTROIDS:
@@ -430,7 +462,8 @@ def lloyd_max_codebook(
         thresholds = 0.5 * (centroids[:-1] + centroids[1:])
     res = (centroids.contiguous(), thresholds.contiguous())
     if not _is_graph_capturing(dev):
-        _CB_CACHE[key] = res
+        with _CACHE_LOCK:
+            _CB_CACHE[key] = res
     return res
 
 
@@ -476,16 +509,24 @@ def build_rotation(
     if D < 8 or (D & (D - 1)) != 0:
         raise ValueError(f"head_dim must be a power of two >= 8, got {D}")
     key = (D, int(seed))
-    if key not in _ROT_CACHE:
+    with _CACHE_LOCK:
+        cached = _ROT_CACHE.get(key)
+        if cached is not None:
+            _ROT_CACHE.move_to_end(key)
+    if cached is None:
         gen = torch.Generator(device="cpu").manual_seed(int(seed) + D)
         m = torch.randn((D, D), generator=gen, dtype=torch.float64)
         q, r = torch.linalg.qr(m)
         signs = torch.sign(torch.diagonal(r))
         signs[signs == 0] = 1.0
         q = q * signs.unsqueeze(0)
-        _ROT_CACHE[key] = q.to(torch.float32).contiguous()
+        cached = q.to(torch.float32).contiguous()
+        with _CACHE_LOCK:
+            _ROT_CACHE[key] = cached
+            while len(_ROT_CACHE) > _ROT_CACHE_MAX:
+                _ROT_CACHE.popitem(last=False)
     dev = torch.device("cpu") if device is None else torch.device(device)
-    return _ROT_CACHE[key].to(dev)
+    return cached.to(dev)
 
 
 def rotate(x: torch.Tensor, rotation: torch.Tensor) -> torch.Tensor:
@@ -523,13 +564,24 @@ def dc_subblock_mean(
     if B == 0:
         return torch.zeros((x.shape[1], x.shape[2]), dtype=torch.float16, device=x.device)
     if sink_mask is not None:
-        keep = (~sink_mask.to(x.device).bool()).view(B, 1, 1)
-    elif outlier_factor:
-        norms = x.square().sum(dim=-1).sqrt()  # (B, H)
-        med = norms.median(dim=0, keepdim=True).values.clamp_min(1e-6)
-        keep = (norms <= float(outlier_factor) * med).unsqueeze(-1)  # (B, H, 1)
+        base_keep = (~sink_mask.to(x.device).bool()).view(B, 1)  # (B, 1)
     else:
-        keep = torch.ones((B, 1, 1), dtype=torch.bool, device=x.device)
+        base_keep = torch.ones((B, 1), dtype=torch.bool, device=x.device)
+    if outlier_factor:
+        norms = torch.linalg.vector_norm(x, dim=-1)  # (B, H)
+        if sink_mask is not None and bool(base_keep.any()):
+            ns_norms = norms[base_keep.squeeze(1)]  # (N_ns, H)
+            med = ns_norms.median(dim=0, keepdim=True).values.clamp_min(1e-6)
+        else:
+            med = norms.median(dim=0, keepdim=True).values.clamp_min(1e-6)
+        inlier = norms <= float(outlier_factor) * med  # (B, H)
+        keep_2d = base_keep & inlier
+        # Fallback to base_keep per head if outlier filter drops every non-sink token
+        empty_h = ~keep_2d.any(dim=0, keepdim=True)
+        keep_2d = torch.where(empty_h, base_keep.expand_as(keep_2d), keep_2d)
+        keep = keep_2d.unsqueeze(-1)  # (B, H, 1)
+    else:
+        keep = base_keep.unsqueeze(-1)  # (B, 1, 1)
     count = keep.float().sum(dim=0).clamp_min(1.0)  # (H, 1)
     mu = torch.where(keep, x, 0.0).sum(dim=0) / count
     return (
@@ -1082,31 +1134,52 @@ def subblock_from_bytes(
 
 
 def _rope_pair_rms_vec(
-    g: torch.Tensor, rotary_dim: int, is_neox_style: bool = True
+    g: torch.Tensor,
+    rotary_dim: int,
+    is_neox_style: bool = True,
+    *,
+    active_pairs: Optional[int] = None,
+    rope_dim_offset: int = 0,
 ) -> torch.Tensor:
     """Pairwise RMS over RoPE channel pairs along the last dimension ``(..., D)``.
 
     Uses ``torch.hypot(a, b) * sqrt(0.5)`` so large weights (``|g| >= 1.84e19``)
     cannot overflow FP32 via ``g.square()``.
+
+    Args:
+        g: gain/norm tensor of shape ``(..., D)``.
+        rotary_dim: RoPE rotary span width (``half = rdim // 2`` for NeoX).
+        is_neox_style: ``True`` for half-split ``(m, m + half)``, ``False`` for interleaved.
+        active_pairs: optional number of actually-rotated pairs (e.g. Gemma-4 proportional
+            RoPE has ``rotary_dim = D = 512`` with ``active_pairs = 64`` rotating only
+            ``(0..63) <-> (256..319)``, leaving the remaining 384 NoPE dims un-averaged).
+        rope_dim_offset: starting channel offset of the rotary slice (e.g. DeepSeek-V4
+            suffix RoPE uses ``rope_dim_offset = D - rotary_dim``).
     """
     gf = torch.nan_to_num(g.detach().float(), nan=0.0, posinf=0.0, neginf=0.0)
     out = gf.abs().clone()
     D = gf.shape[-1]
-    rdim = min(max(int(rotary_dim), 0), D)
+    off = min(max(int(rope_dim_offset), 0), D)
+    rdim = min(max(int(rotary_dim), 0), D - off)
     rdim -= rdim & 1
     inv_sqrt2 = 0.7071067811865476
     if rdim > 0:
-        if is_neox_style:
-            half = rdim // 2
-            bar = torch.hypot(gf[..., :half], gf[..., half:rdim]) * inv_sqrt2
-            out[..., :half] = bar
-            out[..., half:rdim] = bar
-        else:
-            even = gf[..., 0:rdim:2]
-            odd = gf[..., 1:rdim:2]
-            bar = torch.hypot(even, odd) * inv_sqrt2
-            out[..., 0:rdim:2] = bar
-            out[..., 1:rdim:2] = bar
+        half = rdim // 2
+        n_pairs = half if active_pairs is None else min(max(int(active_pairs), 0), half)
+        if n_pairs > 0:
+            if is_neox_style:
+                a = gf[..., off : off + n_pairs]
+                b = gf[..., off + half : off + half + n_pairs]
+                bar = torch.hypot(a, b) * inv_sqrt2
+                out[..., off : off + n_pairs] = bar
+                out[..., off + half : off + half + n_pairs] = bar
+            else:
+                end = off + 2 * n_pairs
+                even = gf[..., off:end:2]
+                odd = gf[..., off + 1 : end : 2]
+                bar = torch.hypot(even, odd) * inv_sqrt2
+                out[..., off:end:2] = bar
+                out[..., off + 1 : end : 2] = bar
     return out
 
 
@@ -1120,6 +1193,8 @@ def compute_weight_cs_precond(
     clamp_range: Tuple[float, float] = (0.25, 4.0),
     *,
     zero_inactive: bool = True,
+    active_pairs: Optional[int] = None,
+    rope_dim_offset: int = 0,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """``CS++`` zero-calibration weight-norm Cauchy-Schwarz preconditioning.
 
@@ -1172,19 +1247,37 @@ def compute_weight_cs_precond(
     # Align GQA head dimensions if w_k is (H_kv, D) and w_q is (H_q, D)
     if wk_norm.dim() == 2 and wq_norm.dim() == 2:
         h_kv, h_q = wk_norm.shape[0], wq_norm.shape[0]
+        if h_kv <= 0 or h_q <= 0:
+            raise ValueError(f"H_kv={h_kv} and H_q={h_q} must be > 0")
         if h_q != h_kv:
             if h_q % h_kv != 0:
                 raise ValueError(f"H_q={h_q} must be divisible by H_kv={h_kv}")
             g = h_q // h_kv
             wq_norm = torch.linalg.vector_norm(wq_norm.reshape(h_kv, g, D), dim=1) / math.sqrt(float(g))
     elif wk_norm.dim() == 1 and wq_norm.dim() == 2:
+        if wq_norm.shape[0] <= 0:
+            raise ValueError(f"H_q={wq_norm.shape[0]} must be > 0")
         wq_norm = torch.linalg.vector_norm(wq_norm, dim=0) / math.sqrt(float(wq_norm.shape[0]))
     elif wk_norm.dim() == 2 and wq_norm.dim() == 1:
+        if wk_norm.shape[0] <= 0:
+            raise ValueError(f"H_kv={wk_norm.shape[0]} must be > 0")
         wq_norm = wq_norm.unsqueeze(0).expand_as(wk_norm)
 
     rdim = D if rotary_dim is None else int(rotary_dim)
-    bar_gk = _rope_pair_rms_vec(wk_norm, rdim, is_neox_style=is_neox_style)
-    bar_gq = _rope_pair_rms_vec(wq_norm.to(bar_gk.device), rdim, is_neox_style=is_neox_style)
+    bar_gk = _rope_pair_rms_vec(
+        wk_norm,
+        rdim,
+        is_neox_style=is_neox_style,
+        active_pairs=active_pairs,
+        rope_dim_offset=rope_dim_offset,
+    )
+    bar_gq = _rope_pair_rms_vec(
+        wq_norm.to(bar_gk.device),
+        rdim,
+        is_neox_style=is_neox_style,
+        active_pairs=active_pairs,
+        rope_dim_offset=rope_dim_offset,
+    )
 
     lo, hi = float(clamp_range[0]), float(clamp_range[1])
     active_k = bar_gk > 1e-8
@@ -1315,19 +1408,29 @@ def rope_inv_freq(
     rotary_dim: int,
     base: float = 10000.0,
     device: Optional[torch.device] = None,
+    *,
+    dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
     """Standard RoPE angular frequencies ``omega_m = base^(-2m / rotary_dim)``, ``(rd//2,)``.
 
-    Computes the FP64 exponentiation on CPU before moving the FP32 result to ``device``
-    so accelerators without native FP64 (e.g. Intel Arc XPU) never raise.
+    Computes the FP64 exponentiation on CPU before moving to ``device`` so accelerators
+    without native FP64 (e.g. Intel Arc XPU) never raise. Pass ``dtype=torch.float64``
+    for long-context (``pos >= 2^20``) Dual-Band phase accuracy without FP32 truncation.
     """
     rd = int(rotary_dim)
     if rd < 0 or (rd % 2) != 0:
         raise ValueError(f"rotary_dim must be an even non-negative integer, got {rd}")
+    b_val = float(base)
+    if not math.isfinite(b_val) or b_val <= 0.0:
+        raise ValueError(f"RoPE base must be finite and > 0, got {base!r}")
+    out_dt = dtype
+    if device is not None and out_dt == torch.float64 and not _device_supports_fp64(device):
+        out_dt = torch.float32
     if rd == 0:
-        return torch.empty((0,), dtype=torch.float32, device=device)
+        return torch.empty((0,), dtype=out_dt, device=device)
     m = torch.arange(0, rd // 2, dtype=torch.float64, device="cpu")
-    omega = (float(base) ** (-2.0 * m / float(rd))).to(torch.float32)
+    omega64 = b_val ** (-2.0 * m / float(rd))
+    omega = omega64 if out_dt == torch.float64 else omega64.to(out_dt)
     return omega if device is None else omega.to(device=device)
 
 
@@ -1335,7 +1438,10 @@ def dirichlet_attenuation(
     omega: torch.Tensor, block_size: int = SUB_BLOCK
 ) -> torch.Tensor:
     """Exact Dirichlet kernel ``D_B(omega) = sin(B * omega / 2) / (B * sin(omega / 2))``."""
-    B = float(block_size)
+    bs = int(block_size)
+    if bs <= 0:
+        raise ValueError(f"block_size must be > 0, got {block_size!r}")
+    B = float(bs)
     orig_dev = omega.device
     w = (
         omega.to(torch.float64)
@@ -1394,7 +1500,10 @@ class DualBandCarrier:
     active_mask: torch.Tensor
     rotary_dim: int
     is_neox_style: bool = True
-    _dev_cache: Dict[str, Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = field(
+    _dev_cache: Dict[
+        Tuple[str, int, int],
+        Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+    ] = field(
         default_factory=dict, init=False, repr=False, compare=False
     )
 
@@ -1407,14 +1516,27 @@ class DualBandCarrier:
         """Per-head FP16 carrier storage: ``4 * M_fast`` bytes (<= 64 B for M_fast <= 16)."""
         return 4 * self.num_fast_pairs
 
+    def invalidate_device_cache(self) -> None:
+        """Drop all staged device copies (call after in-place ``c_fast``/``active_mask`` mutation)."""
+        self._dev_cache.clear()
+        if hasattr(self, "_mkv_any_active"):
+            try:
+                delattr(self, "_mkv_any_active")
+            except Exception:
+                pass
+
     def get_device_tensors(
         self, device: torch.device
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Return ``(c_fast_masked_f32, omega_angle, fast_pair_indices_i64, omega_cpu_f64)``
-        cached on ``device`` so CUDA graph capture executes zero CPU->GPU H2D copies.
+        cached on ``device`` (keyed on tensor ``_version`` so in-place updates never go stale)
+        so CUDA graph capture executes zero CPU->GPU H2D copies.
         """
         dev = torch.device(device)
-        key = _canon_device_key(dev)
+        cf_ver = int(getattr(self.c_fast, "_version", 0))
+        am_ver = int(getattr(self.active_mask, "_version", 0))
+        dev_str = _canon_device_key(dev)
+        key = (dev_str, cf_ver, am_ver)
         cached = self._dev_cache.get(key)
         if cached is not None:
             return cached
@@ -1424,15 +1546,23 @@ class DualBandCarrier:
         idx_dev = self.fast_pair_indices.to(device=dev, dtype=torch.int64).contiguous()
         if _device_supports_fp64(dev):
             omega_dev = self.omega_fast.to(device=dev, dtype=torch.float64).contiguous()
+            omega_cpu_f64 = (
+                self.omega_fast.detach().to(device="cpu", dtype=torch.float64).contiguous()
+                if not _is_graph_capturing(dev)
+                else torch.empty((0,), dtype=torch.float64, device="cpu")
+            )
         else:
             omega_dev = self.omega_fast.to(device=dev, dtype=torch.float32).contiguous()
-        omega_cpu_f64 = (
-            self.omega_fast.detach().to(device="cpu", dtype=torch.float64).contiguous()
-            if not _is_graph_capturing(dev)
-            else self.omega_fast
-        )
+            omega_cpu_f64 = (
+                self.omega_fast.detach().to(device="cpu", dtype=torch.float64).contiguous()
+                if self.omega_fast.device.type == "cpu" or not _is_graph_capturing(dev)
+                else torch.zeros(self.omega_fast.shape, dtype=torch.float64, device="cpu")
+            )
         entry = (cf_masked, omega_dev, idx_dev, omega_cpu_f64)
         if not _is_graph_capturing(dev):
+            # Evict any older version entries for the same device so memory stays O(1)
+            for old_k in [k for k in self._dev_cache if k[0] == dev_str]:
+                self._dev_cache.pop(old_k, None)
             self._dev_cache[key] = entry
         return entry
 
@@ -1509,8 +1639,8 @@ def estimate_fast_carrier_from_bias(
         rotary_dim, block_size=block_size, base=base,
         max_fast_pairs=max_fast_pairs, threshold=threshold, device=kb.device,
     )
-    omega_all = rope_inv_freq(rotary_dim, base=base, device=kb.device)
-    omega_fast = omega_all[idx] if idx.numel() > 0 else torch.empty((0,), device=kb.device)
+    omega_all = rope_inv_freq(rotary_dim, base=base, device=kb.device, dtype=torch.float64)
+    omega_fast = omega_all[idx] if idx.numel() > 0 else torch.empty((0,), dtype=omega_all.dtype, device=kb.device)
     if idx.numel() == 0:
         c_fast = torch.zeros((H, 0, 2), dtype=torch.float16, device=kb.device)
         active = torch.zeros((H,), dtype=torch.bool, device=kb.device)
@@ -1564,9 +1694,10 @@ def estimate_fast_carrier_from_block0(
         rd, block_size=block_size, base=base,
         max_fast_pairs=max_fast_pairs, threshold=threshold, device=dev,
     )
-    omega_all = rope_inv_freq(rd, base=base, device=dev)
-    omega_fast = omega_all[idx] if idx.numel() > 0 else torch.empty((0,), device=dev)
-    if idx.numel() == 0 or B0 == 0:
+    omega_all = rope_inv_freq(rd, base=base, device=dev, dtype=torch.float64)
+    omega_fast = omega_all[idx] if idx.numel() > 0 else torch.empty((0,), dtype=omega_all.dtype, device=dev)
+    sc_n = max(int(sink_count), 0)
+    if idx.numel() == 0 or B0 <= sc_n:
         return DualBandCarrier(
             c_fast=torch.zeros((H, idx.numel(), 2), dtype=torch.float16, device=dev),
             fast_pair_indices=idx,
@@ -1576,7 +1707,7 @@ def estimate_fast_carrier_from_block0(
             is_neox_style=bool(is_neox_style),
         )
 
-    start = min(max(int(sink_count), 0), max(B0 - 1, 0))
+    start = sc_n
     k_use = kf[start:]  # (N, H, D)
 
     re, im = _extract_rope_pairs(k_use, idx, rd, is_neox_style=is_neox_style)  # (N, H, M)
@@ -1743,25 +1874,33 @@ def phase_recurrence_carrier_logits(
     a_m = q_re * c_re + q_im * c_im        # (*lead, M)
     b_m = -q_re * c_im + q_im * c_re       # (*lead, M)
 
-    # Single trig initialization at t_0 + single step constants (cos_w, sin_w)
-    if _device_supports_fp64(dev):
+    # Single trig initialization at t_0 + single step constants (cos_w, sin_w),
+    # re-anchored in FP64 every 64 steps so long tiles stay drift-free at pos >= 2^20.
+    _REANCHOR = 64
+    use_dev_f64 = _device_supports_fp64(dev)
+    if use_dev_f64:
         omega = omega_dev
-        theta0 = float(start_pos) * omega
-        u = torch.cos(theta0).to(torch.float32)  # (M,)
-        v = torch.sin(theta0).to(torch.float32)  # (M,)
         cos_w = torch.cos(omega).to(torch.float32)
         sin_w = torch.sin(omega).to(torch.float32)
     else:
-        theta0_cpu = float(start_pos) * omega_cpu_f64
-        u = torch.cos(theta0_cpu).to(torch.float32).to(dev)
-        v = torch.sin(theta0_cpu).to(torch.float32).to(dev)
         cos_w = torch.cos(omega_cpu_f64).to(torch.float32).to(dev)
         sin_w = torch.sin(omega_cpu_f64).to(torch.float32).to(dev)
 
-    # Build (tile_len, M) phase table via pure 2-FMA unit-circle recurrence (0 trig calls!)
     u_steps = torch.empty((tile_len, M), dtype=torch.float32, device=dev)
     v_steps = torch.empty((tile_len, M), dtype=torch.float32, device=dev)
+    u = torch.empty((M,), dtype=torch.float32, device=dev)
+    v = torch.empty((M,), dtype=torch.float32, device=dev)
     for t in range(tile_len):
+        if (t % _REANCHOR) == 0:
+            pos_t = float(start_pos + t)
+            if use_dev_f64:
+                th = pos_t * omega
+                u = torch.cos(th).to(torch.float32)
+                v = torch.sin(th).to(torch.float32)
+            else:
+                th_cpu = pos_t * omega_cpu_f64
+                u = torch.cos(th_cpu).to(torch.float32).to(dev)
+                v = torch.sin(th_cpu).to(torch.float32).to(dev)
         u_steps[t] = u
         v_steps[t] = v
         u_next = u * cos_w - v * sin_w
@@ -2959,11 +3098,15 @@ def compute_weight_gram_precond(
         else:
             raise ValueError(f"q_norm_w must be 1D or 2D, got {tuple(gn.shape)}")
     # Head-space Gram M_q = (1 / (G * d_in)) * sum_g W_{Q,g} W_{Q,g}^T  [D, D]
+    eps_val = float(eps)
+    if not math.isfinite(eps_val) or eps_val < 0.0:
+        raise ValueError(f"eps must be finite and >= 0, got {eps!r}")
+    eps_safe = max(eps_val, 1e-12)
     gram = torch.einsum("gdi,gei->de", wf, wf) / float(max(1, G * d_in))
     gram = 0.5 * (gram + gram.T)
     eye = torch.eye(D, device=gram.device, dtype=torch.float32)
-    evals, evecs = torch.linalg.eigh(gram + float(eps) * eye)
-    evals = evals.clamp_min(float(eps))
+    evals, evecs = torch.linalg.eigh(gram + eps_safe * eye)
+    evals = evals.clamp_min(eps_safe)
     sqrt_e = torch.sqrt(evals)
     inv_sqrt_e = 1.0 / sqrt_e
     P = (evecs * sqrt_e.unsqueeze(0)) @ evecs.T
@@ -3010,12 +3153,15 @@ def encode_kv_kashin_2b(
     *,
     seed: int = 1337,
     j_frames: int = 2,
+    is_key: bool = True,
 ) -> KVKashinEncoding:
     """Codebook-free ``KV-Kashin`` ``J``-frame orthogonal sign-frame 2-bit key codec.
 
     Uses ``J=2`` independent randomized orthogonal frames ``H_0, H_1`` (1 sign bit/coord
     per frame = 2 bits/coord total, zero LUT/codebook) with greedy residual projection:
       ``b_j = sign(r_j @ H_j)``, ``s_j = mean(|r_j @ H_j|)``, ``r_{j+1} = r_j - s_j b_j @ H_j^T``.
+    When ``is_key=True``, applies Prop. 1 Proj-Exact scale restoration on the final frame
+    so ``E[<q, k_hat><q, k>] / E[<q, k>^2] == 1`` (eliminating the -13.2% OLS shrinkage bias).
     """
     if k.dim() != 3:
         raise ValueError(f"expected k of shape (T, H, D), got {tuple(k.shape)}")
@@ -3023,23 +3169,41 @@ def encode_kv_kashin_2b(
     if j_frames < 1:
         raise ValueError(f"j_frames must be >= 1, got {j_frames}")
     dev = k.device
-    res = torch.nan_to_num(k.detach().float(), nan=0.0, posinf=_SCALE_CLAMP, neginf=-_SCALE_CLAMP)
+    k0 = torch.nan_to_num(k.detach().float(), nan=0.0, posinf=_SCALE_CLAMP, neginf=-_SCALE_CLAMP)
+    res = k0.clone()
+    accum = torch.zeros_like(k0)
     bits_list: List[torch.Tensor] = []
     scales_list: List[torch.Tensor] = []
-    for j in range(int(j_frames)):
+    n_frames = int(j_frames)
+    for j in range(n_frames):
         H_j = build_rotation(D, seed=int(seed) + 997 * j, device=dev)
         y = torch.matmul(res, H_j)  # (T, H, D)
         sgn = torch.where(y >= 0.0, 1.0, -1.0)
-        sc = (y.abs().mean(dim=-1)).clamp(0.0, _SCALE_CLAMP).to(torch.float16)
+        sc_ols = y.abs().mean(dim=-1)
+        if is_key and j == n_frames - 1:
+            # Final-frame Proj-Exact restoration:
+            # s_{J-1} = (||k0||^2 - <k0, accum>) / <k0 @ H_j, sgn>, clamped to [0, 2*s_ols]
+            k0_rot = torch.matmul(k0, H_j)
+            denom = (k0_rot * sgn).sum(dim=-1)
+            numer = (k0 * (k0 - accum)).sum(dim=-1)
+            safe_den = torch.where(denom > 1e-12, denom, torch.ones_like(denom))
+            sc_pe = torch.where(denom > 1e-12, numer / safe_den, sc_ols)
+            sc_f = sc_pe.clamp(min=0.0)
+            sc_f = torch.minimum(sc_f, 2.0 * sc_ols)
+        else:
+            sc_f = sc_ols
+        sc = sc_f.clamp(0.0, _SCALE_CLAMP).to(torch.float16)
         bits_list.append(_pack_sign_bits_u8(sgn))
         scales_list.append(sc)
-        res = res - torch.matmul(sgn * sc.float().unsqueeze(-1), H_j.T)
+        delta = torch.matmul(sgn * sc.float().unsqueeze(-1), H_j.T)
+        accum = accum + delta
+        res = res - delta
     return KVKashinEncoding(
         frame_bits=torch.stack(bits_list, dim=0).contiguous(),
         frame_scales=torch.stack(scales_list, dim=0).contiguous(),
         head_dim=D,
         seed=int(seed),
-        j_frames=int(j_frames),
+        j_frames=n_frames,
     )
 
 
@@ -3066,14 +3230,24 @@ class DynamicOutlierSinkEntry:
 
     bitmask: int            # 16-bit mask of promoted offsets within the page (for P<=16; int mask for P<=64)
     offsets: List[int]      # sorted promoted token offsets within the page
-    k_exact: torch.Tensor   # (M, H, D) bf16 or fp8
-    v_exact: torch.Tensor   # (M, H, D) bf16 or fp8
+    k_exact: torch.Tensor   # (M, H, D) bf16 or scaled fp8
+    v_exact: torch.Tensor   # (M, H, D) bf16 or scaled fp8
     dtype_name: str = "bf16"
+    k_scale: Optional[torch.Tensor] = None  # (M, H, 1) float32 scale when store_dtype=="fp8"
+    v_scale: Optional[torch.Tensor] = None  # (M, H, 1) float32 scale when store_dtype=="fp8"
 
     @property
     def nbytes(self) -> int:
-        return 2 + int(self.k_exact.numel() * self.k_exact.element_size()) + int(
-            self.v_exact.numel() * self.v_exact.element_size()
+        extra = 0
+        if self.k_scale is not None:
+            extra += int(self.k_scale.numel() * self.k_scale.element_size())
+        if self.v_scale is not None:
+            extra += int(self.v_scale.numel() * self.v_scale.element_size())
+        return (
+            2
+            + int(self.k_exact.numel() * self.k_exact.element_size())
+            + int(self.v_exact.numel() * self.v_exact.element_size())
+            + extra
         )
 
 
@@ -3081,9 +3255,10 @@ class DynamicOutlierSinkSideband:
     """ManifoldKV v5 Dynamic Mid-Sequence Outlier & Delimiter Sink Sideband.
 
     Beyond fixed tokens ``0..3``, promotes mid-sequence high-norm outlier tokens
-    (``||k_t|| > norm_mult * median(||k||)``, default ``3.5x``) and structural
-    delimiter tokens (e.g. ``<|im_start|>``, ``</think>``, tool tags) per page into
-    an exact BF16/FP8 sparse sideband indexed by a per-page 16-bit promotion bitmask.
+    (``max_h(||k_{t,h}|| / median_h(||k||)) > norm_mult``, default ``3.5x``) and
+    structural delimiter tokens (e.g. ``<|im_start|>``, ``</think>``, tool tags)
+    per page into an exact BF16 or dynamically-scaled FP8 sparse sideband indexed
+    by a per-page 16-bit promotion bitmask.
     """
 
     def __init__(
@@ -3102,11 +3277,15 @@ class DynamicOutlierSinkSideband:
         self.max_promoted_per_page = max(1, int(max_promoted_per_page))
         self._entries: Dict[int, DynamicOutlierSinkEntry] = {}
 
-    def _cast_store(self, x: torch.Tensor) -> torch.Tensor:
-        xf = torch.nan_to_num(x.detach(), nan=0.0, posinf=65504.0, neginf=-65504.0)
+    def _cast_store(self, x: torch.Tensor) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        xf = torch.nan_to_num(x.detach().float(), nan=0.0, posinf=1e30, neginf=-1e30)
         if self.store_dtype == "fp8" and hasattr(torch, "float8_e4m3fn"):
-            return xf.float().clamp(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous()
-        return xf.to(torch.bfloat16).contiguous()
+            # Per-token/per-head dynamic FP8 scale so outliers > 448 (e.g. 2000..10000) never clip!
+            amax = xf.abs().amax(dim=-1, keepdim=True)
+            scale = (amax / 448.0).clamp_min(1e-30)
+            q_fp8 = (xf / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous()
+            return q_fp8, scale.contiguous()
+        return xf.clamp(-65504.0, 65504.0).to(torch.bfloat16).contiguous(), None
 
     def promote_page(
         self,
@@ -3121,9 +3300,18 @@ class DynamicOutlierSinkSideband:
         P = int(k_page.shape[0])
         if P <= 0:
             return 0
-        norms = torch.nan_to_num(k_page.detach().float(), nan=0.0, posinf=0.0, neginf=0.0).norm(dim=-1).mean(dim=-1)
-        med = float(norms.median().item()) if P > 0 else 0.0
-        thresh = self.norm_mult * max(med, 1e-6)
+        # Per-head norms (P, H); exclude sinks 0..3 when computing median so sinks never skew threshold
+        norms_ph = torch.linalg.vector_norm(
+            torch.nan_to_num(k_page.detach().float(), nan=0.0, posinf=0.0, neginf=0.0), dim=-1
+        )  # (P, H)
+        non_sink_offs = [off for off in range(P) if int(page_start_pos) + off >= 4]
+        if non_sink_offs:
+            ns_idx = torch.tensor(non_sink_offs, device=norms_ph.device, dtype=torch.int64)
+            med_h = norms_ph.index_select(0, ns_idx).median(dim=0, keepdim=True).values.clamp_min(1e-6)
+        else:
+            med_h = norms_ph.median(dim=0, keepdim=True).values.clamp_min(1e-6)
+        # Promote on per-head max ratio so a single-head 20x outlier is never diluted by H
+        ratios = (norms_ph / med_h).amax(dim=-1)  # (P,)
         scored: List[Tuple[float, int]] = []
         for off in range(P):
             abs_pos = int(page_start_pos) + off
@@ -3134,11 +3322,11 @@ class DynamicOutlierSinkSideband:
                 and off < len(token_ids)
                 and int(token_ids[off]) in self.delimiter_token_ids
             )
-            n_val = float(norms[off].item())
+            r_val = float(ratios[off].item())
             if is_delim:
                 scored.append((float("inf"), off))
-            elif n_val > thresh:
-                scored.append((n_val, off))
+            elif r_val > self.norm_mult:
+                scored.append((r_val, off))
         if not scored:
             self._entries.pop(int(page_id), None)
             return 0
@@ -3148,12 +3336,16 @@ class DynamicOutlierSinkSideband:
         for off in chosen:
             bitmask |= 1 << off
         idx_t = torch.tensor(chosen, device=k_page.device, dtype=torch.int64)
+        k_q, k_sc = self._cast_store(k_page.index_select(0, idx_t))
+        v_q, v_sc = self._cast_store(v_page.index_select(0, idx_t))
         self._entries[int(page_id)] = DynamicOutlierSinkEntry(
             bitmask=bitmask,
             offsets=chosen,
-            k_exact=self._cast_store(k_page.index_select(0, idx_t)),
-            v_exact=self._cast_store(v_page.index_select(0, idx_t)),
+            k_exact=k_q,
+            v_exact=v_q,
             dtype_name=self.store_dtype,
+            k_scale=k_sc,
+            v_scale=v_sc,
         )
         return bitmask
 
@@ -3178,8 +3370,14 @@ class DynamicOutlierSinkSideband:
             return k_out, v_out
         src_idx = torch.tensor([i for i, _ in valid_pairs], device=ent.k_exact.device, dtype=torch.int64)
         dst_idx = torch.tensor([off for _, off in valid_pairs], device=k_out.device, dtype=torch.int64)
-        k_out.index_copy_(0, dst_idx, ent.k_exact.index_select(0, src_idx).to(device=k_out.device, dtype=k_out.dtype))
-        v_out.index_copy_(0, dst_idx, ent.v_exact.index_select(0, src_idx).to(device=v_out.device, dtype=v_out.dtype))
+        k_vals = ent.k_exact.index_select(0, src_idx).float()
+        v_vals = ent.v_exact.index_select(0, src_idx).float()
+        if ent.k_scale is not None:
+            k_vals = k_vals * ent.k_scale.index_select(0, src_idx).float()
+        if ent.v_scale is not None:
+            v_vals = v_vals * ent.v_scale.index_select(0, src_idx).float()
+        k_out.index_copy_(0, dst_idx, k_vals.to(device=k_out.device, dtype=k_out.dtype))
+        v_out.index_copy_(0, dst_idx, v_vals.to(device=v_out.device, dtype=v_out.dtype))
         return k_out, v_out
 
     def physical_bytes(self) -> int:
@@ -3193,7 +3391,8 @@ class CompactGDNRank1Tuple:
     k_t: torch.Tensor         # (..., H, D_k) float32
     v_delta: torch.Tensor     # (..., H, D_v) float32  (= beta_t * (v_t - S_{t-1}^T k_t))
     alpha_t: torch.Tensor     # (..., H, 1) float32    (decay scalar)
-    snapshot: Optional[torch.Tensor] = None  # fallback exact state when |alpha_t| < eps
+    snapshot: Optional[torch.Tensor] = None  # fallback exact state when |alpha_t| < eps or cond > limit
+    prev_cum_inv_alpha: float = 1.0
 
     @property
     def floats_per_head(self) -> int:
@@ -3206,11 +3405,14 @@ class CompactGDNRollbackLog:
     Forward step: ``S_t = alpha_t * S_{t-1} + outer(k_t, v_delta)`` where
     ``v_delta = beta_t * (v_t - S_{t-1}^T k_t)``.
     Reverse step: ``S_{t-1} = (S_t - outer(k_t, v_delta)) / alpha_t`` (or restores the
-    fallback snapshot when ``min(|alpha_t|) < min_alpha`` to guarantee zero NaN/Inf).
+    fallback snapshot when ``|alpha_t| < min_alpha``, ``alpha_t`` is non-finite, or the
+    cumulative inverse-decay amplification ``prod(1 / |alpha_j|)`` exceeds ``cond_limit``).
     """
 
-    def __init__(self, *, min_alpha: float = 1e-4) -> None:
+    def __init__(self, *, min_alpha: float = 1e-4, cond_limit: Optional[float] = None) -> None:
         self.min_alpha = float(min_alpha)
+        self._cond_limit_override = None if cond_limit is None else float(cond_limit)
+        self._cum_inv_alpha: float = 1.0
         self._tuples: List[CompactGDNRank1Tuple] = []
 
     def __len__(self) -> int:
@@ -3230,22 +3432,49 @@ class CompactGDNRollbackLog:
         vf = v_t.float()
         af = alpha_t.float()
         bf = beta_t.float()
-        while af.dim() < sf.dim() - 1:
+        # Explicit broadcast alignment for arbitrary leading batch dims (#280 P1-1)
+        if af.shape == sf.shape[:-2]:
             af = af.unsqueeze(-1)
-        while bf.dim() < vf.dim():
+        else:
+            while af.dim() < sf.dim() - 1:
+                af = af.unsqueeze(-1)
+        if bf.shape == vf.shape[:-1]:
             bf = bf.unsqueeze(-1)
+        else:
+            while bf.dim() < vf.dim():
+                bf = bf.unsqueeze(-1)
+        singular = bool(((~torch.isfinite(af)) | (af.abs() < self.min_alpha)).any().item())
+        af_safe = torch.where(torch.isfinite(af), af, torch.zeros_like(af))
+        bf_safe = torch.where(torch.isfinite(bf), bf, torch.zeros_like(bf))
         # Prediction S_{t-1}^T k_t -> (..., H, D_v)
         pred = torch.einsum("...hkv,...hk->...hv", sf, kf)
-        v_delta = bf * (vf - pred)
+        v_delta = bf_safe * (vf - pred)
         outer = torch.einsum("...hk,...hv->...hkv", kf, v_delta)
-        s_next = af.unsqueeze(-1) * sf + outer
-        singular = bool((af.abs() < self.min_alpha).any().item())
+        s_next = af_safe.unsqueeze(-1) * sf + outer
+        cond_lim = (
+            self._cond_limit_override
+            if self._cond_limit_override is not None
+            else (16.0 if state.dtype in (torch.bfloat16, torch.float16) else 1e3)
+        )
+        prev_cum = self._cum_inv_alpha
+        need_snap = singular
+        if not singular:
+            min_abs_a = max(float(af.abs().min().item()), 1e-12)
+            next_cum = prev_cum * (1.0 / min_abs_a)
+            if not math.isfinite(next_cum) or next_cum > cond_lim:
+                need_snap = True
+                self._cum_inv_alpha = 1.0
+            else:
+                self._cum_inv_alpha = next_cum
+        else:
+            self._cum_inv_alpha = 1.0
         self._tuples.append(
             CompactGDNRank1Tuple(
                 k_t=kf.detach().clone(),
                 v_delta=v_delta.detach().clone(),
                 alpha_t=af.detach().clone(),
-                snapshot=sf.detach().clone() if singular else None,
+                snapshot=sf.detach().clone() if need_snap else None,
+                prev_cum_inv_alpha=prev_cum,
             )
         )
         return s_next.to(state.dtype)
@@ -3256,6 +3485,7 @@ class CompactGDNRollbackLog:
         sf = state.float()
         for _ in range(n):
             tup = self._tuples.pop()
+            self._cum_inv_alpha = tup.prev_cum_inv_alpha
             if tup.snapshot is not None:
                 sf = tup.snapshot.to(device=sf.device, dtype=torch.float32).clone()
             else:
@@ -3265,3 +3495,4 @@ class CompactGDNRollbackLog:
 
     def clear(self) -> None:
         self._tuples.clear()
+        self._cum_inv_alpha = 1.0

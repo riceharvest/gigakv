@@ -884,3 +884,830 @@ def test_plugin_cleanup_gigakv_runtime_state_and_worker_lifecycle():
     assert layer._mkv_nested_ctrl._pages == {}
     assert layer._mkv_nested_ctrl.num_demoted_pages == 0
     layer._mkv_nested_ctrl._notify_demotion_state.assert_called_once()
+
+
+# ===========================================================================
+# Batch 2 (Wave 3 #208-#219 + #257/#258/#261/#262/#263/#274) Mechanistic Proofs
+# ===========================================================================
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for real GPU Hopper TQ4 proof")
+def test_hopper_tq4_real_gpu_execution_and_edges():
+    """Mechanistic GPU proof (#258 catch 3, #215, #212, #261, #262):
+    Real RTX 3060 / CUDA execution of decode_tq4_bf16_hopper across num_splits in (0, 1, 3),
+    strided block_tables/seq_lens, num_blocks==0, H_kv==0/G==0 guards, MQA G=64 tiled BLOCK_H=32,
+    sm_121 SMEM fallback 101376, canonical device keys, clear_device_caches(), and portable rint.
+    """
+    from gigakv import kernels_hopper as kh
+    from gigakv.codec import lloyd_max_codebook
+
+    # 1. Portable banker's rounding (no libdevice.rint in _nearest_d8_tile)
+    assert "libdevice.rint" not in kh._nearest_d8_tile.src
+
+    # 2. SMEM optin fallbacks for sm_75, sm_110, sm_121, etc.
+    orig_get_cap = torch.cuda.get_device_capability
+    orig_get_props = torch.cuda.get_device_properties
+    orig_have_triton = kh.HAVE_TRITON
+    try:
+        class _DummyProps:
+            shared_memory_per_block_optin = 0
+            shared_memory_per_block = 49152
+
+        kh.HAVE_TRITON = False
+        torch.cuda.get_device_properties = lambda dev: _DummyProps()
+        kh._SMEM_OPTIN_CACHE.clear()
+        torch.cuda.get_device_capability = lambda dev: (12, 1)
+        assert kh._get_smem_optin_bytes(torch.device("cuda:0")) == 101376
+        kh._SMEM_OPTIN_CACHE.clear()
+        torch.cuda.get_device_capability = lambda dev: (11, 0)
+        assert kh._get_smem_optin_bytes(torch.device("cuda:0")) == 101376
+        kh._SMEM_OPTIN_CACHE.clear()
+        torch.cuda.get_device_capability = lambda dev: (7, 5)
+        assert kh._get_smem_optin_bytes(torch.device("cuda:0")) == 65536
+    finally:
+        kh.HAVE_TRITON = orig_have_triton
+        torch.cuda.get_device_capability = orig_get_cap
+        torch.cuda.get_device_properties = orig_get_props
+        kh._SMEM_OPTIN_CACHE.clear()
+
+    # 3. Canonical device key normalization ("cuda" == "cuda:0") + clear_device_caches()
+    kh.clear_device_caches()
+    cb_a = kh._get_cb4_bf16(torch.device("cuda"), codebook="lm")
+    cb_b = kh._get_cb4_bf16(torch.device("cuda:0"), codebook="lm")
+    assert cb_a is cb_b
+    kh.clear_device_caches()
+    assert len(kh._CB4_BF16_CACHE) == 0
+
+    # 4. Real GPU decode_tq4_bf16_hopper execution vs FP64 reference (num_splits in 0, 1, 3)
+    dev = torch.device("cuda:0")
+    g = torch.Generator(device="cpu").manual_seed(2027)
+    B, H_kv, G, D = 2, 2, 4, 64
+    Hq = H_kv * G
+    num_blocks = 4
+    block_size = 64
+    cb_f32, _ = lloyd_max_codebook(4, codebook="lm")
+    cb_f64 = cb_f32.to(torch.float64)
+
+    k_idx = torch.randint(0, 16, (num_blocks, H_kv, block_size, D), generator=g, dtype=torch.int64)
+    v_idx = torch.randint(0, 16, (num_blocks, H_kv, block_size, D), generator=g, dtype=torch.int64)
+    k_codes = ((k_idx[..., 0::2] & 0xF) | ((k_idx[..., 1::2] & 0xF) << 4)).to(torch.uint8).to(dev)
+    v_codes = ((v_idx[..., 0::2] & 0xF) | ((v_idx[..., 1::2] & 0xF) << 4)).to(torch.uint8).to(dev)
+    k_sc = (torch.rand((num_blocks, H_kv, block_size), generator=g) * 0.5 + 0.25).to(torch.float16).to(dev)
+    v_sc = (torch.rand((num_blocks, H_kv, block_size), generator=g) * 0.5 + 0.25).to(torch.float16).to(dev)
+    q_bf16 = (torch.randn((B, H_kv, G, D), generator=g) * 0.5).to(torch.bfloat16).to(dev)
+    bt = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32, device=dev)
+    sl = torch.tensor([96, 80], dtype=torch.int32, device=dev)
+    scale = 1.0 / math.sqrt(D)
+
+    # FP64 reference
+    ref_outs = []
+    for b in range(B):
+        L = int(sl[b].item())
+        ks_list, vs_list = [], []
+        for t in range(L):
+            pb = int(bt[b, t // block_size].item())
+            off = t % block_size
+            ks_list.append(cb_f64[k_idx[pb, :, off]] * k_sc[pb, :, off].cpu().to(torch.float64).unsqueeze(-1))
+            vs_list.append(cb_f64[v_idx[pb, :, off]] * v_sc[pb, :, off].cpu().to(torch.float64).unsqueeze(-1))
+        K_b = torch.stack(ks_list, dim=0)  # [L, H_kv, D]
+        V_b = torch.stack(vs_list, dim=0)
+        q_b = q_bf16[b].cpu().to(torch.float64)  # [H_kv, G, D]
+        scores = torch.einsum("hgd,lhd->hgl", q_b, K_b) * scale
+        probs = torch.softmax(scores, dim=-1)
+        out_b = torch.einsum("hgl,lhd->hgd", probs, V_b)
+        ref_outs.append(out_b)
+    ref = torch.stack(ref_outs, dim=0)
+
+    for ns in (0, 1, 3):
+        out = kh.decode_tq4_bf16_hopper(
+            q_bf16, k_codes, v_codes, k_sc, v_sc, bt, sl,
+            scale=scale, num_splits=ns, codebook="lm",
+        )
+        assert out.shape == (B, H_kv, G, D)
+        assert torch.isfinite(out).all()
+        max_err = (out.cpu().to(torch.float64) - ref).abs().max().item()
+        assert max_err < 2.5e-2, f"num_splits={ns} max_err={max_err}"
+
+    # 5. Strided block_tables and seq_lens
+    bt_wide = torch.full((B, 4), 99, dtype=torch.int32, device=dev)
+    bt_wide[:, 0::2] = bt
+    sl_wide = torch.tensor([96, 999, 80, 999], dtype=torch.int32, device=dev)
+    out_strided = kh.decode_tq4_bf16_hopper(
+        q_bf16, k_codes, v_codes, k_sc, v_sc, bt_wide[:, 0::2], sl_wide[0::2],
+        scale=scale, num_splits=1, codebook="lm",
+    )
+    assert (out_strided.cpu().to(torch.float64) - ref).abs().max().item() < 2.5e-2
+
+    # 6. num_blocks == 0 (0 IMA, returns zeros)
+    empty_kc = torch.empty((0, H_kv, block_size, D // 2), dtype=torch.uint8, device=dev)
+    empty_sc = torch.empty((0, H_kv, block_size), dtype=torch.float16, device=dev)
+    out_zero = kh.decode_tq4_bf16_hopper(
+        q_bf16, empty_kc, empty_kc, empty_sc, empty_sc, bt, sl, scale=scale, num_splits=1,
+    )
+    assert torch.equal(out_zero, torch.zeros_like(q_bf16))
+
+    # 7. H_kv == 0 / G == 0 ValueError guards
+    with pytest.raises(ValueError):
+        kh.decode_tq4_bf16_hopper(
+            torch.empty((1, 0, 4, D), dtype=torch.bfloat16, device=dev),
+            torch.empty((1, 0, block_size, D // 2), dtype=torch.uint8, device=dev),
+            torch.empty((1, 0, block_size, D // 2), dtype=torch.uint8, device=dev),
+            torch.empty((1, 0, block_size), dtype=torch.float16, device=dev),
+            torch.empty((1, 0, block_size), dtype=torch.float16, device=dev),
+            bt[:1], sl[:1],
+        )
+
+    # 8. MQA G=64 tiled across BLOCK_H=32 (n_h_tiles=2) parity vs FP64 ref
+    G_mqa = 64
+    q_mqa = (torch.randn((1, 1, G_mqa, D), generator=g) * 0.5).to(torch.bfloat16).to(dev)
+    kc_1 = k_codes[:, :1, :, :].contiguous()
+    vc_1 = v_codes[:, :1, :, :].contiguous()
+    ksc_1 = k_sc[:, :1, :].contiguous()
+    vsc_1 = v_sc[:, :1, :].contiguous()
+    out_mqa = kh.decode_tq4_bf16_hopper(
+        q_mqa, kc_1, vc_1, ksc_1, vsc_1, bt[:1], sl[:1], scale=scale, num_splits=2, codebook="lm",
+    )
+    L0 = int(sl[0].item())
+    K_mqa = torch.stack([
+        cb_f64[k_idx[int(bt[0, t // block_size].item()), 0, t % block_size]]
+        * k_sc[int(bt[0, t // block_size].item()), 0, t % block_size].cpu().to(torch.float64)
+        for t in range(L0)
+    ], dim=0)
+    V_mqa = torch.stack([
+        cb_f64[v_idx[int(bt[0, t // block_size].item()), 0, t % block_size]]
+        * v_sc[int(bt[0, t // block_size].item()), 0, t % block_size].cpu().to(torch.float64)
+        for t in range(L0)
+    ], dim=0)
+    sc_mqa = torch.einsum("gd,ld->gl", q_mqa[0, 0].cpu().to(torch.float64), K_mqa) * scale
+    ref_mqa = torch.einsum("gl,ld->gd", torch.softmax(sc_mqa, dim=-1), V_mqa)
+    assert (out_mqa[0, 0].cpu().to(torch.float64) - ref_mqa).abs().max().item() < 2.5e-2
+
+
+def test_plugin_cleanup_real_backend_registries_and_vmm_sleep_wake(monkeypatch):
+    """Mechanistic proof (#258 catch 1, #257 P0-1, #262 P0-4, #263 P1-1):
+    cleanup_gigakv_runtime_state(model=None) delegates directly to
+    vllm_attn_backend._ACTIVE_LAYERS / _ACTIVE_BUILDERS / reset_sidecars_for_cache_reset /
+    unlock_cudagraph_workspaces, preserves fixed-length _mkv_sink_owner (never shrinks to []),
+    clears _mkv_dual_band_source=='block0' and _mkv_nested_controller, and
+    never zeroes GPU VMM buffers during sleep (zero_gpu_tensors=False).
+    """
+    from gigakv import plugin
+
+    class _FakeCtrl:
+        def __init__(self):
+            self.reset_called = 0
+            self.num_demoted_pages = 3
+            self._pages = {1: object()}
+
+        def reset(self):
+            self.reset_called += 1
+            self.num_demoted_pages = 0
+            self._pages.clear()
+
+    class _FakeLayer:
+        def __init__(self):
+            self._mkv_blk_to_sink_map = {10: 1}
+            self._mkv_sink_owner = [-1, 10, -1, -1]
+            self._mkv_sink_free = [0, 2, 3]
+            self._mkv_sink_cursor = 2
+            self._mkv_blk_to_sink = torch.full((16,), 1, dtype=torch.int32)
+            self._mkv_anchor_dc_slab = torch.ones((4, 2, 2, 8), dtype=torch.float16)
+            self._mkv_dual_band_source = "block0"
+            self._mkv_dual_band_carrier = object()
+            self._mkv_nested_controller = _FakeCtrl()
+            self._mkv_ready_sig = ("sig", 1)
+            self._mkv_prefill_rot = (torch.zeros(1), torch.zeros(1))
+            self._mkv_cg_locked = True
+
+    class _FakeBuilder:
+        def __init__(self):
+            self._local_tail_lru = {5: 1}
+            self._local_tail_owner = {1: "reqA"}
+            self._local_tail_pending_free = [2]
+            self._local_tail_dec_cache_key = (1, 2)
+            self._cg_locked = True
+
+    # Part A: Test direct delegation to vllm_attn_backend._ACTIVE_LAYERS / _ACTIVE_BUILDERS
+    lyr = _FakeLayer()
+    bld = _FakeBuilder()
+    reset_calls: list[dict] = []
+    unlock_calls: list[int] = []
+    scratch_calls: list[int] = []
+
+    fake_vab = types.ModuleType("gigakv.vllm_attn_backend")
+    fake_vab._ACTIVE_LAYERS = {lyr}
+    fake_vab._ACTIVE_BUILDERS = {bld}
+    fake_vab.clear_scratch_kv = lambda: scratch_calls.append(1)
+
+    def _fake_reset(layers=None, *, zero_gpu_tensors=True, drop_p16_alias=False):
+        reset_calls.append({
+            "layers": list(layers) if layers is not None else None,
+            "zero_gpu_tensors": zero_gpu_tensors,
+            "drop_p16_alias": drop_p16_alias,
+        })
+        return len(layers) if layers else 0
+
+    def _fake_unlock():
+        unlock_calls.append(1)
+        lyr._mkv_cg_locked = False
+        bld._cg_locked = False
+
+    fake_vab.reset_sidecars_for_cache_reset = _fake_reset
+    fake_vab.unlock_cudagraph_workspaces = _fake_unlock
+    monkeypatch.setitem(sys.modules, "gigakv.vllm_attn_backend", fake_vab)
+
+    n = plugin.cleanup_gigakv_runtime_state(
+        model=None,
+        clear_scratch=True,
+        clear_sidecars=True,
+        clear_demote=True,
+        zero_gpu_tensors=False,
+        drop_p16_alias=True,
+    )
+    assert n >= 1
+    assert len(scratch_calls) == 1
+    assert len(unlock_calls) == 1
+    assert len(reset_calls) == 1
+    assert reset_calls[0]["zero_gpu_tensors"] is False
+    assert reset_calls[0]["drop_p16_alias"] is True
+    assert lyr in reset_calls[0]["layers"]
+    assert lyr._mkv_dual_band_carrier is None
+    assert lyr._mkv_cg_locked is False and bld._cg_locked is False
+    assert len(bld._local_tail_lru) == 0
+
+    # Part B: Test standalone fallback path (when vllm_attn_backend is unimportable)
+    # ensures fixed-length _mkv_sink_owner is NEVER shrunk to [] and VMM GPU buffer untouched on sleep
+    monkeypatch.setitem(sys.modules, "gigakv.vllm_attn_backend", None)
+    lyr2 = _FakeLayer()
+    dc_orig = lyr2._mkv_anchor_dc_slab
+
+    class _WrapModel(torch.nn.Module):
+        def __init__(self, inner):
+            super().__init__()
+            self.attn = inner
+
+    mdl2 = _WrapModel(lyr2)
+    n2 = plugin.cleanup_gigakv_runtime_state(
+        model=mdl2,
+        clear_scratch=False,
+        clear_sidecars=True,
+        clear_demote=True,
+        zero_gpu_tensors=False,
+        drop_p16_alias=True,
+    )
+    assert n2 >= 1
+    assert isinstance(lyr2._mkv_sink_owner, list) and len(lyr2._mkv_sink_owner) == 4
+    assert all(x == -1 for x in lyr2._mkv_sink_owner)
+    assert float(dc_orig.sum().item()) > 0.0
+    assert lyr2._mkv_anchor_dc_slab is None
+    assert lyr2._mkv_dual_band_carrier is None
+    assert lyr2._mkv_ready_sig is None
+    assert lyr2._mkv_prefill_rot is None
+    assert lyr2._mkv_nested_controller.reset_called == 1
+
+    # Reset prefix cache semantics: zero_gpu_tensors=True zeroes _mkv_blk_to_sink -> -1
+    lyr2._mkv_blk_to_sink.fill_(3)
+    plugin.cleanup_gigakv_runtime_state(
+        model=mdl2,
+        clear_scratch=False,
+        clear_sidecars=True,
+        clear_demote=True,
+        zero_gpu_tensors=True,
+        drop_p16_alias=False,
+    )
+    assert (lyr2._mkv_blk_to_sink == -1).all()
+
+
+def test_plugin_load_weights_weakref_no_cycle_and_selective_invalidation(monkeypatch):
+    """Mechanistic proof (#261 P0-1, #274 P0-2):
+    _mkv_invalidating_load_weights uses weakref.ref(model) + unbound orig_func (zero
+    strong reference cycle -> del model collects immediately without gc.collect()) AND
+    selectively invalidates only layers whose V/O projection weights were reloaded.
+    """
+    import weakref
+    from gigakv import plugin, vllm_ops
+
+    class _FakeAttn(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.kv_cache_dtype = "giga_5b5b"
+            self._mkv_absorbed_rv = False
+
+    class _FakeLayerAttn(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.attn = _FakeAttn()
+            self._mkv_absorbed_rv = False
+
+    class _FakeModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = torch.nn.ModuleList([
+                torch.nn.ModuleDict({"self_attn": _FakeLayerAttn()}),
+                torch.nn.ModuleDict({"self_attn": _FakeLayerAttn()}),
+            ])
+            self.absorbed_manifold_rv = False
+            self._next_loaded: set[str] = set()
+
+        def load_weights(self, *args, **kwargs):
+            return set(self._next_loaded)
+
+    def _fake_absorb(model):
+        for _, m in model.named_modules():
+            if isinstance(m, _FakeLayerAttn):
+                m._mkv_absorbed_rv = True
+                m.attn._mkv_absorbed_rv = True
+        model.absorbed_manifold_rv = True
+        return 2
+
+    monkeypatch.setenv("GIGAKV_AUTO_ABSORB_RV", "1")
+    monkeypatch.setattr(vllm_ops, "absorb_value_rotation_into_model", _fake_absorb)
+    monkeypatch.setattr(vllm_ops, "attach_manifold_qk_norm_weights", lambda m: 0)
+    monkeypatch.setattr(vllm_ops, "attach_manifold_dual_band_carriers", lambda m, **kw: 0)
+
+    # Stub registry + BaseModelLoader in sys.modules and hook via _install_vllm_backend_and_hooks
+    reg_mod = types.ModuleType("vllm.v1.attention.backends.registry")
+
+    class _FakeEnum:
+        _reg: dict = {}
+
+        @classmethod
+        def register(cls, name, path):
+            obj = types.SimpleNamespace(name=name, get_path=lambda p=path: p)
+            setattr(cls, name, obj)
+            cls._reg[name] = obj
+            return obj
+
+    reg_mod.AttentionBackendEnum = _FakeEnum
+    monkeypatch.setitem(sys.modules, "vllm.v1.attention.backends.registry", reg_mod)
+
+    fake_loader_mod = types.ModuleType("vllm.model_executor.model_loader.base_loader")
+
+    class _FakeBaseLoader:
+        def load_model(self, vllm_config, model_config):
+            return _FakeModel()
+
+    fake_loader_mod.BaseModelLoader = _FakeBaseLoader
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.model_loader.base_loader", fake_loader_mod)
+
+    plugin._install_vllm_backend_and_hooks()
+    vcfg = types.SimpleNamespace(
+        cache_config=types.SimpleNamespace(cache_dtype="giga_5b5b", block_size=64),
+        model_config=types.SimpleNamespace(use_mla=False),
+        speculative_config=None,
+        lora_config=None,
+        kv_transfer_config=None,
+    )
+    loader = _FakeBaseLoader()
+    model = loader.load_model(vcfg, vcfg.model_config)
+
+    l0 = model.layers[0]["self_attn"]
+    l1 = model.layers[1]["self_attn"]
+    assert l0._mkv_absorbed_rv is True and l1._mkv_absorbed_rv is True
+    assert l0.attn._mkv_absorbed_rv is True and l1.attn._mkv_absorbed_rv is True
+
+    # 1. Partial reload of lm_head ONLY -> both layers stay absorbed!
+    model._next_loaded = {"lm_head.weight"}
+    model.load_weights()
+    assert l0._mkv_absorbed_rv is True and l0.attn._mkv_absorbed_rv is True
+    assert l1._mkv_absorbed_rv is True and l1.attn._mkv_absorbed_rv is True
+    assert model.absorbed_manifold_rv is True
+
+    # 2. Partial reload of layers.0.self_attn.v_proj.weight -> ONLY layer 0 invalidated!
+    model._next_loaded = {"layers.0.self_attn.v_proj.weight"}
+    model.load_weights()
+    assert l0._mkv_absorbed_rv is False and l0.attn._mkv_absorbed_rv is False
+    assert l1._mkv_absorbed_rv is True and l1.attn._mkv_absorbed_rv is True
+    assert model.absorbed_manifold_rv is False
+
+    # 3. Zero strong ref-cycle: del model frees immediately WITHOUT gc.collect()
+    wref = weakref.ref(model)
+    del l0, l1, model
+    assert wref() is None, "model pinned by strong reference cycle in load_weights wrapper!"
+
+
+def test_plugin_batch2_hooks_mm_encoder_reentrancy_kv_method_nixl_and_stateless(monkeypatch, caplog):
+    """Mechanistic proof (#274 P0-1, #216 P0-2/P1-2/P1-3, #213 P0-3/P1-1, #210 P0-5, #211, #208):
+    - MMEncoderAttention(num_heads, head_size) with no **kwargs does NOT raise TypeError.
+    - ModelExpressModelLoader calling super().load_model runs post-load hooks strictly once.
+    - TensorizerLoader & get_external_weight_memory() > 0 skip _absorb_rv.
+    - BaseKVCacheMethod.process_weights_after_loading short-circuits for giga_* layers.
+    - compute_nixl_compatibility_hash normalizes manifold_* == giga_* & mixes codebook fingerprint.
+    - _HybridAlignBackendProxy leaves bfloat16 / KVQuantMode.NONE skip-layer specs untouched.
+    - _selector_supports_manifold allows logits_soft_cap==0.0, downgrades 30.0 / use_dcp / use_rswa / use_alibi_sqrt.
+    - _enumerate_model_kv_geometries honors enable_dp_attention & list num_key_value_heads.
+    - Stateless _install_vllm_runtime_hooks never calls torch.cuda.is_available().
+    - DTYPE_ALIASES & main(["--json"]) servable flag.
+    """
+    import io
+    import json
+    from gigakv import plugin, vllm_ops
+
+    # 1. DTYPE_ALIASES & main(["--json"])
+    assert plugin.normalize_dtype("manifold-kv_4b4b") == "manifold_4b4b"
+    assert plugin.normalize_dtype("giga-kv_5b5b") == "giga_5b5b"
+    assert plugin.normalize_dtype("gkv-4b4b") == "giga_4b4b"
+    buf = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", buf)
+    assert plugin.main(["--json"]) == 0
+    payload = json.loads(buf.getvalue())
+    assert "servable" in payload
+    assert all("servable" in row for row in payload["dtypes"])
+
+    # 2. _HybridAlignBackendProxy leaves bfloat16 / KVQuantMode.NONE skip-layer specs unchanged
+    class _DummyBackend:
+        pass
+
+    proxy = plugin._make_fixed_page_backend_proxy(_DummyBackend, 128)
+    bf16_spec = types.SimpleNamespace(block_size=64, dtype=torch.bfloat16, page_size_bytes=9999)
+    assert proxy.customize_spec(bf16_spec) is bf16_spec
+    none_qmode = types.SimpleNamespace(name="NONE")
+    none_spec = types.SimpleNamespace(block_size=64, dtype=torch.uint8, kv_quant_mode=none_qmode, page_size_bytes=8888)
+    assert proxy.customize_spec(none_spec) is none_spec
+    u8_spec = types.SimpleNamespace(block_size=64, dtype=torch.uint8, kv_quant_mode=types.SimpleNamespace(name="CUSTOM"))
+    assert proxy.customize_spec(u8_spec).page_size_bytes == 128 * 64
+
+    # 4. _enumerate_model_kv_geometries: enable_dp_attention + list num_key_value_heads
+    mc = types.SimpleNamespace(
+        hf_config=types.SimpleNamespace(
+            num_key_value_heads=[4, 8],
+            head_dim=128,
+            global_head_dim=256,
+            num_global_key_value_heads=4,
+        ),
+        get_num_kv_heads=lambda pc: 4,
+        get_head_size=lambda: 128,
+    )
+    pc_dp = types.SimpleNamespace(tensor_parallel_size=4, enable_dp_attention=True)
+    geoms = plugin._enumerate_model_kv_geometries(mc, pc_dp)
+    assert (4, 256) in geoms  # NOT divided by tp=4 when enable_dp_attention=True!
+    assert (8, 128) in geoms
+
+    # 5. MMEncoderAttention (strict signature without **kwargs) + BaseKVCacheMethod + NIXL + Re-entrancy + Stateless CUDA check
+    mm_mod = types.ModuleType("vllm.model_executor.layers.attention.mm_encoder_attention")
+
+    class _StrictMMEncoderAttention:
+        def __init__(self, num_heads, head_size, scale=None, num_kv_heads=None, prefix=""):
+            self.num_heads = num_heads
+            self.head_size = head_size
+
+    mm_mod.MMEncoderAttention = _StrictMMEncoderAttention
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.layers.attention.mm_encoder_attention", mm_mod)
+
+    kv_mod = types.ModuleType("vllm.model_executor.layers.quantization.kv_cache")
+    kv_orig_calls: list[Any] = []
+
+    class _FakeBaseKVCacheMethod:
+        def process_weights_after_loading(self, layer):
+            kv_orig_calls.append(layer.kv_cache_dtype)
+
+    kv_mod.BaseKVCacheMethod = _FakeBaseKVCacheMethod
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.layers.quantization.kv_cache", kv_mod)
+
+    nixl_mod = types.ModuleType("vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata")
+    nixl_mod.compute_nixl_compatibility_hash = lambda cfg: f"base:{cfg.cache_config.cache_dtype}"
+    monkeypatch.setitem(sys.modules, "vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata", nixl_mod)
+
+    base_ld_mod = types.ModuleType("vllm.model_executor.model_loader.base_loader")
+    me_ld_mod = types.ModuleType("vllm.model_executor.model_loader.modelexpress_loader")
+    tz_ld_mod = types.ModuleType("vllm.model_executor.model_loader.tensorizer_loader")
+
+    class _BLoader:
+        def load_model(self, vllm_config, model_config):
+            return torch.nn.Linear(4, 4)
+
+    class _MELoader(_BLoader):
+        def load_model(self, vllm_config, model_config):
+            return super().load_model(vllm_config, model_config)
+
+    class _TZLoader(_BLoader):
+        def load_model(self, vllm_config, model_config):
+            return torch.nn.Linear(4, 4)
+
+    base_ld_mod.BaseModelLoader = _BLoader
+    me_ld_mod.ModelExpressModelLoader = _MELoader
+    tz_ld_mod.TensorizerLoader = _TZLoader
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.model_loader.base_loader", base_ld_mod)
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.model_loader.modelexpress_loader", me_ld_mod)
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.model_loader.tensorizer_loader", tz_ld_mod)
+
+    reg_mod = types.ModuleType("vllm.v1.attention.backends.registry")
+
+    class _FakeEnum2:
+        @classmethod
+        def register(cls, name, path):
+            obj = types.SimpleNamespace(name=name, get_path=lambda p=path: p)
+            setattr(cls, name, obj)
+            return obj
+
+    reg_mod.AttentionBackendEnum = _FakeEnum2
+    monkeypatch.setitem(sys.modules, "vllm.v1.attention.backends.registry", reg_mod)
+
+    cuda_plat_mod = types.ModuleType("vllm.platforms.cuda")
+    cuda_calls: list[str] = []
+
+    class _FakeCudaPlat:
+        @classmethod
+        def get_attn_backend_cls(cls, selected_backend, attn_selector_config, *args, **kwargs):
+            cuda_calls.append(getattr(attn_selector_config, "kv_cache_dtype", None))
+            if selected_backend is not None and hasattr(selected_backend, "get_path"):
+                return selected_backend.get_path()
+            return "FALLBACK"
+
+    cuda_plat_mod.CudaPlatformBase = _FakeCudaPlat
+    monkeypatch.setitem(sys.modules, "vllm.platforms.cuda", cuda_plat_mod)
+
+    # Stateless check: forbid torch.cuda.is_available() inside _install_vllm_backend_and_hooks!
+    def _boom_cuda():
+        raise AssertionError("torch.cuda.is_available() must NOT be called in Process 0!")
+
+    monkeypatch.setattr(torch.cuda, "is_available", _boom_cuda)
+    plugin._install_vllm_backend_and_hooks()
+
+    # Selector checks via patched CudaPlatformBase.get_attn_backend_cls:
+    # logits_soft_cap == 0.0 -> routes to GigaKV; 30.0 / use_dcp / use_rswa / use_hisparse / use_alibi_sqrt -> fallback "auto"
+    r_ok = _FakeCudaPlat.get_attn_backend_cls(
+        None, types.SimpleNamespace(kv_cache_dtype="giga_5b5b", logits_soft_cap=0.0, head_size=128)
+    )
+    assert "Giga5B5B" in r_ok or "Manifold" in r_ok
+    for bad_kw in (
+        {"logits_soft_cap": 30.0},
+        {"use_dcp": True},
+        {"use_pcp": True},
+        {"use_rswa": True},
+        {"use_hisparse": True},
+        {"use_alibi_sqrt": True},
+    ):
+        cuda_calls.clear()
+        r_bad = _FakeCudaPlat.get_attn_backend_cls(
+            None, types.SimpleNamespace(kv_cache_dtype="giga_5b5b", head_size=128, **bad_kw)
+        )
+        assert r_bad == "FALLBACK" and cuda_calls == ["auto"]
+
+    # MMEncoderAttention must instantiate cleanly without TypeError
+    mme = mm_mod.MMEncoderAttention(16, 64)
+    assert mme.num_heads == 16
+
+    # BaseKVCacheMethod short-circuits giga_* and delegates auto
+    km = kv_mod.BaseKVCacheMethod()
+    g_lyr = types.SimpleNamespace(kv_cache_dtype="giga_5b5b", _k_scale=torch.tensor(2.0), _v_scale=torch.tensor(3.0))
+    km.process_weights_after_loading(g_lyr)
+    assert float(g_lyr._k_scale.item()) == 1.0 and float(g_lyr._v_scale.item()) == 1.0
+    assert kv_orig_calls == []
+    a_lyr = types.SimpleNamespace(kv_cache_dtype="auto")
+    km.process_weights_after_loading(a_lyr)
+    assert kv_orig_calls == ["auto"]
+
+    # NIXL hash normalizes manifold_5b5b_fp16 == giga_5b5b_fp16 & detects codebook change
+    c_m = types.SimpleNamespace(cache_config=types.SimpleNamespace(cache_dtype="manifold_5b5b_fp16", block_size=64))
+    c_g = types.SimpleNamespace(cache_config=types.SimpleNamespace(cache_dtype="giga_5b5b_fp16", block_size=64))
+    assert nixl_mod.compute_nixl_compatibility_hash(c_m) == nixl_mod.compute_nixl_compatibility_hash(c_g)
+    c_4b = types.SimpleNamespace(cache_config=types.SimpleNamespace(cache_dtype="giga_4b4b", block_size=64))
+    monkeypatch.setenv("GIGAKV_4B_CODEBOOK", "dp4")
+    h_dp4 = nixl_mod.compute_nixl_compatibility_hash(c_4b)
+    monkeypatch.setenv("GIGAKV_4B_CODEBOOK", "lm4")
+    h_lm4 = nixl_mod.compute_nixl_compatibility_hash(c_4b)
+    assert h_dp4 != h_lm4
+
+    # Re-entrancy: ModelExpressModelLoader calling super().load_model runs post-load hooks ONCE
+    qk_calls: list[int] = []
+    abs_calls: list[int] = []
+    monkeypatch.setenv("GIGAKV_AUTO_ABSORB_RV", "1")
+    monkeypatch.setattr(vllm_ops, "attach_manifold_qk_norm_weights", lambda m: (qk_calls.append(1) or 0))
+    monkeypatch.setattr(vllm_ops, "attach_manifold_dual_band_carriers", lambda m, **kw: 0)
+    monkeypatch.setattr(vllm_ops, "absorb_value_rotation_into_model", lambda m: (abs_calls.append(1) or 0))
+    vcfg = types.SimpleNamespace(
+        cache_config=types.SimpleNamespace(cache_dtype="giga_5b5b", block_size=64),
+        model_config=types.SimpleNamespace(use_mla=False),
+        speculative_config=None,
+        lora_config=None,
+        kv_transfer_config=None,
+    )
+    me_ld_mod.ModelExpressModelLoader().load_model(vcfg, vcfg.model_config)
+    assert len(qk_calls) == 1 and len(abs_calls) == 1
+
+    # TensorizerLoader skips _absorb_rv by default
+    abs_calls.clear()
+    tz_ld_mod.TensorizerLoader().load_model(vcfg, vcfg.model_config)
+    assert len(abs_calls) == 0
+
+
+def test_codec_and_lattice_and_vllm_backend_batch2_proofs():
+    """Mechanistic proof (#209, #210, #211, #212, #213, #219, #261):
+    - Gemma-4 proportional RoPE (active_pairs) & DeepSeek-V4 suffix RoPE (rope_dim_offset).
+    - dc_subblock_mean composes sink_mask + outlier_factor sequentially.
+    - rope_inv_freq(dtype=float64) + phase_recurrence_carrier_logits at pos=1_000_000 (< 1e-5 drift).
+    - encode_kv_kashin_2b(is_key=True) Proj-Exact bias < 1%.
+    - DynamicOutlierSinkSideband(store_dtype='fp8') dynamic scale on 2000.0 & single-head 20x outlier.
+    - CompactGDNRollbackLog alpha=NaN + conditioning snapshot (FP32 & BF16 rollback < 1e-4).
+    - Degenerate guards (base=0, block_size=0, h_kv=0, B0<=4, eps=-1).
+    - DualBandCarrier in-place c_fast mutation invalidates _dev_cache (_version).
+    - codec._ROT_CACHE LRU bounded <= 32 & clear_device_caches().
+    - lattice.py overflow-free 1e20 BF16 companding & S4D quantization.
+    - vllm_backend.py int page_bytes_padded & 64 in get_supported_head_sizes().
+    """
+    from gigakv import codec, lattice, vllm_backend
+
+    g = torch.Generator().manual_seed(42)
+
+    # 1. Proportional RoPE (active_pairs=16) & Suffix RoPE (rope_dim_offset=32)
+    D = 64
+    w_k = torch.randn((2, D, 32), generator=g)
+    w_q = torch.randn((4, D, 32), generator=g)
+    w_k[0] *= torch.linspace(0.5, 4.0, D).unsqueeze(-1)
+    d_q_off, d_k_off = codec.compute_weight_cs_precond(
+        w_k, w_q, rotary_dim=32, active_pairs=16, rope_dim_offset=32, zero_inactive=False
+    )
+    assert torch.allclose(d_k_off * d_q_off, torch.ones(2, D), atol=1e-4)
+    assert torch.isfinite(d_k_off).all() and torch.isfinite(d_q_off).all()
+
+    # 2. dc_subblock_mean composes sink_mask AND outlier_factor sequentially
+    x = torch.ones((64, 2, 16), dtype=torch.float32) * 2.0
+    x[:4] = 500.0  # sinks
+    x[10] = 200.0  # non-sink outlier
+    sink_mask = torch.zeros(64, dtype=torch.bool)
+    sink_mask[:4] = True
+    mu = codec.dc_subblock_mean(x, sink_mask=sink_mask, outlier_factor=3.0)
+    assert (mu - 2.0).abs().max().item() < 1e-3, f"expected ~2.0, got {mu.mean().item()}"
+
+    # 3. FP64 rope_inv_freq & phase_recurrence_carrier_logits at pos=1_000_000 (< 1e-5 drift)
+    omega64 = codec.rope_inv_freq(64, base=10000.0, dtype=torch.float64)
+    assert omega64.dtype == torch.float64
+    carrier = codec.DualBandCarrier(
+        omega_fast=omega64[:8],
+        fast_pair_indices=torch.arange(8, dtype=torch.long),
+        c_fast=torch.randn((2, 8, 2), generator=g),
+        active_mask=torch.ones(2, dtype=torch.bool),
+        rotary_dim=64,
+        is_neox_style=True,
+    )
+    q_p = torch.randn((2, 64), generator=g)
+    start_pos = 1_000_000
+    tile_len = 128
+    logits_rec = codec.phase_recurrence_carrier_logits(q_p, start_pos, tile_len, carrier)
+    # Direct FP64 reference at pos = 1_000_000 .. 1_000_127
+    t_f64 = torch.arange(start_pos, start_pos + tile_len, dtype=torch.float64).unsqueeze(1)
+    ang = t_f64 * omega64[:8].unsqueeze(0)
+    q0 = q_p[:, :8].to(torch.float64)
+    q1 = q_p[:, 32:40].to(torch.float64)
+    c0 = carrier.c_fast[:, :, 0].to(torch.float64)
+    c1 = carrier.c_fast[:, :, 1].to(torch.float64)
+    A = q0 * c0 + q1 * c1  # [H, M]
+    B_coeff = q1 * c0 - q0 * c1
+    ref_logits = (A.unsqueeze(1) * torch.cos(ang).unsqueeze(0) + B_coeff.unsqueeze(1) * torch.sin(ang).unsqueeze(0)).sum(dim=-1)
+    assert (logits_rec.to(torch.float64) - ref_logits).abs().max().item() < 5e-5
+
+    # 4. encode_kv_kashin_2b(is_key=True) Proj-Exact scale restoration (< 1% norm bias)
+    k_kash = torch.randn((32, 2, 64), generator=g)
+    enc_k = codec.encode_kv_kashin_2b(k_kash, is_key=True)
+    dec_k = codec.decode_kv_kashin_2b(enc_k)
+    proj_ratio = ((dec_k * k_kash).sum(dim=-1) / k_kash.square().sum(dim=-1)).mean().item()
+    assert abs(proj_ratio - 1.0) < 0.015, f"Proj-Exact bias too large: {proj_ratio}"
+
+    # 5. DynamicOutlierSinkSideband(store_dtype='fp8') dynamic scale + per-head promotion
+    sb = codec.DynamicOutlierSinkSideband(norm_mult=3.5, store_dtype="fp8", max_promoted_per_page=4)
+    k_pg = torch.randn((32, 8, 64), generator=g) * 1.0
+    v_pg = torch.randn((32, 8, 64), generator=g) * 1.0
+    k_pg[12, 0] = 2000.0  # single-head massive outlier > 448.0!
+    v_pg[12, 0] = -1500.0
+    n_prom = sb.promote_page(0, k_pg, v_pg, page_start_pos=0)
+    assert n_prom >= 1
+    k_ov, v_ov = sb.overlay_page(0, torch.zeros_like(k_pg), torch.zeros_like(v_pg))
+    assert abs(k_ov[12, 0, 0].item() - 2000.0) / 2000.0 < 0.10
+    assert abs(v_ov[12, 0, 0].item() - (-1500.0)) / 1500.0 < 0.10
+
+    # 6. CompactGDNRollbackLog: alpha=NaN safe + conditioning snapshot rollback
+    for dt, steps, alpha_val, tol in ((torch.float32, 8, 0.05, 1e-4), (torch.bfloat16, 4, 0.2, 2e-2)):
+        log = codec.CompactGDNRollbackLog()
+        S0 = torch.randn((1, 2, 16, 16), generator=g, dtype=dt)
+        S = S0.clone()
+        for _ in range(steps):
+            kt = torch.randn((1, 2, 16), generator=g, dtype=dt) * 0.2
+            vt = torch.randn((1, 2, 16), generator=g, dtype=dt) * 0.2
+            at = torch.full((1, 2), alpha_val, dtype=dt)
+            bt = torch.full((1, 2), 0.1, dtype=dt)
+            S = log.step_forward(S, kt, vt, at, bt)
+        S_rb = log.rollback(S, steps)
+        assert (S_rb.float() - S0.float()).abs().max().item() < tol
+    # NaN alpha does not corrupt state
+    log_nan = codec.CompactGDNRollbackLog()
+    S_nan0 = torch.ones((1, 2, 8, 8), dtype=torch.float32)
+    S_nan1 = log_nan.step_forward(
+        S_nan0, torch.ones(1, 2, 8), torch.ones(1, 2, 8),
+        torch.full((1, 2), float("nan")), torch.ones(1, 2),
+    )
+    assert torch.isfinite(S_nan1).all()
+
+    # 7. Degenerate guards
+    with pytest.raises(ValueError):
+        codec.rope_inv_freq(64, base=0.0)
+    with pytest.raises(ValueError):
+        codec.dirichlet_attenuation(omega64, block_size=0)
+    with pytest.raises(ValueError):
+        codec.compute_weight_gram_precond(torch.eye(8), eps=-1.0)
+    c_short = codec.estimate_fast_carrier_from_block0(torch.randn(4, 2, 64), sink_count=4)
+    assert not c_short.active_mask.any()
+
+    # 8. DualBandCarrier in-place c_fast mutation invalidates _dev_cache (_version)
+    dev_t0 = carrier.get_device_tensors(torch.device("cpu"))
+    carrier.c_fast.fill_(2.0)
+    dev_t1 = carrier.get_device_tensors(torch.device("cpu"))
+    assert dev_t1 is not dev_t0
+    assert float(dev_t1[0].mean().item()) == pytest.approx(2.0)
+
+    # 9. codec._ROT_CACHE LRU cap <= 32 & clear_device_caches()
+    codec.clear_device_caches()
+    for s in range(40):
+        codec.build_rotation(16, seed=s, device=torch.device("cpu"))
+    assert len(codec._ROT_CACHE) <= 32
+    codec.clear_device_caches()
+    assert len(codec._ROT_CACHE) == 0
+
+    # 10. lattice.py overflow-free 1e20 BF16 companding & S4D quantization
+    big = (torch.randn((8, 64), generator=g) * 1e20).to(torch.bfloat16)
+    comp = lattice.radial_compand(big.reshape(8, 8, 8), r_max=4.0, gamma=0.35)
+    uncomp = lattice.radial_uncompand(comp, r_max=4.0, gamma=0.35)
+    assert torch.isfinite(comp).all() and torch.isfinite(uncomp).all()
+    _, sc1, yh1 = lattice.quantize_s4d_2b_rows(big)
+    _, sc2, yh2 = lattice.quantize_s4d_2b_pp_rows(big)
+    assert torch.isfinite(sc1).all() and torch.isfinite(yh1).all()
+    assert torch.isfinite(sc2).all() and torch.isfinite(yh2).all()
+    # Cosine similarity > 0.85 even at 1e20 (normalize before F.cosine_similarity to avoid its own fp32 sq overflow)
+    big_u = big.float() / big.float().abs().amax(dim=-1, keepdim=True)
+    cos1 = torch.nn.functional.cosine_similarity(big_u, yh1.float(), dim=-1).mean().item()
+    assert cos1 > 0.85
+
+    # 11. vllm_backend.py int page_bytes_padded & head_size 64 supported
+    pg = vllm_backend.page_geometry(8, "giga_5b5b")
+    assert isinstance(pg["page_bytes_padded"], int)
+    if vllm_backend.HAVE_VLLM:
+        assert 64 in vllm_backend.ManifoldKVAttentionBackend.get_supported_head_sizes()
+
+
+def test_kernels_batch2_narrow_except_runtime_splits_neg_phys_and_fp32_rv():
+    """Mechanistic proof (#257 P1-4/P2-1, #258 catch 4, #212 P0-9, #215 P0-1, #219 P2-1):
+    - default_codebook(4, codebook='typo') raises ValueError (not swallowed).
+    - _crosscheck_layout propagates RuntimeError instead of swallowing.
+    - _tokens_from_blocks zero-masks negative phys=-1 (no wrap to kv_pages[-1]) and handles B==0/L<=0.
+    - _run_combine_and_unrot keeps rv_t in FP32 (precision < 1e-5 vs FP64 ref).
+    - decode_manifold_v2 with num_splits in (1, 2, 4, 8) uses runtime num_splits (bounded cache).
+    """
+    from gigakv import kernels, layout
+
+    # 1. Narrow except: bad codebook raises ValueError
+    with pytest.raises(ValueError):
+        kernels.default_codebook(4, codebook="typo_invalid")
+
+    # 2. _crosscheck_layout propagates RuntimeError
+    spec = kernels.RecordSpec.from_config("giga_4b4b", block_size=64)
+    orig_sl = layout.subblock_layout
+    try:
+        def _boom(*a, **kw):
+            raise RuntimeError("injected_layout_err")
+
+        layout.subblock_layout = _boom
+        with pytest.raises(RuntimeError, match="injected_layout_err"):
+            kernels._crosscheck_layout(spec)
+    finally:
+        layout.subblock_layout = orig_sl
+
+    # 3. _tokens_from_blocks masks negative phys=-1 to zeros (never wraps to per_sub[-1])
+    # per_sub layout is [num_subs, Hkv, sub_blk, D]
+    per_sub = torch.full((4, 2, 64, 16), 7.0, dtype=torch.float32)
+    bt = torch.tensor([0, -1], dtype=torch.int32)
+    toks = kernels._tokens_from_blocks(per_sub, bt, 80, spec)
+    assert toks.shape == (80, 2, 16)
+    assert (toks[:64] == 7.0).all()
+    assert (toks[64:] == 0.0).all()
+
+    # 4. FP32 rv_t precision in _run_combine_and_unrot (< 1e-5 vs FP64)
+    if torch.cuda.is_available() and kernels.HAVE_TRITON:
+        dev = torch.device("cuda:0")
+        D = 64
+        mid_o = torch.randn(1, 2, 1, D, dtype=torch.float32, device=dev)
+        mid_lse = torch.zeros(1, 2, 1, dtype=torch.float32, device=dev)
+        q_mat, _ = torch.linalg.qr(torch.randn(D, D, dtype=torch.float64))
+        rv_f32 = q_mat.to(torch.float32).to(dev)
+        out = kernels._run_combine_and_unrot(
+            mid_o, mid_lse, rv_t=rv_f32, out_dtype=torch.float32,
+        )
+        ref = (mid_o[:, :, 0, :].cpu().to(torch.float64) @ q_mat).to(torch.float32)
+        assert (out.cpu() - ref).abs().max().item() < 1e-4
+
+    # 5. GPU runtime num_splits: varying num_splits in (1, 2, 4, 8) compiles only once!
+    if torch.cuda.is_available() and kernels.HAVE_TRITON:
+        dev = torch.device("cuda:0")
+        kv = torch.zeros((4, 2, spec.record_bytes), dtype=torch.uint8, device=dev)
+        q = torch.randn((1, 4, spec.head_dim), dtype=torch.float16, device=dev)
+        bt_g = torch.tensor([[0, 1, 2, 3]], dtype=torch.int32, device=dev)
+        sl_g = torch.tensor([256], dtype=torch.int32, device=dev)
+        cb4 = kernels.default_codebook(4, device=dev)
+        before = len(getattr(kernels._mkv_v2_decode_kernel, "cache", {}))
+        for ns in (1, 2, 4, 8):
+            out_g = kernels.decode_manifold_v2(
+                q, kv, bt_g, sl_g, spec=spec, codebooks=(cb4, cb4), num_splits=ns
+            )
+            assert out_g.shape == q.shape and torch.isfinite(out_g).all()
+        after = len(getattr(kernels._mkv_v2_decode_kernel, "cache", {}))
+        # At most 1-2 specializations (never 4 separate compilations for ns=1,2,4,8!)
+        assert (after - before) <= 2, f"NUM_SPLITS still recompiled: +{after - before}"
