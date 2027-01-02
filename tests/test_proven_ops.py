@@ -3230,4 +3230,125 @@ def test_w8_6_anchor_page_dequant_empty_anchor_dc_slab(dev_str: str):
     assert torch.equal(k_sl, k_sl_ref) and torch.equal(v_sl, v_sl_ref)
 
 
+@pytest.mark.parametrize("dev_str", ["cpu"] + (["cuda"] if CUDA_AVAILABLE else []))
+def test_544_p1_dual_band_addback_non_fp64_no_fp64_transfer_and_pos900k_parity(
+    monkeypatch, dev_str: str
+):
+    """#544 P1: On non-FP64 accelerators (`_device_supports_fp64 -> False`, e.g. Intel Arc
+    XPU / MPS), `dual_band_carrier_logit_addback_heads` and `dual_band_carrier_logit_addback`
+    must NEVER call `.to(dev)` on CPU `float64` `omega_fast` and must preserve exact FP64
+    phase parity (`atol=1e-4`) at `pos=900_000`."""
+    from gigakv.codec import DualBandCarrier, _extract_rope_pairs
+
+    dev = torch.device(dev_str)
+    torch.manual_seed(544)
+    D, Hq, Hk, M = 64, 4, 2, 6
+    pos_base = 900_000
+    n_steps = 80  # spans two 64-token chunks in dual_band_carrier_logit_addback_heads
+
+    # High-frequency RoPE angular frequencies in exact CPU float64
+    fast_pair_indices = torch.arange(M, dtype=torch.int64)
+    omega_fast = (
+        10000.0 ** (-2.0 * fast_pair_indices.to(torch.float64) / float(D))
+    ).contiguous()
+    assert omega_fast.device.type == "cpu" and omega_fast.dtype == torch.float64
+
+    c_fast_heads = torch.randn((Hk, M, 2), dtype=torch.float16)
+    active_mask = torch.tensor([True, False], dtype=torch.bool)
+    carrier = DualBandCarrier(
+        c_fast=c_fast_heads,
+        fast_pair_indices=fast_pair_indices,
+        omega_fast=omega_fast,
+        active_mask=active_mask,
+        rotary_dim=D,
+        is_neox_style=True,
+    )
+
+    query_heads = torch.randn((2, Hq, D), device=dev, dtype=torch.bfloat16)
+    q_slice = torch.randn((3, 2 * M), device=dev, dtype=torch.bfloat16)
+    c_fast_1d = torch.randn((2 * M,), dtype=torch.float32)
+
+    # Exact CPU FP64 analytical reference at pos=900_000..900_079
+    pos64 = (
+        torch.arange(n_steps, dtype=torch.float64) + float(pos_base)
+    ).unsqueeze(1)
+    theta64 = torch.remainder(pos64 * omega_fast.unsqueeze(0), 2.0 * math.pi)
+    u_ref = torch.cos(theta64)
+    v_ref = torch.sin(theta64)
+
+    q_re, q_im = _extract_rope_pairs(
+        query_heads.cpu().float(), fast_pair_indices, D, is_neox_style=True
+    )
+    cf_ref = torch.where(
+        active_mask.view(-1, 1, 1), c_fast_heads.float(), torch.zeros_like(c_fast_heads.float())
+    ).repeat_interleave(Hq // Hk, dim=0)
+    a_h = q_re.double() * cf_ref[:, :, 0].double().unsqueeze(0) + q_im.double() * cf_ref[:, :, 1].double().unsqueeze(0)
+    b_h = -q_re.double() * cf_ref[:, :, 1].double().unsqueeze(0) + q_im.double() * cf_ref[:, :, 0].double().unsqueeze(0)
+    ref_heads = (torch.matmul(a_h, u_ref.T) + torch.matmul(b_h, v_ref.T)).float()
+
+    qf_ref = q_slice.cpu().double()
+    cf1_ref = c_fast_1d.double()
+    a_1d = qf_ref[..., 0::2] * cf1_ref[0::2] + qf_ref[..., 1::2] * cf1_ref[1::2]
+    b_1d = -qf_ref[..., 0::2] * cf1_ref[1::2] + qf_ref[..., 1::2] * cf1_ref[0::2]
+    ref_1d = (torch.matmul(a_1d, u_ref.T) + torch.matmul(b_1d, v_ref.T)).float()
+
+    # Guard: mock _device_supports_fp64 -> False and raise RuntimeError on ANY float64 .to(dev)
+    orig_to = torch.Tensor.to
+    fp64_to_attempts: list[tuple[object, object]] = []
+    omega_ptr = omega_fast.data_ptr()
+
+    def _forbid_fp64_dev_to(self, *args, **kwargs):
+        target_dev = kwargs.get("device", None)
+        target_dtype = kwargs.get("dtype", None)
+        for a in args:
+            if isinstance(a, (torch.device, str)):
+                target_dev = a
+            elif isinstance(a, torch.dtype):
+                target_dtype = a
+            elif isinstance(a, torch.Tensor):
+                target_dev = a.device
+                target_dtype = a.dtype
+        eff_dev = torch.device(target_dev) if target_dev is not None else self.device
+        eff_dt = target_dtype if target_dtype is not None else self.dtype
+        if eff_dt == torch.float64 and (
+            eff_dev.type != "cpu"
+            or (target_dev is not None and self.data_ptr() == omega_ptr)
+        ):
+            fp64_to_attempts.append((eff_dev, eff_dt))
+            raise RuntimeError(
+                f"Attempted FP64 transfer/cast on non-FP64 device {eff_dev}"
+            )
+        return orig_to(self, *args, **kwargs)
+
+    monkeypatch.setattr(vo, "_device_supports_fp64", lambda _d: False)
+    monkeypatch.setattr(torch.Tensor, "to", _forbid_fp64_dev_to)
+
+    out_heads = vo.dual_band_carrier_logit_addback_heads(
+        query_heads, carrier, pos_base, n_steps
+    )
+    out_1d = vo.dual_band_carrier_logit_addback(
+        q_slice, c_fast_1d, omega_fast, pos_base, n_steps
+    )
+    # Also verify degenerate n_steps=0 with out_device=dev & FP32 device omega fallback
+    u_empty, v_empty = vo.dual_band_phase_reanchored(
+        pos_base, 0, omega_fast, out_device=dev
+    )
+    u_f32dev, v_f32dev = vo.dual_band_phase_reanchored(
+        pos_base, 8, omega_fast.float().to(dev), out_device=dev
+    )
+
+    assert len(fp64_to_attempts) == 0
+    assert out_heads.device == query_heads.device and out_heads.dtype == torch.float32
+    assert out_1d.device == q_slice.device and out_1d.dtype == torch.float32
+    assert u_empty.shape == (0, M) and u_empty.device == query_heads.device
+    assert v_empty.shape == (0, M) and v_empty.device == query_heads.device
+    assert u_f32dev.shape == (8, M) and u_f32dev.device == query_heads.device
+    assert v_f32dev.shape == (8, M) and v_f32dev.device == query_heads.device
+
+    assert torch.allclose(out_heads.cpu(), ref_heads, atol=1e-4, rtol=1e-4)
+    assert out_heads[:, Hq // Hk :, :].abs().max().item() == 0.0
+    assert torch.allclose(out_1d.cpu(), ref_1d, atol=1e-4, rtol=1e-4)
+
+
+
 

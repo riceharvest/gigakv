@@ -12979,11 +12979,17 @@ def dual_band_carrier_logit_addback_heads(
     c_im = cf_q[:, :, 1].view(*lead_ones, Hq, M)
     a_q = q_re * c_re + q_im * c_im
     b_q = -q_re * c_im + q_im * c_re
-    omega = carrier.omega_fast.to(device=dev)  # type: ignore[attr-defined]
+    omega = (
+        carrier.omega_fast.detach().to(device=dev, dtype=torch.float64)  # type: ignore[attr-defined]
+        if _device_supports_fp64(dev)
+        else carrier.omega_fast  # type: ignore[attr-defined]
+    )
     out = torch.empty((*query.shape[:-1], n_steps), device=dev, dtype=torch.float32)
     for off in range(0, n_steps, 64):
         chunk = min(64, n_steps - off)
-        u, v = dual_band_phase_reanchored(int(pos_base) + off, chunk, omega)
+        u, v = dual_band_phase_reanchored(
+            int(pos_base) + off, chunk, omega, out_device=dev
+        )
         out[..., off : off + chunk] = torch.matmul(a_q, u.T) + torch.matmul(b_q, v.T)
     return out
 
@@ -19465,23 +19471,34 @@ def dual_band_phase_reanchored(
     pos_base: int,
     n_steps: int,
     omega: torch.Tensor,
+    out_device: torch.device | str | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Exact FP64 phase-reanchored `(cos(w*pos), sin(w*pos))` over `[pos_base .. pos_base+n_steps)`.
 
     Computes `((pos_base + step) * omega) mod 2pi` in FP64 (running on CPU when the
-    accelerator lacks native FP64, e.g. Intel Arc XPU) so unit-circle drift stays
-    `< 1e-6` for arbitrary `n_steps` (including `n_steps >= 1_048_576`) and `pos_base >= 2^23`.
+    target accelerator lacks native FP64, e.g. Intel Arc XPU or MPS, without moving
+    `omega` to a non-FP64 device in FP64) so unit-circle drift stays `< 1e-6` for
+    arbitrary `n_steps` (including `n_steps >= 1_048_576`) and `pos_base >= 2^23`.
     """
-    dev = omega.device
+    out_dev = (
+        _canon_device(out_device)
+        if out_device is not None
+        else _canon_device(omega.device)
+    )
     M = int(omega.numel())
     if n_steps <= 0:
-        empty = torch.empty((0, M), device=dev, dtype=torch.float32)
+        empty = torch.empty((0, M), device=out_dev, dtype=torch.float32)
         return empty, empty.clone()
-    calc_dev = dev if _device_supports_fp64(dev) else torch.device("cpu")
-    w64 = omega.detach().to(device=calc_dev, dtype=torch.float64).reshape(1, M)
+    calc_dev = out_dev if _device_supports_fp64(out_dev) else torch.device("cpu")
+    w_src = omega.detach()
+    if _canon_device(w_src.device) != calc_dev:
+        w_src = w_src.to(device=calc_dev)
+    if w_src.dtype != torch.float64:
+        w_src = w_src.to(dtype=torch.float64)
+    w64 = w_src.reshape(1, M)
     two_pi = 2.0 * math.pi
-    us = torch.empty((n_steps, M), device=dev, dtype=torch.float32)
-    vs = torch.empty((n_steps, M), device=dev, dtype=torch.float32)
+    us = torch.empty((n_steps, M), device=out_dev, dtype=torch.float32)
+    vs = torch.empty((n_steps, M), device=out_dev, dtype=torch.float32)
     # Chunk in <= 4096-step blocks so memory stays O(1) even at n_steps = 1_048_576
     chunk = 4096
     for off in range(0, n_steps, chunk):
@@ -19493,8 +19510,8 @@ def dual_band_phase_reanchored(
         theta = torch.remainder(pos64 * w64, two_pi)
         u_c = torch.cos(theta).to(torch.float32)
         v_c = torch.sin(theta).to(torch.float32)
-        us[off : off + cnt].copy_(u_c.to(dev) if calc_dev != dev else u_c)
-        vs[off : off + cnt].copy_(v_c.to(dev) if calc_dev != dev else v_c)
+        us[off : off + cnt].copy_(u_c.to(out_dev) if calc_dev != out_dev else u_c)
+        vs[off : off + cnt].copy_(v_c.to(out_dev) if calc_dev != out_dev else v_c)
     return us, vs
 
 
@@ -19523,5 +19540,7 @@ def dual_band_carrier_logit_addback(
     c0, c1 = cf[0::2], cf[1::2]
     a_q = q0 * c0 + q1 * c1
     b_q = -q0 * c1 + q1 * c0
-    u, v = dual_band_phase_reanchored(pos_base, n_steps, omega_fast.to(qf.device))
+    u, v = dual_band_phase_reanchored(
+        pos_base, n_steps, omega_fast, out_device=qf.device
+    )
     return torch.matmul(a_q, u.T) + torch.matmul(b_q, v.T)
