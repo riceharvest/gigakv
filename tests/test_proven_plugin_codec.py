@@ -2238,3 +2238,11 @@ def test_wave4_plugin_proofs(monkeypatch):
     m_loop = ldr.load_model(norm_cfg, norm_cfg.model_config)
     assert m_loop.attn[0]._mkv_absorbed_rv is False
     assert not hasattr(m_loop.attn[1], "_mkv_absorbed_rv")
+
+    # 10. Zero-drift KNOWN_ENV_VARS == serve._KNOWN_GIGAKV_ENV_VARS and covers all PROFILES (#299)
+    from gigakv import serve as _serve
+
+    assert plugin.KNOWN_ENV_VARS == _serve._KNOWN_GIGAKV_ENV_VARS
+    for pname, pspec in plugin.PROFILES.items():
+        missing = set(pspec["env"]) - set(plugin.KNOWN_ENV_VARS)
+        assert not missing, f"profile {pname} has env vars missing from KNOWN_ENV_VARS: {missing}"
