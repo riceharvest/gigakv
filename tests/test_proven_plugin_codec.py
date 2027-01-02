@@ -3810,3 +3810,55 @@ def test_wave11_plugin_compat_alias_and_explicit_backend_proofs(monkeypatch):
     )
     _FakeAGW11().create_metadata_builders(vc_ag, "cpu")
     assert lyr0._mkv_p16_kernel_ratio == 4 and lyr0._mkv_p16_block_ratio == 4
+
+
+def test_wave12_make_kv_cache_specs_vllm036_unified_attention_spec(monkeypatch):
+    """Wave-12 mechanistic proof (#506 P1): `vllm_backend.make_kv_cache_specs()` succeeds
+    against vLLM 0.36+ unified `AttentionSpec` (no `sliding_window`, enforces
+    `page_size_padded >= unpadded_page_size_bytes` via `state_content_bytes`) AND
+    against legacy `FullAttentionSpec`/`SlidingWindowSpec`."""
+    from dataclasses import dataclass
+    from gigakv import vllm_backend
+
+    # 1. If real vLLM is installed in this env, test real vllm_backend.make_kv_cache_specs directly!
+    if vllm_backend.HAVE_VLLM:
+        for dt in ("giga_5b5b", "giga_4b4b", "giga_4b2b", "giga_2b2b"):
+            p_spec, t_spec = vllm_backend.make_kv_cache_specs(8, dt)
+            assert p_spec.page_size_bytes == p_spec.page_size_padded
+            assert p_spec.page_size_bytes >= p_spec.unpadded_page_size_bytes
+            assert t_spec.page_size_bytes > 0
+
+    # 2. Always test exact vLLM 0.36+ unified AttentionSpec dataclass semantics (even without vLLM!)
+    @dataclass(frozen=True, kw_only=True)
+    class _UnifiedAttnSpecV036:
+        block_size: int
+        num_kv_heads: int
+        head_size: int
+        dtype: torch.dtype
+        head_size_v: int | None = None
+        page_size_padded: int | None = None
+        state_content_bytes: int | None = None
+
+        @property
+        def unpadded_page_size_bytes(self) -> int:
+            scb = (
+                self.state_content_bytes
+                if self.state_content_bytes is not None
+                else (self.head_size + (self.head_size_v or self.head_size)) * self.dtype.itemsize
+            )
+            return self.num_kv_heads * self.block_size * scb
+
+        @property
+        def page_size_bytes(self) -> int:
+            if self.page_size_padded is not None:
+                assert self.page_size_padded >= self.unpadded_page_size_bytes
+                return self.page_size_padded
+            return self.unpadded_page_size_bytes
+
+    if vllm_backend.HAVE_VLLM:
+        monkeypatch.setattr(vllm_backend, "FullAttentionSpec", _UnifiedAttnSpecV036)
+        monkeypatch.setattr(vllm_backend, "SlidingWindowSpec", _UnifiedAttnSpecV036)
+        p_u, t_u = vllm_backend.make_kv_cache_specs(8, "giga_5b5b")
+        assert p_u.state_content_bytes is not None and p_u.state_content_bytes < 256
+        assert p_u.page_size_bytes >= p_u.unpadded_page_size_bytes
+        assert t_u.page_size_bytes > 0

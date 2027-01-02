@@ -1102,29 +1102,61 @@ if HAVE_VLLM:  # pragma: no cover - requires a vLLM install
 
         The recent 64-token tail defaults to exact BF16, or FP8 (`tail_dtype="fp8"`)
         for high-concurrency 70B+ serving (`k_tail` halved, Theorem 9a).
+        Compatible with both legacy `FullAttentionSpec`/`SlidingWindowSpec` and
+        vLLM 0.36+ unified `AttentionSpec` (#506 P1).
         """
+        import dataclasses as _dc
+        import inspect as _inspect
+
+        def _spec_fields(cls_obj: Any) -> set[str]:
+            if _dc.is_dataclass(cls_obj):
+                return {f.name for f in _dc.fields(cls_obj)}
+            try:
+                return set(_inspect.signature(cls_obj).parameters)
+            except (ValueError, TypeError):
+                return set()
+
         h = handler_for(dtype)
         resolved_tail = resolve_tail_dtype(tail_dtype)
         geom = page_geometry(num_kv_heads, dtype, tail_dtype=resolved_tail)
         resolved_torch_tail = (
             tail_torch_dtype(resolved_tail) if exact_dtype is None else exact_dtype
         )
-        packed_spec = FullAttentionSpec(
-            block_size=geom["block_size"],
-            num_kv_heads=num_kv_heads,
-            head_size=int(h.cfg.head_dim),
-            head_size_v=int(h.cfg.head_dim),
-            dtype=PACKED_TORCH_DTYPE,
-            page_size_padded=geom["page_bytes_padded"],
-        )
-        tail_spec = SlidingWindowSpec(
-            block_size=exact_block_size,
-            num_kv_heads=num_kv_heads,
-            head_size=int(h.cfg.head_dim),
-            head_size_v=int(h.cfg.head_dim),
-            dtype=resolved_torch_tail,
-            sliding_window=int(geom["sub_block_size"]) + _cfg_exact_tail(h.cfg) + 256,
-        )
+        blk_sz = int(geom["block_size"])
+        hd = int(h.cfg.head_dim)
+        packed_fields = _spec_fields(FullAttentionSpec)
+        packed_kw: Dict[str, Any] = {
+            "block_size": blk_sz,
+            "num_kv_heads": int(num_kv_heads),
+            "head_size": hd,
+            "dtype": PACKED_TORCH_DTYPE,
+        }
+        if not packed_fields or "head_size_v" in packed_fields:
+            packed_kw["head_size_v"] = hd
+        padded_bytes = int(geom["page_bytes_padded"])
+        if "state_content_bytes" in packed_fields:
+            denom = max(1, blk_sz * max(1, int(num_kv_heads)))
+            slot_b = max(1, math.ceil(float(geom["packed_bytes"]) / float(denom)))
+            packed_kw["state_content_bytes"] = slot_b
+            padded_bytes = max(padded_bytes, slot_b * denom)
+        if not packed_fields or "page_size_padded" in packed_fields:
+            packed_kw["page_size_padded"] = padded_bytes
+        packed_spec = FullAttentionSpec(**packed_kw)
+
+        tail_fields = _spec_fields(SlidingWindowSpec)
+        tail_kw: Dict[str, Any] = {
+            "block_size": int(exact_block_size),
+            "num_kv_heads": int(num_kv_heads),
+            "head_size": hd,
+            "dtype": resolved_torch_tail,
+        }
+        if not tail_fields or "head_size_v" in tail_fields:
+            tail_kw["head_size_v"] = hd
+        if not tail_fields or "sliding_window" in tail_fields:
+            tail_kw["sliding_window"] = (
+                int(geom["sub_block_size"]) + _cfg_exact_tail(h.cfg) + 256
+            )
+        tail_spec = SlidingWindowSpec(**tail_kw)
         return packed_spec, tail_spec
 
     class ManifoldKVAttentionBackend(AttentionBackend):  # type: ignore[misc]
