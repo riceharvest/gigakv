@@ -217,8 +217,12 @@ def main() -> None:
             enable_prefix_caching=False,
         )
         tok = llm.get_tokenizer()
-        formatted_prompts = [_format_mrcr_prompt(x[2], tok) for x in flat_items]
-        sp = SamplingParams(temperature=0.0, max_tokens=2048, truncate_prompt_tokens=260096)
+        formatted_prompts = []
+        for x in flat_items:
+            p_str = _format_mrcr_prompt(x[2], tok)
+            ids = tok.encode(p_str, add_special_tokens=False)
+            formatted_prompts.append({"prompt_token_ids": ids[-260096:] if len(ids) > 260096 else ids})
+        sp = SamplingParams(temperature=0.0, max_tokens=2048)
         outs = llm.generate(formatted_prompts, sp)
         per_b = {b: [] for b in sel_indices}
         for (bname, idx, _, ans, pref), o in zip(flat_items, outs):
