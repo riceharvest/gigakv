@@ -485,6 +485,8 @@ def _canon_device_key(device: torch.device | str) -> str:
 
 def _device_supports_fp64(device: torch.device | str) -> bool:
     dev = _canon_device(device)
+    if dev.type == "mps":
+        return False
     if dev.type != "xpu":
         return True
     xpu_mod = getattr(torch, "xpu", None)
@@ -496,6 +498,27 @@ def _device_supports_fp64(device: torch.device | str) -> bool:
         return bool(getattr(props, "has_fp64", False))
     except Exception:
         return False
+
+
+def _tensor_version(t: torch.Tensor) -> int:
+    """Safely read `t._version` without raising on `torch.inference_mode()` tensors."""
+    if t.is_inference():
+        return -1
+    try:
+        return int(getattr(t, "_version", 0))
+    except Exception:
+        return -1
+
+
+def _inplace_copy_weight(dst: torch.Tensor, src: torch.Tensor) -> None:
+    """In-place copy `src` into `dst`, matching `dst.is_inference()` so both normal
+    and `torch.inference_mode()` model weights/buffers update safely without RuntimeError."""
+    if dst.is_inference():
+        with torch.inference_mode(True):
+            dst.copy_(src.detach().to(device=dst.device, dtype=dst.dtype))
+    else:
+        with torch.inference_mode(False), torch.no_grad():
+            dst.copy_(src.detach().to(device=dst.device, dtype=dst.dtype))
 
 
 _DEFAULT_16BIT_CACHE: dict[tuple[str, int], torch.dtype] = {}
@@ -618,7 +641,7 @@ def _cast_r(R: torch.Tensor, device: torch.device, dtype: torch.dtype) -> torch.
     if _canon_device(R.device) == dev and R.dtype == dtype and R.is_contiguous():
         return R
     key = (id(R), str(dev), dtype)
-    r_ver = int(getattr(R, "_version", 0))
+    r_ver = _tensor_version(R)
     with _CACHE_LOCK:
         entry = _R_CAST_CACHE.get(key)
         if entry is not None and entry[0]() is R:
@@ -626,8 +649,7 @@ def _cast_r(R: torch.Tensor, device: torch.device, dtype: torch.dtype) -> torch.
             if saved_ver == r_ver:
                 return cached_out
             # In-place update on R._version change preserves CUDA-graph pointer stability!
-            with torch.inference_mode(False), torch.no_grad():
-                cached_out.copy_(R.detach().to(device=dev, dtype=dtype))
+            _inplace_copy_weight(cached_out, R)
             _R_CAST_CACHE[key] = (ref, r_ver, cached_out)
             return cached_out
     with torch.inference_mode(False), torch.no_grad():
@@ -658,15 +680,14 @@ def _cast_r_t(
 ) -> torch.Tensor:
     dev = _canon_device(device)
     key = (id(R), str(dev), dtype)
-    r_ver = int(getattr(R, "_version", 0))
+    r_ver = _tensor_version(R)
     with _CACHE_LOCK:
         entry = _R_T_CAST_CACHE.get(key)
         if entry is not None and entry[0]() is R:
             ref, saved_ver, cached_out = entry
             if saved_ver == r_ver:
                 return cached_out
-            with torch.inference_mode(False), torch.no_grad():
-                cached_out.copy_(R.detach().to(device=dev, dtype=dtype).T)
+            _inplace_copy_weight(cached_out, R.detach().T)
             _R_T_CAST_CACHE[key] = (ref, r_ver, cached_out)
             return cached_out
     with torch.inference_mode(False), torch.no_grad():
@@ -701,8 +722,8 @@ def _cast_r_kv_pair(
     """Return cached `[2, D, D]` stacked `(R_k, R_v)` for single-launch bmm rotation."""
     dev = _canon_device(device)
     key = (id(R_k), id(R_v), str(dev), dtype)
-    rk_ver = int(getattr(R_k, "_version", 0))
-    rv_ver = int(getattr(R_v, "_version", 0))
+    rk_ver = _tensor_version(R_k)
+    rv_ver = _tensor_version(R_v)
     with _CACHE_LOCK:
         entry = _R_KV_PAIR_CACHE.get(key)
         if entry is not None and entry[0]() is R_k and entry[1]() is R_v:
@@ -711,9 +732,8 @@ def _cast_r_kv_pair(
                 return cached_out
             rk_u = _cast_r(R_k, dev, dtype)
             rv_u = _cast_r(R_v, dev, dtype)
-            with torch.inference_mode(False), torch.no_grad():
-                cached_out[0].copy_(rk_u)
-                cached_out[1].copy_(rv_u)
+            _inplace_copy_weight(cached_out[0], rk_u)
+            _inplace_copy_weight(cached_out[1], rv_u)
             _R_KV_PAIR_CACHE[key] = (r1, r2, rk_ver, rv_ver, cached_out)
             return cached_out
     rk = _cast_r(R_k, dev, dtype)
@@ -1651,8 +1671,9 @@ def _get_s4d_swar_f32(device: torch.device) -> torch.Tensor:
 
 
 def s4d_decode_swar_fp8_torch(packed: torch.Tensor) -> torch.Tensor:
-    """Exact 16-shape SWAR sign-XOR S4D-2b decode -> `(..., D)` float8_e4m3fn."""
+    """Exact 16-shape SWAR sign-XOR S4D-2b decode -> `(..., D)` platform FP8 (`e4m3fn` / `e4m3fnuz`)."""
     dev = packed.device
+    fp8_dt, _ = platform_fp8_dtype(dev)
     shapes_u32 = _get_s4d_swar_fp8(dev).to(torch.int64) & 0xFFFFFFFF
     raw = packed.to(torch.int64) & 0xFF
     shape_w = shapes_u32[raw & 0xF]
@@ -1671,7 +1692,7 @@ def s4d_decode_swar_fp8_torch(packed: torch.Tensor) -> torch.Tensor:
     return (
         bytes_4.reshape(*packed.shape[:-1], packed.shape[-1] * 4)
         .contiguous()
-        .view(torch.float8_e4m3fn)
+        .view(fp8_dt)
     )
 
 
@@ -2766,9 +2787,9 @@ def _refresh_dual_band_carrier_inplace(
             except Exception:
                 pass
 
-    new_cf_ver = int(getattr(old_cf, "_version", 0))
-    new_mk_ver = int(getattr(old_am, "_version", 0))
-    new_om_ver = int(getattr(old_om, "_version", 0))
+    new_cf_ver = _tensor_version(old_cf)
+    new_mk_ver = _tensor_version(old_am)
+    new_om_ver = _tensor_version(old_om)
 
     # Update DualBandCarrier._dev_cache (`cf_masked` used by `_strip_dual_band_keys`)
     # in-place and re-key to bumped tensor versions so CG-captured store pointers stay valid.
@@ -3504,7 +3525,8 @@ def _weight_fingerprint(t: torch.Tensor) -> tuple[int, tuple[int, ...], bytes, f
     digest = hashlib.blake2b(
         samp.view(torch.uint8).numpy().tobytes(), digest_size=16
     ).digest()
-    total = float(u.sum(dtype=torch.float64).item())
+    sum_dt = torch.float64 if _device_supports_fp64(u.device) else torch.float32
+    total = float(u.sum(dtype=sum_dt).item())
     is_nan = math.isnan(total)
     return (n, tuple(u.shape), digest, 0.0 if is_nan else total, is_nan)
 
@@ -3525,7 +3547,19 @@ def _storage_is_absorbed_live(
         _ABSORBED_STORAGE_REFS.pop(skey, None)
         return False
     try:
-        if _tensor_storage_key(alive) != skey:
+        a_st = alive.untyped_storage()
+        a_ptr = int(a_st.data_ptr())
+        a_off = int(alive.storage_offset())
+        a_numel = int(alive.numel())
+        a_esize = int(alive.element_size())
+        if (
+            a_ptr == 0
+            or a_ptr != skey[0]
+            or a_esize != skey[3]
+            or skey[1] < a_off
+            or (skey[1] + skey[2]) > (a_off + a_numel)
+            or (skey[1] + skey[2]) * a_esize > int(a_st.nbytes())
+        ):
             _ABSORBED_STORAGE_REFS.pop(skey, None)
             return False
     except Exception:
@@ -3630,7 +3664,8 @@ def absorb_value_rotation_into_model(
     def _get_R(D: int, dev: torch.device) -> torch.Tensor:
         cdev = _canon_device(dev)
         if rotation_matrix is not None:
-            return rotation_matrix.to(device=cdev, dtype=torch.float32)
+            mat = rotation_matrix.to(device=cdev, dtype=torch.float32)
+            return mat.clone() if mat.is_inference() else mat
         key = (D, str(cdev))
         mat = r_cache.get(key)
         if mat is None:
@@ -3893,13 +3928,13 @@ def absorb_value_rotation_into_model(
                     RT_v = R_v_dev.T.contiguous()
                     wv_3d = wv.float().reshape(Hk, D, d_in)
                     wv_new = torch.matmul(RT_v.unsqueeze(0), wv_3d).reshape(Hk * D, d_in)
-                    wv.copy_(wv_new.to(wv.dtype))
+                    _inplace_copy_weight(wv, wv_new)
                     del wv_3d, wv_new
                 if do_rotate_bv and getattr(v_proj, "bias", None) is not None and v_proj.bias is not None:
                     bv = v_proj.bias
                     R_bv = _get_R(D, bv.device)
                     bv_new = torch.matmul(bv.float().reshape(Hk, D), R_bv).reshape(Hk * D)
-                    bv.copy_(bv_new.to(bv.dtype))
+                    _inplace_copy_weight(bv, bv_new)
             else:
                 assert qkv_proj is not None and v_slice is not None
                 v_start, v_sz = v_slice
@@ -3911,7 +3946,7 @@ def absorb_value_rotation_into_model(
                     RT_v = R_v_dev.T.contiguous()
                     wv_3d = wqkv[v_start : v_start + v_sz].float().reshape(Hk, D, d_in)
                     wv_new = torch.matmul(RT_v.unsqueeze(0), wv_3d).reshape(v_sz, d_in)
-                    wqkv[v_start : v_start + v_sz].copy_(wv_new.to(wqkv.dtype))
+                    _inplace_copy_weight(wqkv[v_start : v_start + v_sz], wv_new)
                     del wv_3d, wv_new
                 if do_rotate_bv and getattr(qkv_proj, "bias", None) is not None and qkv_proj.bias is not None:
                     bqkv = qkv_proj.bias
@@ -3919,7 +3954,7 @@ def absorb_value_rotation_into_model(
                     bv_new = torch.matmul(
                         bqkv[v_start : v_start + v_sz].float().reshape(Hk, D), R_bv
                     ).reshape(v_sz)
-                    bqkv[v_start : v_start + v_sz].copy_(bv_new.to(bqkv.dtype))
+                    _inplace_copy_weight(bqkv[v_start : v_start + v_sz], bv_new)
 
             # 2. Absorb R_v into W_O in bounded row chunks to avoid 2.5x peak VRAM spike
             if do_rotate_o:
@@ -3929,7 +3964,7 @@ def absorb_value_rotation_into_model(
                     r1 = min(r0 + row_chunk, d_out)
                     wo_c = wo[r0:r1].float().reshape(r1 - r0, Hq_local, D)
                     wo_new_c = torch.matmul(wo_c, R).reshape(r1 - r0, Hq_local * D)
-                    wo[r0:r1].copy_(wo_new_c.to(wo.dtype))
+                    _inplace_copy_weight(wo[r0:r1], wo_new_c)
                     del wo_c, wo_new_c
 
             wo_fp_new = _weight_fingerprint(wo)
@@ -3974,16 +4009,16 @@ def absorb_value_rotation_into_model(
 
 def _refresh_r_cast_caches_inplace_for_tensor(R_src: torch.Tensor) -> None:
     """In-place update any live `_R_CAST_CACHE` / `_R_T_CAST_CACHE` / `_R_KV_PAIR_CACHE`
-    AND weakref-tracked derived GPU buffers backed by `R_src` before clearing cache entries,
-    so already-captured FULL CUDA graphs holding those buffer pointers immediately see
-    updated post-RLHF values across arbitrarily many consecutive RLHF weight updates."""
-    r_ver = int(getattr(R_src, "_version", 0))
+    AND weakref-tracked derived GPU buffers backed by `R_src` (without clearing live cache
+    entries), so already-captured FULL CUDA graphs holding those buffer pointers stay alive
+    and immediately see updated post-RLHF values across arbitrarily many RLHF weight updates."""
+    r_ver = _tensor_version(R_src)
     updated_ids: set[tuple[int, str]] = set()
     with _CACHE_LOCK:
         for k, (ref, _ver, cached_out) in list(_R_CAST_CACHE.items()):
             if ref() is R_src:
                 try:
-                    cached_out.copy_(R_src.detach().to(device=cached_out.device, dtype=cached_out.dtype))
+                    _inplace_copy_weight(cached_out, R_src)
                     _R_CAST_CACHE[k] = (ref, r_ver, cached_out)
                     updated_ids.add((id(cached_out), "cast"))
                 except Exception:
@@ -3991,7 +4026,7 @@ def _refresh_r_cast_caches_inplace_for_tensor(R_src: torch.Tensor) -> None:
         for k, (ref, _ver, cached_out) in list(_R_T_CAST_CACHE.items()):
             if ref() is R_src:
                 try:
-                    cached_out.copy_(R_src.detach().to(device=cached_out.device, dtype=cached_out.dtype).T)
+                    _inplace_copy_weight(cached_out, R_src.detach().T)
                     _R_T_CAST_CACHE[k] = (ref, r_ver, cached_out)
                     updated_ids.add((id(cached_out), "cast_t"))
                 except Exception:
@@ -4002,11 +4037,11 @@ def _refresh_r_cast_caches_inplace_for_tensor(R_src: torch.Tensor) -> None:
             if m1 or m2:
                 try:
                     if m1:
-                        cached_out[0].copy_(R_src.detach().to(device=cached_out.device, dtype=cached_out.dtype))
+                        _inplace_copy_weight(cached_out[0], R_src)
                         sv1 = r_ver
                         updated_ids.add((id(cached_out), "pair0"))
                     if m2:
-                        cached_out[1].copy_(R_src.detach().to(device=cached_out.device, dtype=cached_out.dtype))
+                        _inplace_copy_weight(cached_out[1], R_src)
                         sv2 = r_ver
                         updated_ids.add((id(cached_out), "pair1"))
                     _R_KV_PAIR_CACHE[k] = (r1, r2, sv1, sv2, cached_out)
@@ -4025,13 +4060,13 @@ def _refresh_r_cast_caches_inplace_for_tensor(R_src: torch.Tensor) -> None:
                     continue
                 try:
                     if bk == "cast":
-                        b.copy_(R_src.detach().to(device=b.device, dtype=b.dtype))
+                        _inplace_copy_weight(b, R_src)
                     elif bk == "cast_t":
-                        b.copy_(R_src.detach().to(device=b.device, dtype=b.dtype).T)
+                        _inplace_copy_weight(b, R_src.detach().T)
                     elif bk == "pair0":
-                        b[0].copy_(R_src.detach().to(device=b.device, dtype=b.dtype))
+                        _inplace_copy_weight(b[0], R_src)
                     elif bk == "pair1":
-                        b[1].copy_(R_src.detach().to(device=b.device, dtype=b.dtype))
+                        _inplace_copy_weight(b[1], R_src)
                 except Exception:
                     pass
             _R_DERIVED_BUFS[id(R_src)] = (ref_r, alive)
@@ -4111,7 +4146,9 @@ def refresh_weight_derived_state(
             mod._mkv_dual_band_carrier_ever = True
         if hasattr(mod, "_mkv_ready_sig") or hasattr(mod, "_tq_cached"):
             mod._mkv_ready_sig = None
-            if hasattr(mod, "_tq_cached"):
+            if hasattr(mod, "_tq_cached") and not bool(
+                getattr(mod, "_mkv_cg_locked", False)
+            ):
                 try:
                     delattr(mod, "_tq_cached")
                 except Exception:
@@ -4223,9 +4260,9 @@ def refresh_weight_derived_state(
             new_rq = (d_q.unsqueeze(1) * R_base).contiguous()
             orig_pi = getattr(obj, "_tq_PiT", None)
             if rk_cur is not orig_pi:
-                rk_cur.copy_(new_rk.to(device=rk_cur.device, dtype=rk_cur.dtype))
+                _inplace_copy_weight(rk_cur, new_rk)
             if rq_cur is not orig_pi and rq_cur is not rk_cur:
-                rq_cur.copy_(new_rq.to(device=rq_cur.device, dtype=rq_cur.dtype))
+                _inplace_copy_weight(rq_cur, new_rq)
             rk_bf16 = getattr(obj, "_mkv_R_k_bf16", None)
             rq_bf16 = getattr(obj, "_mkv_R_q_bf16", None)
             rv_bf16 = getattr(obj, "_mkv_R_v_bf16", None)
@@ -4234,14 +4271,14 @@ def refresh_weight_derived_state(
                 and rk_bf16.shape == new_rk.shape
                 and rk_bf16 is not rv_bf16
             ):
-                rk_bf16.copy_(new_rk.to(device=rk_bf16.device, dtype=rk_bf16.dtype))
+                _inplace_copy_weight(rk_bf16, new_rk)
             if (
                 isinstance(rq_bf16, torch.Tensor)
                 and rq_bf16.shape == new_rq.shape
                 and rq_bf16 is not rv_bf16
                 and rq_bf16 is not rk_bf16
             ):
-                rq_bf16.copy_(new_rq.to(device=rq_bf16.device, dtype=rq_bf16.dtype))
+                _inplace_copy_weight(rq_bf16, new_rq)
             _refresh_r_cast_caches_inplace_for_tensor(rk_cur)
             _refresh_r_cast_caches_inplace_for_tensor(rq_cur)
             qk_rot_gpu_refreshed += 1
@@ -4259,13 +4296,15 @@ def refresh_weight_derived_state(
                     .to(device=cached_sinks.device, dtype=torch.float32)
                     .contiguous()
                 )
+                if s_new.is_inference():
+                    s_new = s_new.clone()
                 cur_meta = (
                     int(sinks_src.data_ptr()),
-                    int(getattr(sinks_src, "_version", 0)),
+                    _tensor_version(sinks_src),
                     _canon_device(cached_sinks.device),
                 )
                 if cached_sinks.shape == s_new.shape and cached_sinks.is_contiguous():
-                    cached_sinks.copy_(s_new)
+                    _inplace_copy_weight(cached_sinks, s_new)
                 else:
                     obj._mkv_sinks_f32 = s_new  # type: ignore[attr-defined]
                 obj._mkv_sinks_f32_meta = cur_meta  # type: ignore[attr-defined]
@@ -4279,11 +4318,20 @@ def refresh_weight_derived_state(
                 _refresh_layer_gpu_inplace(child_a, parent_mod=mod)
             _refresh_layer_gpu_inplace(mod, parent_mod=None)
 
+    # Prune only dead weakrefs; NEVER clear live cache entries whose GPU buffers
+    # may still be pinned by live FULL CUDA Graphs (already updated in-place above).
     if want_qk or qk_rot_gpu_refreshed > 0:
         with _CACHE_LOCK:
-            _R_CAST_CACHE.clear()
-            _R_T_CAST_CACHE.clear()
-            _R_KV_PAIR_CACHE.clear()
+            for k in [k for k, (ref, _, _) in _R_CAST_CACHE.items() if ref() is None]:
+                _R_CAST_CACHE.pop(k, None)
+            for k in [k for k, (ref, _, _) in _R_T_CAST_CACHE.items() if ref() is None]:
+                _R_T_CAST_CACHE.pop(k, None)
+            for k in [
+                k
+                for k, (r1, r2, _, _, _) in _R_KV_PAIR_CACHE.items()
+                if r1() is None or r2() is None
+            ]:
+                _R_KV_PAIR_CACHE.pop(k, None)
 
     return {
         "rv_reabsorbed": int(rv_reabsorbed),
@@ -12752,8 +12800,8 @@ def prewarm_dual_band_carrier(
         return
     Hk_c = int(carrier.c_fast.shape[0])  # type: ignore[attr-defined]
     num_kv_groups = _validate_gqa(int(num_heads), Hk_c)
-    cf_ver = int(getattr(carrier.c_fast, "_version", 0))  # type: ignore[attr-defined]
-    mk_ver = int(getattr(carrier.active_mask, "_version", 0))  # type: ignore[attr-defined]
+    cf_ver = _tensor_version(carrier.c_fast)  # type: ignore[attr-defined]
+    mk_ver = _tensor_version(carrier.active_mask)  # type: ignore[attr-defined]
     key = (id(carrier), str(dev), int(num_heads), cf_ver, mk_ver)
     with _CACHE_LOCK:
         entry = _DUAL_BAND_QAB_CACHE.get(key)
@@ -12825,8 +12873,8 @@ def _prepare_dual_band_q_ab(
     Hq = int(query.shape[-2])
     Hk_c = int(carrier.c_fast.shape[0])  # type: ignore[attr-defined]
     num_kv_groups = _validate_gqa(Hq, Hk_c)
-    cf_ver = int(getattr(carrier.c_fast, "_version", 0))  # type: ignore[attr-defined]
-    mk_ver = int(getattr(carrier.active_mask, "_version", 0))  # type: ignore[attr-defined]
+    cf_ver = _tensor_version(carrier.c_fast)  # type: ignore[attr-defined]
+    mk_ver = _tensor_version(carrier.active_mask)  # type: ignore[attr-defined]
     key = (id(carrier), str(dev), int(Hq), cf_ver, mk_ver)
     cached_ok = False
     with _CACHE_LOCK:
@@ -18720,9 +18768,13 @@ def manifold_anchor_page_dequant_slice(
         .view(torch.uint16)
         .reshape(n_pages, Hk, page_size)
     )
-    anc_m = anc_ok.view(n_pages, 1, 1)
-    k_mu = torch.where(anc_m, anchor_dc_slab[phys_ancs, :, 0, :].float(), 0.0)
-    v_mu = torch.where(anc_m, anchor_dc_slab[phys_ancs, :, 1, :].float(), 0.0)
+    if num_adc_blks > 0:
+        anc_m = anc_ok.view(n_pages, 1, 1)
+        k_mu = torch.where(anc_m, anchor_dc_slab[phys_ancs, :, 0, :].float(), 0.0)
+        v_mu = torch.where(anc_m, anchor_dc_slab[phys_ancs, :, 1, :].float(), 0.0)
+    else:
+        k_mu = torch.zeros((n_pages, Hk, head_dim), device=kv_cache.device, dtype=torch.float32)
+        v_mu = torch.zeros((n_pages, Hk, head_dim), device=kv_cache.device, dtype=torch.float32)
     blk_m = blk_ok.view(n_pages, 1, 1, 1)
     local_lo = start_pos - first_page * page_size
     local_hi = local_lo + n_tok
@@ -18884,9 +18936,13 @@ def manifold_anchor_page_dequant(
         .view(torch.uint16)
         .reshape(n_pages, Hk, page_size)
     )
-    anc_m = anc_ok.view(n_pages, 1, 1)
-    k_mu = torch.where(anc_m, anchor_dc_slab[phys_ancs, :, 0, :].float(), 0.0)
-    v_mu = torch.where(anc_m, anchor_dc_slab[phys_ancs, :, 1, :].float(), 0.0)
+    if num_adc_blks > 0:
+        anc_m = anc_ok.view(n_pages, 1, 1)
+        k_mu = torch.where(anc_m, anchor_dc_slab[phys_ancs, :, 0, :].float(), 0.0)
+        v_mu = torch.where(anc_m, anchor_dc_slab[phys_ancs, :, 1, :].float(), 0.0)
+    else:
+        k_mu = torch.zeros((n_pages, Hk, head_dim), device=kv_cache.device, dtype=torch.float32)
+        v_mu = torch.zeros((n_pages, Hk, head_dim), device=kv_cache.device, dtype=torch.float32)
     blk_m = blk_ok.view(n_pages, 1, 1, 1)
     k_rot = (
         torch.where(

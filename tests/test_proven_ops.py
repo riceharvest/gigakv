@@ -2514,7 +2514,12 @@ def test_w7_3_rlhf_partial_reload_vlm_sdsa_and_cg_inplace_qk_sinks(dev_str: str)
     assert lm.l0.attn._mkv_R_q_bf16.data_ptr() == rq_bf_ptr
     assert lm.l0.attn._mkv_sinks_f32.data_ptr() == sinks_ptr
     assert pair_buf.data_ptr() == pair_ptr
-    assert len(vo._R_CAST_CACHE) == 0 and len(vo._R_KV_PAIR_CACHE) == 0
+    # #419 #1: live cache entries stay alive & updated in-place (never cleared under live CGs)
+    assert len(vo._R_KV_PAIR_CACHE) >= 1
+    assert (
+        vo._cast_r_kv_pair(lm.l0.attn._mkv_R_k, R_base, dev, torch.bfloat16).data_ptr()
+        == pair_ptr
+    )
 
     # Verify exact values honoring _mkv_qk_norm_rope_layout=(16, 8) and rotary_dim=32
     dq1, dk1 = vo.compute_postrope_cs_precond(
@@ -2785,5 +2790,444 @@ def test_w7_6_weight_cs_precond_gqa_qnorm_and_coherence_overflow():
     assert torch.equal(vo.compute_online_v_coherence_scale(z, z), torch.ones((Hk,)))
     bad = torch.full((8, Hk, D), float("nan"), dtype=torch.float32)
     assert torch.equal(vo.compute_online_v_coherence_scale(bad, bad), torch.ones((Hk,)))
+
+
+# ---------------------------------------------------------------------------
+# Wave 8 (#417, #418, #419, #421, #423): inference_mode weight absorption,
+# CG-safe R-cache preservation & _mkv_cg_locked _tq_cached, fused qkv_proj
+# shared-storage containment, non-FP64 fingerprint, ROCm fnuz S4D SWAR FP8,
+# and 0-block anchor_dc_slab dequant
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("dev_str", ["cpu"] + (["cuda"] if HAS_TRITON_CUDA else []))
+def test_w8_1_absorb_rv_and_refresh_on_inference_mode_weights(dev_str: str):
+    """#417 P0: absorb_value_rotation_into_model & refresh_weight_derived_state
+    must succeed on inference-mode model weights (`t.is_inference() == True`)
+    whether invoked inside OR outside `torch.inference_mode()`, while keeping
+    cached/override rotation matrices & derived GPU buffers non-inference."""
+    dev = torch.device(dev_str)
+    torch.manual_seed(801)
+    D, Hq, Hk = 64, 4, 2
+    hid = Hq * D
+
+    class _DummyAttn(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.head_size = D
+            self.num_heads = Hq
+            self.num_kv_heads = Hk
+            self.impl = type("ManifoldAttentionImpl", (), {})()
+
+    class _SepLayer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.v_proj = nn.Linear(hid, Hk * D, bias=True, device=dev, dtype=torch.float32)
+            self.o_proj = nn.Linear(hid, hid, bias=False, device=dev, dtype=torch.float32)
+            self.k_norm = nn.LayerNorm(D, device=dev, dtype=torch.float32)
+            self.q_norm = nn.LayerNorm(D, device=dev, dtype=torch.float32)
+            self.attn = _DummyAttn()
+            self.attn.sinks = nn.Parameter(torch.randn(Hq, device=dev, dtype=torch.float32), requires_grad=False)
+
+    class _FusedLayer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.qkv_proj = nn.Linear(hid, (Hq + 2 * Hk) * D, bias=True, device=dev, dtype=torch.float32)
+            self.qkv_proj.output_partition_sizes = [Hq * D, Hk * D, Hk * D]
+            self.o_proj = nn.Linear(hid, hid, bias=False, device=dev, dtype=torch.float32)
+            self.attn = _DummyAttn()
+
+    class _Model(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = SimpleNamespace(
+                head_dim=D, hidden_size=hid, num_attention_heads=Hq, num_key_value_heads=Hk
+            )
+            self.l_sep = _SepLayer()
+            self.l_fused = _FusedLayer()
+
+    for call_in_inf_mode in (False, True):
+        # Construct model weights INSIDE torch.inference_mode() (matches vLLM V1 Worker.load_model)
+        with torch.inference_mode(True):
+            mdl = _Model()
+            q_orth, _ = torch.linalg.qr(torch.randn(D, D, device=dev, dtype=torch.float32))
+            custom_r = q_orth.contiguous()
+        assert mdl.l_sep.v_proj.weight.is_inference()
+        assert mdl.l_sep.v_proj.bias.is_inference()
+        assert mdl.l_fused.qkv_proj.weight.is_inference()
+        assert mdl.l_fused.qkv_proj.bias.is_inference()
+        assert mdl.l_fused.o_proj.weight.is_inference()
+        assert mdl.l_sep.attn.sinks.is_inference()
+        assert custom_r.is_inference()
+
+        wv_orig = mdl.l_sep.v_proj.weight.detach().clone()
+        bv_orig = mdl.l_sep.v_proj.bias.detach().clone()
+        wo_sep_orig = mdl.l_sep.o_proj.weight.detach().clone()
+        wqkv_orig = mdl.l_fused.qkv_proj.weight.detach().clone()
+        bqkv_orig = mdl.l_fused.qkv_proj.bias.detach().clone()
+        wo_fused_orig = mdl.l_fused.o_proj.weight.detach().clone()
+
+        with torch.inference_mode(call_in_inf_mode):
+            n_abs = vo.absorb_value_rotation_into_model(
+                mdl, rotation_matrix=custom_r, require_manifold_attn=True
+            )
+        assert n_abs == 2
+        assert mdl.absorbed_manifold_rv is True
+        assert not mdl.l_sep.attn._mkv_R_v_override.is_inference()
+        assert not mdl.l_fused.attn._mkv_R_v_override.is_inference()
+
+        # Verify exact V->O functional identity for both separate v_proj and fused qkv_proj
+        with torch.no_grad():
+            x = torch.randn((3, hid), device=dev, dtype=torch.float32)
+            v_sep_ref = (x @ wv_orig.T + bv_orig).view(3, Hk, D).repeat_interleave(Hq // Hk, dim=1).reshape(3, hid)
+            v_sep_abs = (x @ mdl.l_sep.v_proj.weight.T + mdl.l_sep.v_proj.bias).view(3, Hk, D).repeat_interleave(Hq // Hk, dim=1).reshape(3, hid)
+            assert torch.allclose(v_sep_abs @ mdl.l_sep.o_proj.weight.T, v_sep_ref @ wo_sep_orig.T, atol=1e-4, rtol=1e-4)
+
+            v0 = (Hq + Hk) * D
+            v_f_ref = (x @ wqkv_orig[v0:].T + bqkv_orig[v0:]).view(3, Hk, D).repeat_interleave(Hq // Hk, dim=1).reshape(3, hid)
+            v_f_abs = (x @ mdl.l_fused.qkv_proj.weight[v0:].T + mdl.l_fused.qkv_proj.bias[v0:]).view(3, Hk, D).repeat_interleave(Hq // Hk, dim=1).reshape(3, hid)
+            assert torch.allclose(v_f_abs @ mdl.l_fused.o_proj.weight.T, v_f_ref @ wo_fused_orig.T, atol=1e-4, rtol=1e-4)
+
+        # Verify refresh_weight_derived_state with inference-mode sinks & QK-norm weights
+        R_base = vo.build_rht_matrix(D, dev, seed=1337).to(torch.float32)
+        mdl.l_sep.attn._tq_PiT = R_base
+        mdl.l_sep.attn._mkv_qk_norm = (mdl.l_sep.k_norm.weight, mdl.l_sep.q_norm.weight, D, True)
+        mdl.l_sep.attn._mkv_R_k = R_base.clone()
+        mdl.l_sep.attn._mkv_R_q = R_base.clone()
+        mdl.l_sep.attn._mkv_sinks_f32 = mdl.l_sep.attn.sinks.detach().clone()
+        with torch.inference_mode(True):
+            mdl.l_sep.attn.sinks.copy_(torch.tensor([1.0, -2.0, 3.0, -4.0], device=dev))
+        st = vo.refresh_weight_derived_state(mdl)
+        assert st["sinks_refreshed"] == 1
+        assert st["qk_rot_gpu_refreshed"] == 1
+        assert not mdl.l_sep.attn._mkv_sinks_f32.is_inference()
+        assert torch.allclose(mdl.l_sep.attn._mkv_sinks_f32, mdl.l_sep.attn.sinks.float(), atol=1e-5)
+
+    # Normal (non-inference) weights called inside torch.inference_mode(True) must also work
+    mdl_norm = _Model()
+    assert not mdl_norm.l_sep.v_proj.weight.is_inference()
+    with torch.inference_mode(True):
+        n_norm = vo.absorb_value_rotation_into_model(mdl_norm, require_manifold_attn=True)
+    assert n_norm == 2
+
+
+@pytest.mark.parametrize("dev_str", ["cpu"] + (["cuda"] if HAS_TRITON_CUDA else []))
+def test_w8_2_refresh_preserves_r_cache_ptrs_and_cg_locked_tq_cached(dev_str: str):
+    """#419 #1 P0 & #423 #2 P0:
+    1) refresh_weight_derived_state must NOT clear live `_R_CAST_CACHE` / `_R_T_CAST_CACHE`
+       / `_R_KV_PAIR_CACHE` entries — even with ZERO external strong refs, cached buffers
+       must stay alive (no CUDA-graph UAF, no dead `_R_DERIVED_BUFS` weakrefs) and update
+       in-place across multiple consecutive RLHF reloads.
+    2) When `_mkv_cg_locked=True`, refresh_weight_derived_state must keep `_tq_cached=True`
+       (never forcing cold-init that nulls CG-pinned sidecars), while still deleting
+       `_tq_cached` on non-CG-locked layers."""
+    import gc
+    import weakref
+
+    dev = torch.device(dev_str)
+    torch.manual_seed(802)
+    D, Hq, Hk = 64, 4, 2
+    R_base = vo.build_rht_matrix(D, dev, seed=1337).to(torch.float32)
+
+    class _Attn(nn.Module):
+        def __init__(self, cg_locked: bool):
+            super().__init__()
+            self.head_size = D
+            self.num_heads = Hq
+            self.num_kv_heads = Hk
+            self.impl = type("ManifoldAttentionImpl", (), {})()
+            self._tq_PiT = R_base
+            self._mkv_R_k = R_base.clone()
+            self._mkv_R_q = R_base.clone()
+            self._mkv_R_k_bf16 = None  # FP16 model path: relies on _R_CAST_CACHE/_R_KV_PAIR_CACHE
+            self._mkv_R_q_bf16 = None
+            self._mkv_cg_locked = cg_locked
+            self._tq_cached = True
+            self._mkv_ready_sig = ("live_sig",)
+
+    class _Layer(nn.Module):
+        def __init__(self, cg_locked: bool):
+            super().__init__()
+            self.k_norm = nn.LayerNorm(D, device=dev, dtype=torch.float16)
+            self.q_norm = nn.LayerNorm(D, device=dev, dtype=torch.float16)
+            self.rotary_emb = SimpleNamespace(rotary_dim=D, is_neox_style=True, base=10000.0)
+            self.attn = _Attn(cg_locked)
+
+    class _M(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = SimpleNamespace(
+                head_dim=D, hidden_size=Hq * D, num_attention_heads=Hq, num_key_value_heads=Hk
+            )
+            self.l_cg = _Layer(cg_locked=True)
+            self.l_eager = _Layer(cg_locked=False)
+
+    mdl = _M()
+    vo.attach_manifold_qk_norm_weights(mdl, require_manifold_attn=True)
+    vo.refresh_weight_derived_state(mdl)
+    # Re-arm _tq_cached on l_eager after initial setup
+    mdl.l_eager.attn._tq_cached = True
+    mdl.l_eager.attn._mkv_ready_sig = ("live_sig",)
+    mdl.l_cg.attn._mkv_ready_sig = ("live_sig",)
+
+    # Populate all 3 R caches and immediately drop ALL local strong references!
+    c_buf = vo._cast_r(mdl.l_cg.attn._mkv_R_q, dev, torch.float16)
+    ct_buf = vo._cast_r_t(mdl.l_cg.attn._mkv_R_k, dev, torch.float16)
+    p_buf = vo._cast_r_kv_pair(mdl.l_cg.attn._mkv_R_k, R_base, dev, torch.float16)
+    c_ptr, ct_ptr, p_ptr = c_buf.data_ptr(), ct_buf.data_ptr(), p_buf.data_ptr()
+    c_wref, ct_wref, p_wref = weakref.ref(c_buf), weakref.ref(ct_buf), weakref.ref(p_buf)
+    del c_buf, ct_buf, p_buf
+    gc.collect()
+
+    cg = None
+    cg_q = cg_k = None
+    q_in = torch.randn((2, Hq, D), device=dev, dtype=torch.float16)
+    k_in = torch.randn((2, Hk, D), device=dev, dtype=torch.float16)
+    v_in = torch.randn((2, Hk, D), device=dev, dtype=torch.float16)
+    if dev.type == "cuda":
+        # Warmup + capture FULL CUDA graph reading _R_CAST_CACHE & _R_KV_PAIR_CACHE
+        _ = torch.matmul(q_in, vo._cast_r(mdl.l_cg.attn._mkv_R_q, dev, torch.float16))
+        _ = vo._rotate_kv_pair(k_in, v_in, mdl.l_cg.attn._mkv_R_k, R_base, torch.float16)
+        torch.cuda.synchronize()
+        cg = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(cg):
+            cg_q = torch.matmul(q_in, vo._cast_r(mdl.l_cg.attn._mkv_R_q, dev, torch.float16))
+            cg_k, _ = vo._rotate_kv_pair(k_in, v_in, mdl.l_cg.attn._mkv_R_k, R_base, torch.float16)
+        torch.cuda.synchronize()
+
+    # Run TWO consecutive RLHF reload steps without holding any external refs to cache bufs
+    for step_idx, (k_lo, k_hi, q_lo, q_hi) in enumerate([(0.4, 3.6, 2.8, 0.5), (3.2, 0.3, 0.6, 4.1)]):
+        with torch.no_grad():
+            mdl.l_cg.k_norm.weight.copy_(torch.linspace(k_lo, k_hi, D, device=dev, dtype=torch.float16))
+            mdl.l_cg.q_norm.weight.copy_(torch.linspace(q_lo, q_hi, D, device=dev, dtype=torch.float16))
+        vo.refresh_weight_derived_state(mdl)
+        gc.collect()
+        if dev.type == "cuda":
+            torch.cuda.empty_cache()
+
+        # 1. All 3 cached GPU/CPU buffers survived with identical pointers (ZERO UAF!)
+        assert c_wref() is not None, f"step {step_idx}: _R_CAST_CACHE buffer freed (CG UAF)!"
+        assert ct_wref() is not None, f"step {step_idx}: _R_T_CAST_CACHE buffer freed (CG UAF)!"
+        assert p_wref() is not None, f"step {step_idx}: _R_KV_PAIR_CACHE buffer freed (CG UAF)!"
+        assert vo._cast_r(mdl.l_cg.attn._mkv_R_q, dev, torch.float16).data_ptr() == c_ptr
+        assert vo._cast_r_t(mdl.l_cg.attn._mkv_R_k, dev, torch.float16).data_ptr() == ct_ptr
+        assert vo._cast_r_kv_pair(mdl.l_cg.attn._mkv_R_k, R_base, dev, torch.float16).data_ptr() == p_ptr
+
+        dq, dk = vo.compute_postrope_cs_precond(
+            mdl.l_cg.k_norm.weight.detach().to(dev),
+            mdl.l_cg.q_norm.weight.detach().to(dev),
+            D,
+            is_neox_style=True,
+        )
+        exp_rk = (dk.unsqueeze(1) * R_base).to(torch.float16)
+        exp_rq = (dq.unsqueeze(1) * R_base).to(torch.float16)
+        assert torch.allclose(c_wref(), exp_rq, atol=1e-2, rtol=1e-2)
+        assert torch.allclose(ct_wref(), exp_rk.T, atol=1e-2, rtol=1e-2)
+        assert torch.allclose(p_wref()[0], exp_rk, atol=1e-2, rtol=1e-2)
+
+        if cg is not None:
+            cg.replay()
+            torch.cuda.synchronize()
+            assert cg_q is not None and cg_k is not None
+            assert torch.allclose(cg_q, torch.matmul(q_in, exp_rq), atol=2e-2, rtol=2e-2)
+            assert torch.allclose(cg_k, torch.matmul(k_in, exp_rk), atol=2e-2, rtol=2e-2)
+
+        # 2. #423 #2: CG-locked layer preserves _tq_cached=True; non-CG-locked deletes _tq_cached
+        assert getattr(mdl.l_cg.attn, "_tq_cached", False) is True
+        assert mdl.l_cg.attn._mkv_ready_sig is None
+        if step_idx == 0:
+            assert not hasattr(mdl.l_eager.attn, "_tq_cached")
+            assert mdl.l_eager.attn._mkv_ready_sig is None
+
+
+@pytest.mark.parametrize("dev_str", ["cpu"] + (["cuda"] if HAS_TRITON_CUDA else []))
+def test_w8_3_fused_qkv_shared_storage_reentry_no_double_rotation(dev_str: str):
+    """#418 #1 / #419 #2 / #421 #1 P1: Fused `qkv_proj` registers parent `qkv_proj.weight`
+    weakref under the V-slice storage key. `_storage_is_absorbed_live` must validate
+    parent storage containment so IPC-shared / re-wrapped fused `qkv_proj` models detect
+    prior absorption (`_mkv_absorbed_rv=True`) without double-rotating or flipping False."""
+    import gc
+
+    dev = torch.device(dev_str)
+    torch.manual_seed(803)
+    D, Hq, Hk = 64, 4, 2
+    hid = Hq * D
+
+    class _DummyAttn(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.head_size = D
+            self.num_heads = Hq
+            self.num_kv_heads = Hk
+            self.impl = type("ManifoldAttentionImpl", (), {})()
+
+    class _FusedBlock(nn.Module):
+        def __init__(self, qkv_w: torch.Tensor, o_w: torch.Tensor):
+            super().__init__()
+            self.qkv_proj = nn.Linear(hid, (Hq + 2 * Hk) * D, bias=False, device=dev, dtype=torch.float32)
+            self.qkv_proj.weight = nn.Parameter(qkv_w, requires_grad=False)
+            self.qkv_proj.output_partition_sizes = [Hq * D, Hk * D, Hk * D]
+            self.o_proj = nn.Linear(hid, hid, bias=False, device=dev, dtype=torch.float32)
+            self.o_proj.weight = nn.Parameter(o_w, requires_grad=False)
+            self.attn = _DummyAttn()
+
+    class _M(nn.Module):
+        def __init__(self, qkv_w: torch.Tensor, o_w: torch.Tensor):
+            super().__init__()
+            self.config = SimpleNamespace(
+                head_dim=D, hidden_size=hid, num_attention_heads=Hq, num_key_value_heads=Hk
+            )
+            self.l0 = _FusedBlock(qkv_w, o_w)
+
+    qkv_base = torch.randn((Hq + 2 * Hk) * D, hid, device=dev, dtype=torch.float32)
+    o_base = torch.randn(hid, hid, device=dev, dtype=torch.float32)
+    orig = _M(qkv_base, o_base)
+    assert vo.absorb_value_rotation_into_model(orig, require_manifold_attn=True) == 1
+    assert orig.l0._mkv_absorbed_rv is True
+    assert orig.l0.attn._mkv_absorbed_rv is True
+    qkv_after_1 = orig.l0.qkv_proj.weight.detach().clone()
+    o_after_1 = orig.l0.o_proj.weight.detach().clone()
+
+    # Re-wrap the EXACT same underlying storages in a fresh module without _mkv_rv_abs_state
+    qkv_alias = orig.l0.qkv_proj.weight.detach().view_as(orig.l0.qkv_proj.weight)
+    o_alias = orig.l0.o_proj.weight.detach().view_as(orig.l0.o_proj.weight)
+    alias_mdl = _M(qkv_alias, o_alias)
+    assert not hasattr(alias_mdl.l0, "_mkv_rv_abs_state")
+    n_alias = vo.absorb_value_rotation_into_model(alias_mdl, force_reabsorb=False, require_manifold_attn=True)
+    assert n_alias == 1
+    assert alias_mdl.l0._mkv_absorbed_rv is True
+    assert alias_mdl.l0.attn._mkv_absorbed_rv is True
+    assert torch.equal(alias_mdl.l0.qkv_proj.weight, qkv_after_1), "Fused qkv_proj was double-rotated!"
+    assert torch.equal(alias_mdl.l0.o_proj.weight, o_after_1), "o_proj was double-rotated!"
+
+    # Adversarial: mutating ONLY the V-slice in-place invalidates ws_seen (fp mismatch)
+    v_skey = vo._tensor_storage_key(orig.l0.qkv_proj.weight[(Hq + Hk) * D :])
+    with torch.no_grad():
+        orig.l0.qkv_proj.weight[(Hq + Hk) * D :].add_(1.0)
+    mut_fp = vo._weight_fingerprint(orig.l0.qkv_proj.weight[(Hq + Hk) * D :])
+    assert not vo._storage_is_absorbed_live(v_skey, 1337, vo.is_rht2_enabled(), 0, mut_fp)
+
+    # Cleanup: deleting owners drops weakref entry cleanly
+    del orig, alias_mdl, qkv_alias, o_alias, qkv_base, o_base
+    gc.collect()
+    assert not vo._storage_is_absorbed_live(v_skey, 1337, vo.is_rht2_enabled(), 0, None)
+
+
+def test_w8_4_weight_fingerprint_non_fp64_xpu_mps(monkeypatch):
+    """#418 #2 P1: `_device_supports_fp64` must return False on MPS, and
+    `_weight_fingerprint` must reduce in float32 (never float64) on non-FP64 devices."""
+    assert vo._device_supports_fp64("mps") is False
+    assert vo._device_supports_fp64(torch.device("mps")) is False
+
+    seen_dtypes: list[torch.dtype | None] = []
+    orig_sum = torch.Tensor.sum
+
+    def _spy_sum(self, *args, **kwargs):
+        seen_dtypes.append(kwargs.get("dtype"))
+        if kwargs.get("dtype") == torch.float64:
+            raise RuntimeError("FP64 reduction forbidden on non-FP64 XPU/MPS!")
+        return orig_sum(self, *args, **kwargs)
+
+    monkeypatch.setattr(vo, "_device_supports_fp64", lambda _dev: False)
+    monkeypatch.setattr(torch.Tensor, "sum", _spy_sum)
+
+    w = torch.randn((32, 64), dtype=torch.bfloat16)
+    fp1 = vo._weight_fingerprint(w)
+    assert seen_dtypes and all(dt == torch.float32 for dt in seen_dtypes)
+    w2 = w.clone()
+    w2[0, 0] += 1.0
+    assert vo._weight_fingerprint(w2) != fp1
+    # Degenerate NaN & empty cases
+    w_nan = torch.full((4, 4), float("nan"), dtype=torch.float32)
+    fp_nan = vo._weight_fingerprint(w_nan)
+    assert fp_nan[4] is True and fp_nan[3] == 0.0
+    assert vo._weight_fingerprint(torch.empty((0, 4))) == (0, (0, 4), b"", 0.0, False)
+
+
+@pytest.mark.parametrize("dev_str", ["cpu"] + (["cuda"] if HAS_TRITON_CUDA else []))
+def test_w8_5_s4d_decode_swar_fp8_rocm_fnuz(monkeypatch, dev_str: str):
+    """#418 #4 / #421 #3 P1: `s4d_decode_swar_fp8_torch` must view decoded bytes using
+    `platform_fp8_dtype(dev)` (`float8_e4m3fnuz` on ROCm CDNA3 `gfx94*`), avoiding
+    silent 2x magnitude corruption from hardcoded `float8_e4m3fn`."""
+    dev = torch.device(dev_str)
+    all_codes = torch.arange(256, device=dev, dtype=torch.uint8).reshape(64, 4)
+
+    # 1. Standard OCP float8_e4m3fn path
+    vo.clear_device_caches(dev)
+    try:
+        monkeypatch.setattr(vo, "platform_fp8_dtype", lambda _d=None: (torch.float8_e4m3fn, 448.0))
+        out_fn = vo.s4d_decode_swar_fp8_torch(all_codes)
+        ref_fn = vo._get_s4d_lut_f32(dev)[all_codes.long()].to(torch.float8_e4m3fn).reshape(64, 16)
+        assert out_fn.dtype == torch.float8_e4m3fn
+        assert torch.equal(out_fn.float(), ref_fn.float())
+
+        # 2. ROCm CDNA3 gfx94* float8_e4m3fnuz path (bias 8 instead of bias 7!)
+        if hasattr(torch, "float8_e4m3fnuz"):
+            vo.clear_device_caches(dev)
+            monkeypatch.setattr(
+                vo, "platform_fp8_dtype", lambda _d=None: (torch.float8_e4m3fnuz, 240.0)
+            )
+            out_fnuz = vo.s4d_decode_swar_fp8_torch(all_codes)
+            ref_fnuz = (
+                vo._get_s4d_lut_f32(dev)[all_codes.long()]
+                .to(torch.float8_e4m3fnuz)
+                .reshape(64, 16)
+            )
+            assert out_fnuz.dtype == torch.float8_e4m3fnuz
+            assert torch.isfinite(out_fnuz.float()).all()
+            assert torch.equal(out_fnuz.float(), ref_fnuz.float()), (
+                "CDNA3 float8_e4m3fnuz SWAR decode diverged (2x bias corruption)!"
+            )
+    finally:
+        monkeypatch.undo()
+        vo.clear_device_caches(dev)
+
+
+@pytest.mark.parametrize("dev_str", ["cpu"] + (["cuda"] if HAS_TRITON_CUDA else []))
+def test_w8_6_anchor_page_dequant_empty_anchor_dc_slab(dev_str: str):
+    """#421 #4 P1: `manifold_anchor_page_dequant` and `manifold_anchor_page_dequant_slice`
+    must NOT raise IndexError when `anchor_dc_slab.shape[0] == 0` with non-empty `kv_cache`."""
+    dev = torch.device(dev_str)
+    torch.manual_seed(806)
+    D, Hk, P = 64, 2, 16
+    preset = vo.get_manifold_preset("giga_4b4b")
+    R = vo.build_rht_matrix(D, dev, seed=1337).to(torch.float32)
+    ss = vo.anchor_page_slot_size(D, preset, page_size=P)
+
+    num_blks = 2
+    kv_cache = torch.zeros((num_blks, P, Hk, ss), device=dev, dtype=torch.uint8)
+    bt = torch.tensor([0, 1], device=dev, dtype=torch.int32)
+    zero_adc = torch.zeros((num_blks, Hk, 2, D), device=dev, dtype=torch.float16)
+    empty_adc = torch.empty((0, Hk, 2, D), device=dev, dtype=torch.float16)
+
+    # Populate kv_cache using zero_adc, then dequant with empty_adc (shape[0] == 0)
+    k_in = torch.randn((2 * P, Hk, D), device=dev, dtype=torch.bfloat16)
+    v_in = torch.randn((2 * P, Hk, D), device=dev, dtype=torch.bfloat16)
+    slot_map = torch.arange(2 * P, device=dev, dtype=torch.int64)
+    anc_map = torch.full((2 * P,), -1, device=dev, dtype=torch.int64)
+    vo.manifold_anchor_page_store_batch(
+        k_in, v_in, kv_cache, slot_map, anc_map, R, preset, zero_adc
+    )
+
+    k_full, v_full = vo.manifold_anchor_page_dequant(
+        kv_cache, bt, 2 * P, D, R, preset, empty_adc, rotated_space=True
+    )
+    k_ref, v_ref = vo.manifold_anchor_page_dequant(
+        kv_cache, bt, 2 * P, D, R, preset, zero_adc, rotated_space=True
+    )
+    assert k_full.shape == (2 * P, Hk, D) and v_full.shape == (2 * P, Hk, D)
+    assert torch.isfinite(k_full).all() and torch.isfinite(v_full).all()
+    assert torch.equal(k_full, k_ref) and torch.equal(v_full, v_ref)
+
+    k_sl, v_sl = vo.manifold_anchor_page_dequant_slice(
+        kv_cache, bt, 5, 27, D, R, preset, empty_adc, rotated_space=True
+    )
+    k_sl_ref, v_sl_ref = vo.manifold_anchor_page_dequant_slice(
+        kv_cache, bt, 5, 27, D, R, preset, zero_adc, rotated_space=True
+    )
+    assert k_sl.shape == (22, Hk, D) and v_sl.shape == (22, Hk, D)
+    assert torch.isfinite(k_sl).all() and torch.isfinite(v_sl).all()
+    assert torch.equal(k_sl, k_sl_ref) and torch.equal(v_sl, v_sl_ref)
+
 
 
